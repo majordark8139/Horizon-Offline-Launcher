@@ -339,7 +339,7 @@ impl Custom {
     /// Which items read 0: those naming something neither an item, the game (outside
     /// [`HIDDEN`]) nor a constant gives, and then those naming such an item. Notes each once.
     fn resolve(&mut self, builtin: &dyn Fn(&str) -> Option<Val>) -> Vec<bool> {
-        let items: HashSet<&str> = self.items.iter().map(|i| i.name.as_str()).collect();
+        let items: FxHashSet<&str> = self.items.iter().map(|i| i.name.as_str()).collect();
         let known = |n: &str| {
             n == "pi"
                 || n.starts_with("BIOME_")
@@ -365,7 +365,7 @@ impl Custom {
             uses.push(names.into_iter().filter(|n| items.contains(n)).collect());
         }
         loop {
-            let dead: HashSet<&str> = (self.items.iter().zip(&broken))
+            let dead: FxHashSet<&str> = (self.items.iter().zip(&broken))
                 .filter(|(_, b)| **b)
                 .map(|(i, _)| i.name.as_str())
                 .collect();
@@ -587,7 +587,8 @@ impl Custom {
                             }
                         }
                         if len == 1 {
-                            c[..n].fill(c[0]);
+                            let first = c[0];
+                            c[..n].fill(first);
                         }
                         Val::vector(&c[..n])
                     }

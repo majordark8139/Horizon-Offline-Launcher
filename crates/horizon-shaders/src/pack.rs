@@ -107,7 +107,7 @@ impl Pack {
             let name: Cow<'_, str> = if raw.contains('\\') {
                 Cow::Owned(raw.replace('\\', "/"))
             } else {
-                Cow::Borrowed(raw)
+                raw
             };
             if let Some(inner) = name.strip_prefix(ROOT).and_then(|n| n.strip_prefix('/'))
                 && !inner.is_empty()
