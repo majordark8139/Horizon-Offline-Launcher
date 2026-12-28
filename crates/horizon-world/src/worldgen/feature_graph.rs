@@ -178,6 +178,7 @@ struct Run {
     depth: Cell<usize>,
     remaining: Cell<usize>,
 }
+#[inline]
 fn visit(depth: usize, remaining: &mut usize) -> Result<(), DecodeError> {
     if depth > 128 || *remaining == 0 {
         return Err(DecodeError::Field("feature graph depth or node count"));
@@ -718,13 +719,17 @@ impl FeatureDefinition {
             )),
             "minecraft:sequence" | "minecraft:overlay" | "minecraft:simple_random_selector" => {
                 let raw = required(&object, "features")?;
-                let name = serde_json::from_str::<String>(raw.get()).ok();
-                let named_empty = name
-                    .as_deref()
-                    .and_then(|s| s.strip_prefix('#'))
-                    .map(identifier)
-                    .transpose()?
-                    .is_some_and(|name| empty_tags.contains(&name));
+                let named_empty = if raw.get().trim_start().starts_with('"') {
+                    serde_json::from_str::<String>(raw.get())
+                        .ok()
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix('#'))
+                        .map(identifier)
+                        .transpose()?
+                        .is_some_and(|name| empty_tags.contains(&name))
+                } else {
+                    false
+                };
                 if named_empty {
                     return Ok(match kind.as_str() {
                         "minecraft:sequence" => Self::Sequence(vec![]),
@@ -951,7 +956,11 @@ impl FeatureDefinition {
                     let mut found = 0;
                     for direction in horizon_core::geometry::Direction::ALL {
                         let step = direction.normal();
-                        let neighbor = std::array::from_fn(|i| position[i].wrapping_add(step[i]));
+                        let neighbor = [
+                            position[0].wrapping_add(step[0]),
+                            position[1].wrapping_add(step[1]),
+                            position[2].wrapping_add(step[2]),
+                        ];
                         let state = world
                             .block(neighbor)
                             .map_err(|e| FeatureExecutionError::Basic(FeatureError::World(e)))?;
@@ -1006,9 +1015,17 @@ impl FeatureDefinition {
                     world
                         .set_block(position, state, 2)
                         .map_err(|e| FeatureExecutionError::Basic(FeatureError::World(e)))?;
-                    position = std::array::from_fn(|i| position[i].wrapping_add(step[i]));
+                    position = [
+                        position[0].wrapping_add(step[0]),
+                        position[1].wrapping_add(step[1]),
+                        position[2].wrapping_add(step[2]),
+                    ];
                 }
-                position = std::array::from_fn(|i| position[i].wrapping_sub(step[i]));
+                position = [
+                    position[0].wrapping_sub(step[0]),
+                    position[1].wrapping_sub(step[1]),
+                    position[2].wrapping_sub(step[2]),
+                ];
                 if let Some(cap) = cap {
                     cap.place_in(&mut placer, world, random, position, run)?;
                 }

@@ -53,6 +53,7 @@ pub struct ChestLid {
 
 impl ChestLid {
     /// `triggerEvent(1, openCount)`: the lid opens while anyone has it open.
+    #[inline]
     pub fn trigger_event(&mut self, b0: i32, b1: i32) -> bool {
         if b0 == 1 {
             self.should_be_open = b1 > 0;
@@ -62,6 +63,7 @@ impl ChestLid {
         }
     }
     /// `tickLid` (the client ticker `lidAnimateTick`).
+    #[inline]
     pub fn tick(&mut self) {
         self.o_openness = self.openness;
         if !self.should_be_open && self.openness > 0.0 {
@@ -71,6 +73,7 @@ impl ChestLid {
         }
     }
     /// `getOpenness(a)`: `Mth.lerp(a, oOpenness, openness)`.
+    #[inline]
     pub fn get_openness(&self, a: f32) -> f32 {
         self.o_openness + a * (self.openness - self.o_openness)
     }
@@ -78,6 +81,7 @@ impl ChestLid {
 
 /// `ChestBlock.opennessCombiner`: a double chest opens as far as its more
 /// open half (`Math.max(first, second)`, first being the `right` half).
+#[inline]
 pub fn combined_openness(first: f32, second: Option<f32>) -> f32 {
     match second {
         Some(second) => java_max(first, second),
@@ -86,6 +90,7 @@ pub fn combined_openness(first: f32, second: Option<f32>) -> f32 {
 }
 
 /// `Math.max(float, float)`.
+#[inline]
 fn java_max(a: f32, b: f32) -> f32 {
     if a.is_nan() {
         a
@@ -100,6 +105,7 @@ fn java_max(a: f32, b: f32) -> f32 {
 
 /// `ChestRenderer.submit` and `ChestModel.setupAnim`: the lid and lock
 /// `xRot` for a render-state openness.
+#[inline]
 pub fn chest_lid_x_rot(open: f32) -> f32 {
     let open = 1.0 - open;
     let open = 1.0 - open * open * open;
@@ -122,6 +128,7 @@ pub struct EnchantingBook {
 }
 
 /// The `while (a >= PI) a -= 2PI; while (a < -PI) a += 2PI` loops.
+#[inline]
 fn wrap_pi(mut a: f32) -> f32 {
     use std::f32::consts::PI;
     while a >= PI {
@@ -134,12 +141,14 @@ fn wrap_pi(mut a: f32) -> f32 {
 }
 
 /// `Mth.floor(float)`.
+#[inline]
 fn mth_floor(v: f32) -> i32 {
     let i = v as i32;
     if v < i as f32 { i - 1 } else { i }
 }
 
 /// `Mth.frac(float)`.
+#[inline]
 pub fn mth_frac(v: f32) -> f32 {
     v - mth_floor(v) as f32
 }
@@ -477,7 +486,7 @@ impl Bell {
             self.shaking = false;
             self.ticks = 0;
         }
-        let nearby = self.nearby.clone().unwrap_or_default();
+        let nearby = self.nearby.as_deref().unwrap_or(&[]);
         let raider_in = |e: &BellEntity, distance: f64| {
             e.alive && closer_to_center_than(pos, e.position, distance) && e.raider
         };
@@ -554,6 +563,35 @@ pub struct Conduit {
 /// One nautilus particle: position and velocity.
 pub type Particle = ([f64; 3], [f64; 3]);
 
+/// The 42 positions of the three 5x5 conduit rings, in exact `(ox, oy, oz)` order.
+const CONDUIT_RING_OFFSETS: [[i32; 3]; 42] = {
+    let mut out = [[0; 3]; 42];
+    let mut i = 0;
+    let mut ox = -2i32;
+    while ox <= 2 {
+        let mut oy = -2i32;
+        while oy <= 2 {
+            let mut oz = -2i32;
+            while oz <= 2 {
+                let (ax, ay, az) = (ox.abs(), oy.abs(), oz.abs());
+                if (ax > 1 || ay > 1 || az > 1)
+                    && (ox == 0 && (ay == 2 || az == 2)
+                        || oy == 0 && (ax == 2 || az == 2)
+                        || oz == 0 && (ax == 2 || ay == 2))
+                {
+                    out[i] = [ox, oy, oz];
+                    i += 1;
+                }
+                oz += 1;
+            }
+            oy += 1;
+        }
+        ox += 1;
+    }
+    assert!(i == 42);
+    out
+};
+
 impl Conduit {
     /// `updateShape`: water all around, then the frame blocks
     /// (`BlockTags.CONDUIT_EFFECT_BLOCK`) in the three 5x5 rings.
@@ -573,21 +611,10 @@ impl Conduit {
                 }
             }
         }
-        for ox in -2i32..=2 {
-            for oy in -2i32..=2 {
-                for oz in -2i32..=2 {
-                    let (ax, ay, az) = (ox.abs(), oy.abs(), oz.abs());
-                    if (ax > 1 || ay > 1 || az > 1)
-                        && (ox == 0 && (ay == 2 || az == 2)
-                            || oy == 0 && (ax == 2 || az == 2)
-                            || oz == 0 && (ax == 2 || ay == 2))
-                    {
-                        let p = [pos[0] + ox, pos[1] + oy, pos[2] + oz];
-                        if is_frame(p) {
-                            self.effect_blocks.push(p);
-                        }
-                    }
-                }
+        for [ox, oy, oz] in CONDUIT_RING_OFFSETS {
+            let p = [pos[0] + ox, pos[1] + oy, pos[2] + oz];
+            if is_frame(p) {
+                self.effect_blocks.push(p);
             }
         }
         self.effect_blocks.len() >= 16
@@ -620,20 +647,25 @@ impl Conduit {
         target: Option<ConduitTarget>,
         random: &mut impl RandomSource,
     ) -> Vec<Particle> {
+        if self.effect_blocks.is_empty() && target.is_none() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        let hh = f64::from(((self.tick_count + 35) as f32 * 0.1).msin() / 2.0 + 0.5);
-        let hh = (hh * hh + hh) * f64::from(0.3f32);
-        let end = [
-            f64::from(pos[0]) + 0.5,
-            f64::from(pos[1]) + 1.5 + hh,
-            f64::from(pos[2]) + 0.5,
-        ];
-        for p in &self.effect_blocks {
-            if random.next_int_bound(50).unwrap_or(1) == 0 {
-                let dx = -0.5 + random.next_float() + (p[0] - pos[0]) as f32;
-                let dy = -2.0 + random.next_float() + (p[1] - pos[1]) as f32;
-                let dz = -0.5 + random.next_float() + (p[2] - pos[2]) as f32;
-                out.push((end, [f64::from(dx), f64::from(dy), f64::from(dz)]));
+        if !self.effect_blocks.is_empty() {
+            let hh = f64::from(((self.tick_count + 35) as f32 * 0.1).msin() * 0.5 + 0.5);
+            let hh = (hh * hh + hh) * f64::from(0.3f32);
+            let end = [
+                f64::from(pos[0]) + 0.5,
+                f64::from(pos[1]) + 1.5 + hh,
+                f64::from(pos[2]) + 0.5,
+            ];
+            for p in &self.effect_blocks {
+                if random.next_int_bound(50).unwrap_or(1) == 0 {
+                    let dx = -0.5 + random.next_float() + (p[0] - pos[0]) as f32;
+                    let dy = -2.0 + random.next_float() + (p[1] - pos[1]) as f32;
+                    let dz = -0.5 + random.next_float() + (p[2] - pos[2]) as f32;
+                    out.push((end, [f64::from(dx), f64::from(dy), f64::from(dz)]));
+                }
             }
         }
         if let Some(t) = target {
@@ -933,6 +965,7 @@ impl BlockEntityAnims {
         self.present_revision = None;
     }
     /// The ticker of a block state.
+    #[inline]
     pub fn ticker(&self, state: u32) -> Option<Ticker> {
         self.kinds.get(state as usize).copied().flatten()
     }
@@ -947,41 +980,92 @@ impl BlockEntityAnims {
         self.retain_animations(present, true);
     }
     fn retain_animations(&mut self, present: &[([i32; 3], Ticker)], keep_bells: bool) {
+        if present.is_empty() {
+            self.chests.clear();
+            self.books.clear();
+            self.shulkers.clear();
+            if !keep_bells {
+                self.bells.clear();
+            }
+            self.conduits.clear();
+            self.skulls.clear();
+            self.pots.clear();
+            self.gateways.clear();
+            return;
+        }
         let is = |p: &[i32; 3], f: fn(&Ticker) -> bool| {
             present
                 .binary_search_by_key(p, |(q, _)| *q)
                 .is_ok_and(|i| f(&present[i].1))
         };
-        self.chests.retain(|p, _| is(p, |t| *t == Ticker::Lid));
-        self.books.retain(|p, _| is(p, |t| *t == Ticker::Book));
-        self.shulkers
-            .retain(|p, _| is(p, |t| matches!(t, Ticker::Shulker { .. })));
-        if !keep_bells {
+        if !self.chests.is_empty() {
+            self.chests.retain(|p, _| is(p, |t| *t == Ticker::Lid));
+        }
+        if !self.books.is_empty() {
+            self.books.retain(|p, _| is(p, |t| *t == Ticker::Book));
+        }
+        if !self.shulkers.is_empty() {
+            self.shulkers
+                .retain(|p, _| is(p, |t| matches!(t, Ticker::Shulker { .. })));
+        }
+        if !keep_bells && !self.bells.is_empty() {
             self.bells.retain(|p, _| is(p, |t| *t == Ticker::Bell));
         }
-        self.conduits
-            .retain(|p, _| is(p, |t| *t == Ticker::Conduit));
-        self.skulls
-            .retain(|p, _| is(p, |t| matches!(t, Ticker::Skull { .. })));
-        self.pots.retain(|p, _| is(p, |t| *t == Ticker::Pot));
-        self.gateways
-            .retain(|p, _| is(p, |t| *t == Ticker::Gateway));
+        if !self.conduits.is_empty() {
+            self.conduits
+                .retain(|p, _| is(p, |t| *t == Ticker::Conduit));
+        }
+        if !self.skulls.is_empty() {
+            self.skulls
+                .retain(|p, _| is(p, |t| matches!(t, Ticker::Skull { .. })));
+        }
+        if !self.pots.is_empty() {
+            self.pots.retain(|p, _| is(p, |t| *t == Ticker::Pot));
+        }
+        if !self.gateways.is_empty() {
+            self.gateways
+                .retain(|p, _| is(p, |t| *t == Ticker::Gateway));
+        }
     }
     /// Drops the state of positions whose block entity is gone.
     pub fn retain(&mut self, keep: impl Fn([i32; 3]) -> bool) {
-        self.chests.retain(|p, _| keep(*p));
-        self.books.retain(|p, _| keep(*p));
-        self.shulkers.retain(|p, _| keep(*p));
-        self.bells.retain(|p, _| keep(*p));
-        self.conduits.retain(|p, _| keep(*p));
-        self.skulls.retain(|p, _| keep(*p));
-        self.pots.retain(|p, _| keep(*p));
-        self.gateways.retain(|p, _| keep(*p));
-        self.gateway_servers.retain(|p, _| keep(*p));
-        self.conduit_servers.retain(|p, _| keep(*p));
+        if !self.chests.is_empty() {
+            self.chests.retain(|p, _| keep(*p));
+        }
+        if !self.books.is_empty() {
+            self.books.retain(|p, _| keep(*p));
+        }
+        if !self.shulkers.is_empty() {
+            self.shulkers.retain(|p, _| keep(*p));
+        }
+        if !self.bells.is_empty() {
+            self.bells.retain(|p, _| keep(*p));
+        }
+        if !self.conduits.is_empty() {
+            self.conduits.retain(|p, _| keep(*p));
+        }
+        if !self.skulls.is_empty() {
+            self.skulls.retain(|p, _| keep(*p));
+        }
+        if !self.pots.is_empty() {
+            self.pots.retain(|p, _| keep(*p));
+        }
+        if !self.gateways.is_empty() {
+            self.gateways.retain(|p, _| keep(*p));
+        }
+        if !self.gateway_servers.is_empty() {
+            self.gateway_servers.retain(|p, _| keep(*p));
+        }
+        if !self.conduit_servers.is_empty() {
+            self.conduit_servers.retain(|p, _| keep(*p));
+        }
     }
     /// `getOpenNess(partial)` of the chest or ender chest at `pos`.
+    #[inline]
     pub fn lid(&self, pos: [i32; 3], partial: f32) -> f32 {
+        if self.chests.is_empty() {
+            return 0.0;
+        }
         self.chests
             .get(&pos)
             .map_or(0.0, |l| l.get_openness(partial))
@@ -998,19 +1082,28 @@ impl BlockEntityAnims {
         let mut anim = BlockAnim {
             sherds,
             // Gateways not ticked yet render settled (no beam).
-            gateway: self
-                .gateways
-                .get(&pos)
-                .map_or((i64::MAX, 0), |g| (g.age, g.teleport_cooldown)),
+            gateway: if self.gateways.is_empty() {
+                (i64::MAX, 0)
+            } else {
+                self.gateways
+                    .get(&pos)
+                    .map_or((i64::MAX, 0), |g| (g.age, g.teleport_cooldown))
+            },
             ..BlockAnim::default()
         };
-        if let Some(b) = self.books.get(&pos) {
+        if !self.books.is_empty()
+            && let Some(b) = self.books.get(&pos)
+        {
             anim.book = *b;
         }
-        if let Some(s) = self.shulkers.get(&pos) {
+        if !self.shulkers.is_empty()
+            && let Some(s) = self.shulkers.get(&pos)
+        {
             anim.shulker = (s.progress, s.progress_old);
         }
-        if let Some(b) = self.bells.get(&pos) {
+        if !self.bells.is_empty()
+            && let Some(b) = self.bells.get(&pos)
+        {
             anim.bell_ticks = b.ticks;
             anim.bell_shake = b
                 .shaking
@@ -1018,13 +1111,18 @@ impl BlockEntityAnims {
                 .flatten()
                 .map(|d| DIRECTIONS[usize::from(d)]);
         }
-        if let Some(c) = self.conduits.get(&pos) {
+        if !self.conduits.is_empty()
+            && let Some(c) = self.conduits.get(&pos)
+        {
             anim.conduit = (c.tick_count, c.is_active, c.is_hunting, c.active_rotation);
         }
-        if let Some(s) = self.skulls.get(&pos) {
+        if !self.skulls.is_empty()
+            && let Some(s) = self.skulls.get(&pos)
+        {
             anim.skull = (s.animating, s.tick_count);
         }
-        if let Some(w) = self.pots.get(&pos)
+        if !self.pots.is_empty()
+            && let Some(w) = self.pots.get(&pos)
             && w.style.is_some()
         {
             // extractRenderState never copies lastWobbleStyle into the render

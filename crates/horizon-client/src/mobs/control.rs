@@ -43,9 +43,11 @@ pub struct MoveControl {
     pub operation: Operation,
 }
 impl MoveControl {
+    #[inline]
     pub fn has_wanted(&self) -> bool {
         self.operation == Operation::MoveTo
     }
+    #[inline]
     pub fn set_wanted(&mut self, x: f64, y: f64, z: f64, speed: f64) {
         self.wanted = [x, y, z];
         self.speed_modifier = speed;
@@ -53,6 +55,7 @@ impl MoveControl {
             self.operation = Operation::MoveTo;
         }
     }
+    #[inline]
     pub fn strafe(&mut self, forwards: f32, right: f32) {
         self.operation = Operation::Strafe;
         self.strafe_forwards = forwards;
@@ -61,6 +64,7 @@ impl MoveControl {
     }
 }
 /// MoveControl.rotlerp: turn at most `max` degrees, result in [0, 360].
+#[inline]
 pub fn rotlerp(a: f32, b: f32, max: f32) -> f32 {
     let diff = wrap(b - a).clamp(-max, max);
     let mut r = a + diff;
@@ -72,10 +76,12 @@ pub fn rotlerp(a: f32, b: f32, max: f32) -> f32 {
     r
 }
 /// Control.rotateTowards.
+#[inline]
 pub fn rotate_towards(from: f32, to: f32, max: f32) -> f32 {
     from + wrap(to - from).clamp(-max, max)
 }
 /// Mth.rotateIfNecessary.
+#[inline]
 pub fn rotate_if_necessary(base: f32, target: f32, max: f32) -> f32 {
     let d = wrap(target - base).clamp(-max, max);
     target - d
@@ -143,30 +149,30 @@ impl Mob {
     }
     /// MoveControl.tick (and the flying / smooth-swimming variants).
     pub fn move_control_tick(&mut self, w: &MobWorld, events: &mut Vec<super::MobEvent>) {
-        if self.species() == super::Species::Rabbit {
-            return super::rabbit::move_control(self, w);
+        match self.species() {
+            super::Species::Rabbit => return super::rabbit::move_control(self, w),
+            // Fox.FoxMoveControl.tick: still while asleep, sitting or faceplanted.
+            super::Species::Fox if !super::fox::can_move(self) => return,
+            // Panda.PandaMoveControl: only while it can act.
+            super::Species::Panda if !super::panda::can_perform_action(self, w.thundering) => {
+                return;
+            }
+            super::Species::Turtle => return super::turtle::move_control(self),
+            _ => {}
         }
-        // Fox.FoxMoveControl.tick: still while asleep, sitting or faceplanted.
-        if self.species() == super::Species::Fox && !super::fox::can_move(self) {
-            return;
-        }
-        // Panda.PandaMoveControl: only while it can act.
-        if self.species() == super::Species::Panda
-            && !super::panda::can_perform_action(self, w.thundering)
-        {
-            return;
-        }
-        if self.species() == super::Species::Turtle {
-            return super::turtle::move_control(self);
-        }
-        let attr_speed = self.movement_speed();
         match self.ai.mov.kind {
             MoveKind::Custom => super::ai::custom_move_control(self, w, events),
-            MoveKind::Ground => self.ground_move_tick(w, attr_speed),
+            MoveKind::Ground => {
+                if self.ai.mov.operation == Operation::Wait {
+                    self.ai.zza = 0.0;
+                } else {
+                    let attr_speed = self.movement_speed();
+                    self.ground_move_tick(w, attr_speed);
+                }
+            }
             MoveKind::Flying { max_turn, hovers } => {
-                let m = &mut self.ai.mov;
-                if m.operation == Operation::MoveTo {
-                    m.operation = Operation::Wait;
+                if self.ai.mov.operation == Operation::MoveTo {
+                    self.ai.mov.operation = Operation::Wait;
                     self.no_gravity = true;
                     let [wx, wy, wz] = self.ai.mov.wanted;
                     let (xd, yd, zd) = (
@@ -181,13 +187,13 @@ impl Mob {
                     }
                     let y_rot = trig::atan2_degrees(zd, xd) - 90.0;
                     self.yaw = rotlerp(self.yaw, y_rot, 90.0);
-                    let speed = (self.ai.mov.speed_modifier
-                        * if self.on_ground {
-                            attr_speed
-                        } else {
-                            // getAttributeValue(FLYING_SPEED): a summon's base counts.
-                            super::finalize::value(self, super::finalize::Attr::FlyingSpeed)
-                        }) as f32;
+                    let base_speed = if self.on_ground {
+                        self.movement_speed()
+                    } else {
+                        // getAttributeValue(FLYING_SPEED): a summon's base counts.
+                        super::finalize::value(self, super::finalize::Attr::FlyingSpeed)
+                    };
+                    let speed = (self.ai.mov.speed_modifier * base_speed) as f32;
                     self.set_speed(speed);
                     let sd = (xd * xd + zd * zd).sqrt();
                     if yd.abs() > EPSILON || sd.abs() > EPSILON {
@@ -229,6 +235,7 @@ impl Mob {
                         self.yaw = rotlerp(self.yaw, y_rot, max_turn_y);
                         self.body_yaw = self.yaw;
                         self.head_yaw = self.yaw;
+                        let attr_speed = self.movement_speed();
                         let speed = (self.ai.mov.speed_modifier * attr_speed) as f32;
                         if self.fluids.in_water {
                             self.ai.speed = speed * in_water;
@@ -258,6 +265,7 @@ impl Mob {
         }
     }
     /// Mob.setSpeed also sets the forward input.
+    #[inline]
     pub fn set_speed(&mut self, speed: f32) {
         self.ai.speed = speed;
         self.ai.zza = speed;
@@ -302,21 +310,24 @@ impl Mob {
                 let y_rot = trig::atan2_degrees(zd, xd) - 90.0;
                 self.yaw = rotlerp(self.yaw, y_rot, 90.0);
                 self.set_speed((self.ai.mov.speed_modifier * attr_speed) as f32);
-                let (bx, by, bz) = (
-                    self.position.x.floor() as i32,
-                    self.position.y.floor() as i32,
-                    self.position.z.floor() as i32,
-                );
-                let state = w.world.block(bx, by, bz);
-                let top = w.data.state(state).top;
-                let name = &w.facts.get(state).name;
-                let door_or_fence = name.ends_with("_door") || name.ends_with("fence");
-                if yd > self.kind.step_height
-                    && xd * xd + zd * zd < f64::from(self.width().max(1.0))
-                    || top > 0.0
-                        && self.position.y < f64::from(top) + f64::from(by)
-                        && !door_or_fence
-                {
+                let mut should_jump = yd > self.kind.step_height
+                    && xd * xd + zd * zd < f64::from(self.width().max(1.0));
+                if !should_jump {
+                    let (bx, by, bz) = (
+                        self.position.x.floor() as i32,
+                        self.position.y.floor() as i32,
+                        self.position.z.floor() as i32,
+                    );
+                    let state = w.world.block(bx, by, bz);
+                    if !w.facts.is_air(state) {
+                        let top = w.data.state(state).top;
+                        if top > 0.0 && self.position.y < f64::from(top) + f64::from(by) {
+                            let name = &w.facts.get(state).name;
+                            should_jump = !(name.ends_with("_door") || name.ends_with("fence"));
+                        }
+                    }
+                }
+                if should_jump {
                     self.ai.jump = true;
                     self.ai.mov.operation = Operation::Jumping;
                 }
@@ -338,35 +349,37 @@ impl Mob {
     }
     /// LookControl.tick (and SmoothSwimmingLookControl).
     pub fn look_control_tick(&mut self) {
-        let look = self.ai.look.clone();
-        let fox = self.species() == super::Species::Fox;
+        let species = self.species();
+        let fox = species == super::Species::Fox;
         // Fox.FoxLookControl: no turning in sleep.
         if fox && super::fox::flag(self, super::fox::SLEEPING) {
             return;
         }
-        if look.kind == LookKind::HappyGhast {
+        let kind = self.ai.look.kind;
+        if kind == LookKind::HappyGhast {
             return super::happy_ghast::look_control(self);
         }
-        let (x_d, y_d) = self.look_angles(look.wanted);
-        match look.kind {
+        let cooldown = self.ai.look.cooldown;
+        let wanted = self.ai.look.wanted;
+        let y_speed = self.ai.look.y_max_rot_speed;
+        let x_max = self.ai.look.x_max_rot_angle;
+        match kind {
             LookKind::HappyGhast => {}
             LookKind::SmoothSwimming(max) => {
-                if look.cooldown > 0 {
-                    self.ai.look.cooldown -= 1;
+                if cooldown > 0 {
+                    self.ai.look.cooldown = cooldown - 1;
+                    let (x_d, y_d) = self.look_angles(wanted);
                     if let Some(y) = y_d {
-                        self.head_yaw =
-                            rotate_towards(self.head_yaw, y + 20.0, look.y_max_rot_speed);
+                        self.head_yaw = rotate_towards(self.head_yaw, y + 20.0, y_speed);
                     }
                     if let Some(x) = x_d {
-                        self.head_pitch =
-                            rotate_towards(self.head_pitch, x + 10.0, look.x_max_rot_angle);
+                        self.head_pitch = rotate_towards(self.head_pitch, x + 10.0, x_max);
                     }
                 } else {
                     if self.ai.nav.is_done() {
                         self.head_pitch = rotate_towards(self.head_pitch, 0.0, 5.0);
                     }
-                    self.head_yaw =
-                        rotate_towards(self.head_yaw, self.body_yaw, look.y_max_rot_speed);
+                    self.head_yaw = rotate_towards(self.head_yaw, self.body_yaw, y_speed);
                 }
                 let diff = wrap(self.head_yaw - self.body_yaw);
                 if diff < -max {
@@ -379,10 +392,10 @@ impl Mob {
                 // ShulkerLookControl: resetXRotOnTick, getXRotD 0, and the
                 // yaw worked out in the attach face's plane (getYRotD).
                 self.head_pitch = 0.0;
-                if look.cooldown > 0 {
-                    self.ai.look.cooldown -= 1;
-                    if let Some(y) = super::shulker::look_yaw(self, look.wanted) {
-                        self.head_yaw = rotate_towards(self.head_yaw, y, look.y_max_rot_speed);
+                if cooldown > 0 {
+                    self.ai.look.cooldown = cooldown - 1;
+                    if let Some(y) = super::shulker::look_yaw(self, wanted) {
+                        self.head_yaw = rotate_towards(self.head_yaw, y, y_speed);
                     }
                 } else {
                     self.head_yaw = rotate_towards(self.head_yaw, self.body_yaw, 10.0);
@@ -391,16 +404,17 @@ impl Mob {
             }
             LookKind::Default | LookKind::Fixed => {
                 // FoxLookControl.resetXRotOnTick keeps a stalking or pouncing pitch.
-                if look.kind == LookKind::Default && (!fox || super::fox::resets_x_rot(self)) {
+                if kind == LookKind::Default && (!fox || super::fox::resets_x_rot(self)) {
                     self.head_pitch = 0.0;
                 }
-                if look.cooldown > 0 {
-                    self.ai.look.cooldown -= 1;
+                if cooldown > 0 {
+                    self.ai.look.cooldown = cooldown - 1;
+                    let (x_d, y_d) = self.look_angles(wanted);
                     if let Some(y) = y_d {
-                        self.head_yaw = rotate_towards(self.head_yaw, y, look.y_max_rot_speed);
+                        self.head_yaw = rotate_towards(self.head_yaw, y, y_speed);
                     }
                     if let Some(x) = x_d {
-                        self.head_pitch = rotate_towards(self.head_pitch, x, look.x_max_rot_angle);
+                        self.head_pitch = rotate_towards(self.head_pitch, x, x_max);
                     }
                 } else {
                     self.head_yaw = rotate_towards(self.head_yaw, self.body_yaw, 10.0);
@@ -414,11 +428,12 @@ impl Mob {
         // Goat.setYHeadRot: the head is clamped to `getMaxHeadYRot` (15
         // degrees) from the body on every set, so a standing goat cannot
         // swivel it further than a walking one.
-        if self.species() == Species::Goat {
+        if species == Species::Goat {
             self.head_yaw =
                 rotate_if_necessary(self.head_yaw, self.body_yaw, self.kind.max_head_y_rot);
         }
     }
+    #[inline]
     fn look_angles(&self, at: [f64; 3]) -> (Option<f32>, Option<f32>) {
         let (xd, yd, zd) = (
             at[0] - self.position.x,
@@ -432,6 +447,7 @@ impl Mob {
         (x, y)
     }
     /// JumpControl.tick.
+    #[inline]
     pub fn jump_control_tick(&mut self) {
         if self.species() == super::Species::Rabbit {
             return super::rabbit::jump_control(self);
@@ -440,6 +456,7 @@ impl Mob {
         self.ai.jump = false;
     }
     /// BodyRotationControl.clientTick (Mob.tickHeadTurn).
+    #[inline]
     pub fn body_rotation_tick(&mut self) {
         // Shulker.ShulkerBodyRotationControl.clientTick is empty: the body
         // stays at 0 (recreateFromPacket), only the head turns.
@@ -472,6 +489,7 @@ impl Mob {
     }
 }
 /// Entity.rotlerp used by Mob.lookAt (clamped turn, no wrap of the result).
+#[inline]
 fn rotate_toward_max(from: f32, to: f32, max: f32) -> f32 {
     from + wrap(to - from).clamp(-max, max)
 }

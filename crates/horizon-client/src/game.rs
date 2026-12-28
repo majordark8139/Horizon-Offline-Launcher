@@ -5277,43 +5277,109 @@ impl Game<'_> {
     /// (`ServerChunkCache.tick`'s broadcast), before the block events and the
     /// block entities ran.
     fn tick_blocks(&mut self) -> Result<Option<usize>> {
+        #[derive(Default)]
+        struct TickBlocksScratch {
+            ticking: Vec<(i32, i32)>,
+            inside: Vec<BlockPos>,
+            standing: Vec<(BlockPos, bool, f64)>,
+            boat_cells: Vec<BlockPos>,
+            touched: Vec<BlockPos>,
+            sensing: Vec<BlockPos>,
+            rest: Vec<BlockPos>,
+        }
+        thread_local! {
+            static TICK_BLOCKS_SCRATCH: std::cell::RefCell<TickBlocksScratch> =
+                std::cell::RefCell::new(TickBlocksScratch::default());
+        }
+        struct ScratchGuard(TickBlocksScratch);
+        impl Drop for ScratchGuard {
+            fn drop(&mut self) {
+                let mut s = std::mem::take(&mut self.0);
+                s.ticking.clear();
+                s.inside.clear();
+                s.standing.clear();
+                s.boat_cells.clear();
+                s.touched.clear();
+                s.sensing.clear();
+                s.rest.clear();
+                if s.ticking.capacity() > 1024 {
+                    s.ticking.shrink_to(1024);
+                }
+                if s.inside.capacity() > 256 {
+                    s.inside.shrink_to(256);
+                }
+                if s.standing.capacity() > 64 {
+                    s.standing.shrink_to(64);
+                }
+                if s.boat_cells.capacity() > 128 {
+                    s.boat_cells.shrink_to(128);
+                }
+                if s.touched.capacity() > 1024 {
+                    s.touched.shrink_to(1024);
+                }
+                if s.sensing.capacity() > 128 {
+                    s.sensing.shrink_to(128);
+                }
+                if s.rest.capacity() > 1024 {
+                    s.rest.shrink_to(1024);
+                }
+                let _ = TICK_BLOCKS_SCRATCH.try_with(|slot| {
+                    if let Ok(mut slot) = slot.try_borrow_mut()
+                        && s.touched.capacity() >= slot.touched.capacity()
+                    {
+                        *slot = s;
+                    }
+                });
+            }
+        }
+        let mut scratch_guard = ScratchGuard(
+            TICK_BLOCKS_SCRATCH
+                .try_with(|slot| slot.try_borrow_mut().ok().map(|mut s| std::mem::take(&mut *s)))
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
+        let scratch = &mut scratch_guard.0;
+
         let mut laps = horizon_client::spans::laps();
         // ServerChunkCache.tick: the tickets that time out.
         self.tickets.tick_portal();
         self.sync_tick_chunks();
         self.start_ticking_chunks();
         laps.lap("tb_tickets");
-        let levels = self.tickets.levels();
-        let bounds = levels.random_tick_bounds();
-        // Keep the world map's chunk order, including empty chunks
-        // (tick_chunk_random still draws for precipitation in those).
-        let ticking: Vec<_> = self
-            .world
-            .chunks
-            .keys()
-            .copied()
-            .filter(|&(x, z)| {
-                if let Some((min_x, min_z, max_x, max_z)) = bounds
-                    && (x < min_x || x > max_x || z < min_z || z > max_z)
-                {
-                    return false;
-                }
-                levels.random_ticking(x, z) && ticking_chunk(&self.world, x, z)
-            })
-            .collect();
+        let debug = self.world_debug;
+        if !debug {
+            let levels = self.tickets.levels();
+            let bounds = levels.random_tick_bounds();
+            // Keep the world map's chunk order, including empty chunks
+            // (tick_chunk_random still draws for precipitation in those).
+            scratch.ticking.extend(
+                self.world
+                    .chunks
+                    .keys()
+                    .copied()
+                    .filter(|&(x, z)| {
+                        if let Some((min_x, min_z, max_x, max_z)) = bounds
+                            && (x < min_x || x > max_x || z < min_z || z > max_z)
+                        {
+                            return false;
+                        }
+                        levels.random_ticking(x, z) && ticking_chunk(&self.world, x, z)
+                    }),
+            );
+        }
         laps.lap("tb_chunks");
         // Entity.checkInsideBlocks for the plates, tripwires, detector rails and
         // buttons under the players (the host and the LAN guests), the minecarts
         // and the arrows (the mobs and other entities are added in `with_level`
         // below).
-        let mut inside = Vec::new();
         let guests = self.lan_block_trigger_boxes();
         let boxes = self
             .player
             .iter()
             .filter(|_| !self.spectator())
             .map(|p| {
-                let w = f64::from(p.dimensions.width) / 2.0;
+                let w = f64::from(p.dimensions.width) * 0.5;
                 let h = f64::from(p.dimensions.height);
                 (
                     [p.position.x - w, p.position.y, p.position.z - w],
@@ -5332,7 +5398,7 @@ impl Game<'_> {
             for x in (lo[0] + 1e-7).floor() as i32..=(hi[0] - 1e-7).floor() as i32 {
                 for y in (lo[1] + 1e-7).floor() as i32..=(hi[1] - 1e-7).floor() as i32 {
                     for z in (lo[2] + 1e-7).floor() as i32..=(hi[2] - 1e-7).floor() as i32 {
-                        inside.push(BlockPos::new(x, y, z));
+                        scratch.inside.push(BlockPos::new(x, y, z));
                     }
                 }
             }
@@ -5346,19 +5412,22 @@ impl Game<'_> {
             .iter()
             .filter(|p| p.arrow.is_some())
         {
-            inside.extend(horizon_client::arrows::blocks_inside(
-                p.previous, p.position,
-            ));
+            scratch
+                .inside
+                .extend(horizon_client::arrows::blocks_inside(
+                    p.previous, p.position,
+                ));
         }
         for t in &self.tridents {
-            inside.extend(horizon_client::arrows::blocks_inside(
-                t.position, t.position,
-            ));
+            scratch
+                .inside
+                .extend(horizon_client::arrows::blocks_inside(
+                    t.position, t.position,
+                ));
         }
         // BigDripleafBlock.entityInside also asks whether the player stands on
         // the ground and how high its feet are: the leaves its box's feet
         // layer is inside (the host and the LAN guests).
-        let mut standing = Vec::new();
         let feet = self
             .player
             .iter()
@@ -5367,7 +5436,7 @@ impl Game<'_> {
                 (
                     [p.position.x, p.position.y, p.position.z],
                     p.ground.on_ground,
-                    f64::from(p.dimensions.width) / 2.0,
+                    f64::from(p.dimensions.width) * 0.5,
                 )
             })
             .chain(
@@ -5379,7 +5448,9 @@ impl Game<'_> {
             let y = (at[1] + 1e-7).floor() as i32;
             for x in (at[0] - w + 1e-7).floor() as i32..=(at[0] + w - 1e-7).floor() as i32 {
                 for z in (at[2] - w + 1e-7).floor() as i32..=(at[2] + w - 1e-7).floor() as i32 {
-                    standing.push((BlockPos::new(x, y, z), on_ground, at[1]));
+                    scratch
+                        .standing
+                        .push((BlockPos::new(x, y, z), on_ground, at[1]));
                 }
             }
         }
@@ -5389,29 +5460,27 @@ impl Game<'_> {
         let entity_ticking = self.entity_ticking_area();
         self.with_level(|b, level, ticks| {
             // LilyPadBlock.entityInside: a boat inside a lily pad breaks it.
-            let mut boat_cells: Vec<BlockPos> = Vec::new();
             for bounds in level.boat_trigger_boxes() {
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
                 for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
                     for y in (lo.y + 1e-7).floor() as i32..=(hi.y - 1e-7).floor() as i32 {
                         for z in (lo.z + 1e-7).floor() as i32..=(hi.z - 1e-7).floor() as i32 {
-                            boat_cells.push(BlockPos::new(x, y, z));
+                            scratch.boat_cells.push(BlockPos::new(x, y, z));
                         }
                     }
                 }
             }
-            for pos in boat_cells {
+            for &pos in &scratch.boat_cells {
                 b.boat_inside(level, ticks, pos);
             }
             // The mobs and the other entities (items, orbs, projectiles...) too.
-            let mut touched: Vec<BlockPos> = Vec::new();
             use entity::{Entity as _, for_each_entity};
             let mut touch = |bounds: Aabb| {
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
                 for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
                     for y in (lo.y + 1e-7).floor() as i32..=(hi.y - 1e-7).floor() as i32 {
                         for z in (lo.z + 1e-7).floor() as i32..=(hi.z - 1e-7).floor() as i32 {
-                            touched.push(BlockPos::new(x, y, z));
+                            scratch.touched.push(BlockPos::new(x, y, z));
                         }
                     }
                 }
@@ -5435,7 +5504,7 @@ impl Game<'_> {
             for &bounds in &level.trigger_extras {
                 touch(bounds);
             }
-            for pos in inside {
+            for &pos in &scratch.inside {
                 b.entity_inside(level, ticks, pos);
             }
             // The touched blocks go once each, in (x, y, z) order. Only an
@@ -5444,85 +5513,113 @@ impl Game<'_> {
             // at (they are still not sensing), and only the few sensing ones
             // are sorted. Once a block changes, every later one goes, as the
             // whole sorted list would.
-            let key = |p: &BlockPos| (p.x, p.y, p.z);
-            let (mut sensing, rest): (Vec<_>, Vec<_>) = touched
-                .into_iter()
-                .partition(|p| b.senses_entities(level.world.block(p.x, p.y, p.z)));
-            sensing.sort_unstable_by_key(key);
-            sensing.dedup();
-            let looked = (
-                level.world.revision,
-                level.world.chunks.membership_revision(),
-            );
-            let mut i = 0;
-            while i < sensing.len() {
-                let pos = sensing[i];
-                b.entity_inside(level, ticks, pos);
-                i += 1;
-                let now = (
-                    level.world.revision,
-                    level.world.chunks.membership_revision(),
-                );
-                if now != looked {
-                    let mut later: Vec<_> = rest
-                        .into_iter()
-                        .chain(sensing.drain(i..))
-                        .filter(|p| key(p) > key(&pos))
-                        .collect();
-                    later.sort_unstable_by_key(key);
-                    later.dedup();
-                    for pos in later {
-                        b.entity_inside(level, ticks, pos);
+            if !scratch.touched.is_empty() {
+                let key = |p: &BlockPos| (p.x, p.y, p.z);
+                let mut cached_chunk = None;
+                for &p in &scratch.touched {
+                    let ck = (p.x >> 4, p.z >> 4);
+                    let chunk = match cached_chunk {
+                        Some((k, c)) if k == ck => c,
+                        _ => {
+                            let c = level.world.chunks.get(&ck);
+                            cached_chunk = Some((ck, c));
+                            c
+                        }
+                    };
+                    let state = chunk.map_or(level.world.air, |c| {
+                        c.block(p.x & 15, p.y, p.z & 15)
+                    });
+                    if b.senses_entities(state) {
+                        scratch.sensing.push(p);
+                    } else {
+                        scratch.rest.push(p);
                     }
-                    break;
+                }
+                if !scratch.sensing.is_empty() {
+                    if scratch.sensing.len() > 1 {
+                        scratch.sensing.sort_unstable_by_key(key);
+                        scratch.sensing.dedup();
+                    }
+                    let looked = (
+                        level.world.revision,
+                        level.world.chunks.membership_revision(),
+                    );
+                    let mut i = 0;
+                    while i < scratch.sensing.len() {
+                        let pos = scratch.sensing[i];
+                        b.entity_inside(level, ticks, pos);
+                        i += 1;
+                        let now = (
+                            level.world.revision,
+                            level.world.chunks.membership_revision(),
+                        );
+                        if now != looked {
+                            let mut later: Vec<BlockPos> = scratch
+                                .rest
+                                .iter()
+                                .copied()
+                                .chain(scratch.sensing[i..].iter().copied())
+                                .filter(|p| key(p) > key(&pos))
+                                .collect();
+                            later.sort_unstable_by_key(key);
+                            later.dedup();
+                            for pos in later {
+                                b.entity_inside(level, ticks, pos);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
-            for (pos, on_ground, feet_y) in standing {
+            for &(pos, on_ground, feet_y) in &scratch.standing {
                 b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y);
             }
         });
-        self.process_level_events()?;
+        if !self.level_events.is_empty() {
+            self.process_level_events()?;
+        }
         laps.lap("tb_entity_inside");
         // ServerLevel.tick: a Debug world runs no scheduled block or fluid ticks, and
         // ServerChunkCache.tickChunks no random ticks.
-        let debug = self.world_debug;
         if !debug {
             self.tick_scheduled()?;
-        }
-        self.with_level(|b, level, ticks| {
-            horizon_client::spans::time("random_ticks", || {
-                for (x, z) in ticking.into_iter().filter(|_| !debug) {
-                    // The last answer, asked from Y `from` at a world revision:
-                    // the next ticking section and its mask. It stands for a
-                    // later Y up to that section's until a block changes.
-                    let mut last: Option<(u64, i32, Option<(i32, std::rc::Rc<_>)>)> = None;
-                    let pos = horizon_core::position::ChunkPos::new(x, z);
-                    b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
-                        let revision = level.world.revision;
-                        let stands = last.as_ref().is_some_and(|(r, f, next)| {
-                            *r == revision
-                                && *f <= from
-                                && next.as_ref().is_none_or(|(y, _)| from <= *y)
-                        });
-                        if !stands {
-                            let next = level.world.chunks.get(&(x, z)).and_then(|chunk| {
-                                level.random_tick_sections.next_masked(
-                                    (x, z),
-                                    chunk,
-                                    level.facts,
-                                    |id| b.random_tick_candidate(BlockStateId(id)),
-                                    from,
-                                )
+            if !scratch.ticking.is_empty() {
+                self.with_level(|b, level, ticks| {
+                    horizon_client::spans::time("random_ticks", || {
+                        for &(x, z) in &scratch.ticking {
+                            // The last answer, asked from Y `from` at a world revision:
+                            // the next ticking section and its mask. It stands for a
+                            // later Y up to that section's until a block changes.
+                            let mut last: Option<(u64, i32, Option<(i32, std::rc::Rc<_>)>)> = None;
+                            let pos = horizon_core::position::ChunkPos::new(x, z);
+                            b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
+                                let revision = level.world.revision;
+                                let stands = last.as_ref().is_some_and(|(r, f, next)| {
+                                    *r == revision
+                                        && *f <= from
+                                        && next.as_ref().is_none_or(|(y, _)| from <= *y)
+                                });
+                                if !stands {
+                                    let next = level.world.chunks.get(&(x, z)).and_then(|chunk| {
+                                        level.random_tick_sections.next_masked(
+                                            (x, z),
+                                            chunk,
+                                            level.facts,
+                                            |id| b.random_tick_candidate(BlockStateId(id)),
+                                            from,
+                                        )
+                                    });
+                                    last = Some((revision, from, next));
+                                }
+                                last.as_ref()
+                                    .and_then(|(_, _, next)| next.as_ref())
+                                    .map(|(y, mask)| (*y, Some(mask.clone())))
                             });
-                            last = Some((revision, from, next));
                         }
-                        last.as_ref()
-                            .and_then(|(_, _, next)| next.as_ref())
-                            .map(|(y, mask)| (*y, Some(mask.clone())))
                     });
-                }
-            });
-        });
+                });
+            }
+        }
         laps = horizon_client::spans::laps();
         let sent = self.lan_broadcast_changes();
         laps.lap("tb_broadcast");
@@ -5530,7 +5627,9 @@ impl Game<'_> {
             b.run_block_events(level, ticks);
         });
         laps.lap("tb_block_events");
-        self.process_level_events()?;
+        if !self.level_events.is_empty() {
+            self.process_level_events()?;
+        }
         laps.lap("tb_level_events");
         self.sync_moving_pistons();
         laps.lap("tb_pistons");
@@ -8185,12 +8284,19 @@ impl Game<'_> {
         // copy of it finished moving, so a slow tick rate shows it slide
         // (#8430).
         if let (Some(sent), Some(log)) = (sent, self.world.block_log.as_mut()) {
-            self.world.block_log_held = log.split_off(sent.min(log.len()));
+            let at = sent.min(log.len());
+            self.world.block_log_held.clear();
+            if at < log.len() {
+                self.world.block_log_held.extend(log.drain(at..));
+            }
         }
         horizon_client::spans::time("tick_lan", || self.tick_lan(false));
-        let held = std::mem::take(&mut self.world.block_log_held);
-        if let Some(log) = self.world.block_log.as_mut() {
-            log.extend(held);
+        if !self.world.block_log_held.is_empty() {
+            if let Some(log) = self.world.block_log.as_mut() {
+                log.extend(self.world.block_log_held.drain(..));
+            } else {
+                self.world.block_log_held.clear();
+            }
         }
         self.tick_friends();
         horizon_client::spans::time("tick_hand", || self.tick_hand());
@@ -15534,29 +15640,13 @@ impl Game<'_> {
         }
         self.render_frame()
     }
-    fn render_frame(&mut self) -> Result<bool> {
-        let prepare = spans::guard("prepare");
-        let mut pr = spans::laps();
-        // The window's GPU holds the atlas: its copy in memory is kept
-        // compressed (a no-op once it is).
-        if self.renderer.is_some() {
-            self.gui.atlas.pack_pixels();
-            self.pack.render.pixels.pack();
-        }
-        // Before any text of this frame: a full glyph region starts over.
-        self.gui.atlas.font.begin_frame();
-        if self.clock.still() {
-            // Obfuscated text picks the same glyphs in a frame of the same world tick.
-            self.gui.atlas.font.reseed(self.visual_ticks() as i64);
-        }
-        self.glint_frame = self.capture_glint_frame();
-        if self.renderer.as_mut().is_some_and(|r| r.display_changed()) {
-            self.apply_ui_settings();
-        }
-        self.observe_screen();
-        // `Gui.setScreen` clears the focus of the screen it leaves: a menu
-        // that comes back starts with no widget highlighted.
-        self.drop_left_screen_focus();
+    #[cold]
+    #[inline(never)]
+    fn render_loading_screen<G>(
+        &mut self,
+        prepare: G,
+        mut lap: impl FnMut(&'static str),
+    ) -> Result<bool> {
         // Minecraft.doWorldLoad: the LevelLoadingScreen while single player's
         // server starts, with the server's chunk map and progress.
         if let Some(starting) = &self.integrated_starting {
@@ -15578,7 +15668,7 @@ impl Game<'_> {
                         upgrade,
                         self.cursor,
                     );
-                    pr.lap("pr_loading");
+                    lap("pr_loading");
                     drop(prepare);
                     return renderer.render(&loading_frame(&hud));
                 }
@@ -15619,7 +15709,7 @@ impl Game<'_> {
                     Some(&status),
                     progress,
                 );
-                pr.lap("pr_loading");
+                lap("pr_loading");
                 drop(prepare);
                 return renderer.render(&loading_frame(&hud));
             }
@@ -15637,7 +15727,7 @@ impl Game<'_> {
                     loader.progress.line(),
                     loader.progress.fraction(),
                 );
-                pr.lap("pr_loading");
+                lap("pr_loading");
                 drop(prepare);
                 return renderer.render(&loading_frame(&hud));
             }
@@ -15655,11 +15745,42 @@ impl Game<'_> {
                     reload.progress.fraction(),
                     self.settings.file.bool("darkMojangStudiosBackground"),
                 );
-                pr.lap("pr_loading");
+                lap("pr_loading");
                 drop(prepare);
                 return renderer.render(&loading_frame(&hud));
             }
             return Ok(false);
+        }
+        Ok(false)
+    }
+    fn render_frame(&mut self) -> Result<bool> {
+        let prepare = spans::guard("prepare");
+        let mut pr = spans::laps();
+        // The window's GPU holds the atlas: its copy in memory is kept
+        // compressed (a no-op once it is).
+        if self.renderer.is_some() {
+            self.gui.atlas.pack_pixels();
+            self.pack.render.pixels.pack();
+        }
+        // Before any text of this frame: a full glyph region starts over.
+        self.gui.atlas.font.begin_frame();
+        if self.clock.still() {
+            // Obfuscated text picks the same glyphs in a frame of the same world tick.
+            self.gui.atlas.font.reseed(self.visual_ticks() as i64);
+        }
+        self.glint_frame = self.capture_glint_frame();
+        if self.renderer.as_mut().is_some_and(|r| r.display_changed()) {
+            self.apply_ui_settings();
+        }
+        self.observe_screen();
+        // `Gui.setScreen` clears the focus of the screen it leaves: a menu
+        // that comes back starts with no widget highlighted.
+        self.drop_left_screen_focus();
+        if self.integrated_starting.is_some()
+            || self.pending_entry.is_some()
+            || self.pack_reload.is_some()
+        {
+            return self.render_loading_screen(prepare, |name| pr.lap(name));
         }
         let Some(size) = self
             .renderer
@@ -15694,36 +15815,29 @@ impl Game<'_> {
                 self.view.eye_rotation,
             )
         });
-        let (camera, underwater, view_yaw, view_pitch) = match view {
-            Some((c, yaw, pitch)) => {
-                let s =
-                    self.world
-                        .block(c.x.floor() as i32, c.y.floor() as i32, c.z.floor() as i32);
-                (c, self.res.facts().get(s).fluid == Fluid::Water, yaw, pitch)
-            }
-            None => (
-                glam::DVec3::new(0.5, 100.0, 0.5),
-                false,
-                self.yaw,
-                self.pitch,
-            ),
+        let (camera, view_yaw, view_pitch) = match view {
+            Some((c, yaw, pitch)) => (c, yaw, pitch),
+            None => (glam::DVec3::new(0.5, 100.0, 0.5), self.yaw, self.pitch),
+        };
+        let cam_floor = [camera.x.floor(), camera.y.floor(), camera.z.floor()];
+        let block = [cam_floor[0] as i32, cam_floor[1] as i32, cam_floor[2] as i32];
+        let (underwater, cave_culling, biome) = {
+            let chunk = self.world.chunks.get(&(block[0] >> 4, block[2] >> 4));
+            let state = chunk.map_or(self.world.air, |c| {
+                c.block(block[0] & 15, block[1], block[2] & 15)
+            });
+            let facts = self.res.facts().get(state);
+            (
+                view.is_some() && facts.fluid == Fluid::Water,
+                // The camera inside an opaque block sees nothing through it: disable.
+                self.settings.horizon.cave_culling && !facts.solid_render,
+                chunk.map_or(0, |c| c.biome(block[0], block[1], block[2])),
+            )
         };
         pr.lap("pr_camera");
         self.audio
             .set_listener([camera.x, camera.y, camera.z], view_yaw, view_pitch);
         pr.lap("pr_listener");
-        let block = [
-            camera.x.floor() as i32,
-            camera.y.floor() as i32,
-            camera.z.floor() as i32,
-        ];
-        // The camera inside an opaque block sees nothing through it: disable.
-        let cave_culling = self.settings.horizon.cave_culling
-            && !self
-                .res
-                .facts()
-                .get(self.world.block(block[0], block[1], block[2]))
-                .solid_render;
         // The cave culling search runs on its worker while the frame is prepared.
         if cave_culling
             && self.title.is_none()
@@ -15734,12 +15848,6 @@ impl Game<'_> {
             });
         }
         pr.lap("pr_occlusion");
-        let biome = self
-            .world
-            .chunks
-            .get(&(block[0] >> 4, block[2] >> 4))
-            .map(|c| c.biome(block[0], block[1], block[2]))
-            .unwrap_or(0);
         let environment = self.dim_environment();
         // EnvironmentAttributeProbe: the spatially interpolated biome colours,
         // Gaussian-weighted over the noise biomes around the camera (plains
@@ -15747,11 +15855,22 @@ impl Game<'_> {
         let biomes = world_biomes!(self);
         let weights = {
             let chunks = &self.world.chunks;
-            let plains = biomes.id("minecraft:plains");
+            let mut plains = None;
+            let mut cached = None;
             horizon_client::biome::gaussian_weights(camera.to_array(), |qx, qy, qz| {
-                chunks
-                    .get(&(qx >> 2, qz >> 2))
-                    .map_or(plains, |c| c.biome(qx * 4, qy * 4, qz * 4))
+                let key = (qx >> 2, qz >> 2);
+                let chunk = match cached {
+                    Some((k, c)) if k == key => c,
+                    _ => {
+                        let c = chunks.get(&key);
+                        cached = Some((key, c));
+                        c
+                    }
+                };
+                match chunk {
+                    Some(c) => c.biome(qx * 4, qy * 4, qz * 4),
+                    None => *plains.get_or_insert_with(|| biomes.id("minecraft:plains")),
+                }
             })
         };
         let blend = |pick: fn(&horizon_client::biome::BiomeInfo) -> Option<u32>, base: [f32; 3]| {
@@ -15816,19 +15935,29 @@ impl Game<'_> {
         pr.lap("pr_primitives");
         let at = camera.to_array();
         // GameRenderer.render3dHud: the debug crosshair, first person with the HUD shown.
-        let mut crosshair = horizon_client::gizmos::Gizmos::default();
-        if debug_crosshair_drawn(
+        let debug_crosshair = if debug_crosshair_drawn(
             self.debug_crosshair(),
             self.camera_type.first_person(),
             self.ui.hide_gui,
             self.shows_panorama(),
         ) {
+            let mut crosshair = horizon_client::gizmos::Gizmos::default();
             let scale = HudBatch::new(size).scale;
             crosshair.debug_crosshair(at, view_pitch, view_yaw, scale);
-        }
-        let debug_lines = horizon_client::gizmos::camera_relative(&lines, at, view);
-        let debug_lines_on_top = horizon_client::gizmos::camera_relative(&on_top, at, view);
-        let debug_crosshair = horizon_client::gizmos::camera_relative(&crosshair.on_top, at, view);
+            horizon_client::gizmos::camera_relative(&crosshair.on_top, at, view)
+        } else {
+            Vec::new()
+        };
+        let debug_lines = if lines.is_empty() {
+            Vec::new()
+        } else {
+            horizon_client::gizmos::camera_relative(&lines, at, view)
+        };
+        let debug_lines_on_top = if on_top.is_empty() {
+            Vec::new()
+        } else {
+            horizon_client::gizmos::camera_relative(&on_top, at, view)
+        };
         // LevelExtractor.extractBlockOutline: model translucency controls draw order.
         let mut outline_after_terrain = false;
         // GameRenderer.shouldRenderBlockOutline: not with the HUD hidden (F1), and only for a
@@ -15837,10 +15966,11 @@ impl Game<'_> {
         // does not open menus for spectators, so those never show it. An open
         // screen does not hide it: vanilla checks the HUD and the game mode, not the screen.
         let adventure = self.mode == horizon_client::command::args::GameMode::Adventure;
-        let outline = if !self.ui.hide_gui && (self.may_build() || adventure) {
+        let may_build = !self.ui.hide_gui && self.may_build();
+        let outline = if !self.ui.hide_gui && (may_build || adventure) {
             self.pick()
                 .filter(|h| {
-                    self.may_build()
+                    may_build
                         || !self.block_action_restricted(h.pos)
                         || self.can_place_on_in_adventure(h.pos)
                 })
@@ -15910,7 +16040,7 @@ impl Game<'_> {
         let fov_degrees = if title {
             85.0
         } else {
-            self.fov_degrees(camera_alpha as f32, camera.to_array())
+            self.fov_degrees(camera_alpha as f32, at)
         };
         let bob = if title {
             glam::Mat4::IDENTITY
@@ -15922,6 +16052,7 @@ impl Game<'_> {
         } else {
             self.spinning_matrix(camera_alpha as f32)
         };
+        let bob_spin = bob * spin;
         let terrain_distance = self.terrain_distance();
         let distance = (terrain_distance * 16) as f32;
         let depth_far =
@@ -15932,7 +16063,7 @@ impl Game<'_> {
         self.native_camera_frame = (mods_read_camera && !title).then(|| {
             let partial = camera_alpha as f32;
             horizon_client::mod_api::NativeCamera {
-                position: camera.to_array(),
+                position: at,
                 eye_height: self.view.eye_height_old
                     + (self.view.eye_height - self.view.eye_height_old) * partial,
                 partial_tick: partial,
@@ -15941,8 +16072,7 @@ impl Game<'_> {
                 fov_degrees,
                 near: 0.05,
                 far: depth_far,
-                view: (bob * spin * horizon_client::camera::view_matrix(yaw, pitch))
-                    .to_cols_array(),
+                view: (bob_spin * view).to_cols_array(),
                 projection: glam::Mat4::perspective_rh(
                     fov_degrees.to_radians(),
                     size[0] as f32 / size[1].max(1) as f32,
@@ -15960,16 +16090,15 @@ impl Game<'_> {
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
         self.resolve_inline_profiles(&hud.inline_profiles);
         pr.lap("pr_hud");
-        self.locator_camera =
-            (!title).then_some((camera.to_array(), view_yaw, view_pitch, fov_degrees));
+        self.locator_camera = (!title).then_some((at, view_yaw, view_pitch, fov_degrees));
         let requested_post_effects = self.requested_post_effects();
         self.view_frustum = self
             .renderer
             .as_ref()
-            .map(|r| r.camera_frustum(fov_degrees, yaw, pitch, bob * spin, depth_far));
+            .map(|r| r.camera_frustum(fov_degrees, yaw, pitch, bob_spin, depth_far));
         let billboard_frustum = if self.settings.horizon.taa {
             self.renderer.as_ref().map(|r| {
-                r.camera_frustum_with_jitter(fov_degrees, yaw, pitch, bob * spin, depth_far)
+                r.camera_frustum_with_jitter(fov_degrees, yaw, pitch, bob_spin, depth_far)
             })
         } else {
             self.view_frustum
@@ -16010,18 +16139,16 @@ impl Game<'_> {
         // The dragon is drawn in every dimension, as any entity: a dragon
         // summoned outside the End (the server's AddEntity) is shown too.
         if !title {
-            let mut dragon = Vec::new();
-            self.dragon_geometry(camera, alpha, &mut dragon, &mut additive);
-            self.dragon_fireball_geometry(camera, alpha, &mut dragon);
-            entities.extend(dragon);
+            self.dragon_geometry(camera, alpha, &mut entities, &mut additive);
+            self.dragon_fireball_geometry(camera, alpha, &mut entities);
         }
         pr.lap("pr_dragon_bolts");
+        let has_darkness = self.potions.effects.get("darkness").is_some();
+        let has_blindness = self.potions.effects.get("blindness").is_some();
+        let effect_blocks_sky = has_darkness || has_blindness;
         let (celestial, stars) = if title {
             (Vec::new(), None)
-        } else if self.dim == Dim::Overworld
-            && self.potions.effects.get("darkness").is_none()
-            && self.potions.effects.get("blindness").is_none()
-        {
+        } else if self.dim == Dim::Overworld && !effect_blocks_sky {
             // Camera.doesMobEffectBlockSky: no sun, moon or stars.
             self.celestial_geometry(&sky, rain)
         } else if self.dim == Dim::End && self.settings.horizon.sky {
@@ -16029,7 +16156,7 @@ impl Game<'_> {
         } else {
             (Vec::new(), None)
         };
-        self.custom_sky_frame([camera.x, camera.y, camera.z], &sky, (rain, thunder), title);
+        self.custom_sky_frame(at, &sky, (rain, thunder), title);
         pr.lap("pr_celestial");
         let (mut hand, hand_items) = if title || self.scoping() {
             Default::default()
@@ -16039,9 +16166,9 @@ impl Game<'_> {
         // GameRenderer.render3dHud: the screen effects after the hand, in
         // its pass (the hand pass draws with `bob * view`).
         if !title {
-            let view = bob * horizon_client::camera::view_matrix(yaw, pitch);
+            let hand_view = bob * view;
             let aspect = size[0] as f32 / size[1].max(1) as f32;
-            self.item_activation_geometry(camera_alpha as f32, view, aspect, &mut hand);
+            self.item_activation_geometry(camera_alpha as f32, hand_view, aspect, &mut hand);
         }
         pr.lap("pr_hand");
         let screen = if title {
@@ -16065,7 +16192,7 @@ impl Game<'_> {
             Vec::new()
         };
         let border = (!title)
-            .then(|| self.border_draw(camera.to_array(), alpha as f32))
+            .then(|| self.border_draw(at, alpha as f32))
             .flatten();
         let see_through = std::mem::take(&mut self.see_through_vertices);
         pr.lap("pr_weather_border");
@@ -16088,7 +16215,35 @@ impl Game<'_> {
         // Map textures and font glyphs changed while building this frame's
         // geometry (game/maps.rs, world text) upload with this batch; draining
         // map_patches any earlier leaves them a frame behind.
-        hud.patches.append(&mut self.map_patches);
+        if !self.map_patches.is_empty() {
+            hud.patches.append(&mut self.map_patches);
+        }
+        let boss_world_fog = self.boss_overlay.should_create_world_fog();
+        let sky_blocked = effect_blocks_sky
+            || boss_world_fog
+            || horizon_client::fog::sky_pass_skipped(
+                horizon_client::fog::fog_type(
+                    &self.world,
+                    self.res.facts(),
+                    at,
+                    &self.near_plane(),
+                ),
+                false,
+                false,
+            );
+        let shader_game_time = ((self.world.game_time % 24000) as f32 + alpha as f32) / 24000.0;
+        let end_sky_rect = self
+            .gui
+            .atlas
+            .sprites
+            .get("environment/end_sky")
+            .copied();
+        let end_portal_rect = self
+            .gui
+            .atlas
+            .sprites
+            .get("entity/end_portal/end_portal")
+            .copied();
         let entity_spans = std::mem::take(self.entity_spans.get_mut());
         let entity_motion = std::mem::take(self.entity_motion.get_mut());
         let entity_motion_posed = std::mem::take(self.entity_motion_posed.get_mut());
@@ -16127,26 +16282,11 @@ impl Game<'_> {
                 self.water_plane(camera)
             },
             title,
-            sky_blocked: horizon_client::fog::sky_pass_skipped(
-                horizon_client::fog::fog_type(
-                    &self.world,
-                    self.res.facts(),
-                    [camera.x, camera.y, camera.z],
-                    &self.near_plane(),
-                ),
-                self.potions.effects.get("blindness").is_some()
-                    || self.potions.effects.get("darkness").is_some(),
-                self.boss_overlay.should_create_world_fog(),
-            ),
+            sky_blocked,
             skybox: self.dim == Dim::Overworld && self.settings.horizon.sky,
             end_sky: self.dim == Dim::End && self.settings.horizon.sky,
-            end_sky_sprite: self
-                .gui
-                .atlas
-                .sprites
-                .get("environment/end_sky")
-                .map(|r| [r.u0, r.v0, r.u1, r.v1]),
-            boss_world_fog: self.boss_overlay.should_create_world_fog(),
+            end_sky_sprite: end_sky_rect.map(|r| [r.u0, r.v0, r.u1, r.v1]),
+            boss_world_fog,
             environment_fog: (self.dim == Dim::Nether).then_some((sky.fog_start, sky.fog_end)),
             cave_culling,
             water_fog,
@@ -16205,32 +16345,27 @@ impl Game<'_> {
             stars: stars.filter(|_| self.settings.horizon.sky || title),
             hand: &hand,
             hand_items: &hand_items,
-            hand_fov_degrees: self.hud_fov_degrees(camera_alpha as f32, camera.to_array()),
+            hand_fov_degrees: self.hud_fov_degrees(camera_alpha as f32, at),
             screen: &screen,
             pack: pack_inputs,
             border,
             game_time: self.world.game_time as f32,
-            shader_game_time: ((self.world.game_time % 24000) as f32 + alpha as f32) / 24000.0,
+            shader_game_time,
             crumbling_sprite: self
                 .gui
                 .atlas
                 .sprites
                 .get("block/destroy_stage_0")
                 .map_or([0.0; 4], |r| [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0]),
-            end_portal_sprites: ["environment/end_sky", "entity/end_portal/end_portal"].map(|n| {
-                self.gui
-                    .atlas
-                    .sprites
-                    .get(n)
-                    .map_or([0.0; 4], |r| [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0])
-            }),
+            end_portal_sprites: [
+                end_sky_rect.map_or([0.0; 4], |r| [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0]),
+                end_portal_rect.map_or([0.0; 4], |r| [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0]),
+            ],
             ticks: self.texture_clock(),
             darkness: self.darkness_lighting(alpha as f32),
             night_vision: self.night_vision_intensity(alpha as f32),
             block_flicker: self.fog.block_light_flicker,
-            boss_darken: self
-                .boss_overlay
-                .darken_amount(self.clock.fraction() as f32),
+            boss_darken: self.boss_overlay.darken_amount(alpha as f32),
             menu_blur: self.menu_blur(),
             post_effects: horizon_client::post_chain::Request {
                 effects: &requested_post_effects,
@@ -16238,17 +16373,13 @@ impl Game<'_> {
                 menu_blur_radius: self.settings.menu_blur as f32,
                 // GlobalSettingsUniform.update.
                 globals: horizon_client::post_chain::Globals {
-                    camera_block_pos: [
-                        camera.x.floor() as i32,
-                        camera.y.floor() as i32,
-                        camera.z.floor() as i32,
-                    ],
+                    camera_block_pos: block,
                     camera_offset: [
-                        (camera.x.floor() - camera.x) as f32,
-                        (camera.y.floor() - camera.y) as f32,
-                        (camera.z.floor() - camera.z) as f32,
+                        (cam_floor[0] - camera.x) as f32,
+                        (cam_floor[1] - camera.y) as f32,
+                        (cam_floor[2] - camera.z) as f32,
                     ],
-                    game_time: ((self.world.game_time % 24000) as f32 + alpha as f32) / 24000.0,
+                    game_time: shader_game_time,
                     ..Default::default()
                 },
             },
@@ -16641,10 +16772,10 @@ impl Game<'_> {
         }
     }
     fn prepare_lod(&mut self) {
-        let enabled = self.far_terrain_choice().0 > 0
-            && self.renderer.is_some()
+        let enabled = self.title.is_none()
             && self.player.is_some()
-            && self.title.is_none();
+            && self.renderer.is_some()
+            && self.far_terrain_choice().0 > 0;
         if !enabled {
             if self.lod.is_some() || self.lod_source_attempted {
                 self.clear_lod();
@@ -16664,6 +16795,11 @@ impl Game<'_> {
         if self.lod_source_attempted {
             return;
         }
+        self.init_lod_source();
+    }
+    #[cold]
+    #[inline(never)]
+    fn init_lod_source(&mut self) {
         self.lod_source_attempted = true;
         self.lod_level = None;
         let dim = self.dim;
@@ -16790,7 +16926,7 @@ impl Game<'_> {
                 }
             }
         }
-        if self.lod.is_some() {
+        if self.lod.is_some() && !self.world.light_edits.is_empty() {
             for &((x, _, z), _, _) in &self.world.light_edits {
                 self.lod_observe.insert((x >> 4, z >> 4));
             }
@@ -16813,64 +16949,82 @@ impl Game<'_> {
         if self.options.headless {
             self.streaming.mesh = self.renderer.is_some();
         }
+        let had_waiting = !self.spawn_wait.is_empty();
         let areas = self.streaming.extra.len();
-        let waiting = std::mem::take(&mut self.spawn_wait);
-        self.streaming
-            .extra
-            .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
+        if had_waiting {
+            let waiting = std::mem::take(&mut self.spawn_wait);
+            self.streaming
+                .extra
+                .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
+        }
         let (uploads, unloaded) =
             horizon_client::spans::time("streaming", || self.streaming.update(&mut self.world));
-        self.streaming.extra.truncate(areas);
+        if had_waiting {
+            self.streaming.extra.truncate(areas);
+        }
         self.spawn_fresh_chunks();
         // Before the unloaded chunks' block entities are written and dropped.
         self.native_chunks_changed(&unloaded);
         if let Some(lod) = &mut self.lod {
-            self.lod_observe
-                .extend(uploads.iter().map(|(key, _)| (key.0, key.2)));
-            for chunk in &unloaded {
-                self.lod_observe.remove(&(chunk.x, chunk.z));
+            if !uploads.is_empty() {
+                self.lod_observe
+                    .extend(uploads.iter().map(|(key, _)| (key.0, key.2)));
             }
-            // Unloaded columns first (their summaries are all that remains),
-            // then a few resident ones (an edit copies a chunk the worker
-            // still holds). The worker summarizes them.
-            horizon_client::spans::time("lod_observe", || {
+            if !unloaded.is_empty() || !self.lod_observe.is_empty() {
                 for chunk in &unloaded {
-                    lod.observe(chunk.clone(), self.res.facts());
+                    self.lod_observe.remove(&(chunk.x, chunk.z));
                 }
-                while lod.observing() < horizon_client::lod::OBSERVE_AHEAD
-                    && let Some(&key) = self.lod_observe.iter().next()
-                {
-                    self.lod_observe.remove(&key);
-                    if let Some(chunk) = self.world.chunks.get(&key) {
+                // Unloaded columns first (their summaries are all that remains),
+                // then a few resident ones (an edit copies a chunk the worker
+                // still holds). The worker summarizes them.
+                horizon_client::spans::time("lod_observe", || {
+                    for chunk in &unloaded {
                         lod.observe(chunk.clone(), self.res.facts());
                     }
-                }
-            });
+                    while !self.lod_observe.is_empty()
+                        && lod.observing() < horizon_client::lod::OBSERVE_AHEAD
+                    {
+                        let Some(&key) = self.lod_observe.iter().next() else {
+                            break;
+                        };
+                        self.lod_observe.remove(&key);
+                        if let Some(chunk) = self.world.chunks.get(&key) {
+                            lod.observe(chunk.clone(), self.res.facts());
+                        }
+                    }
+                });
+            }
         }
-        let dirty: Vec<_> = unloaded
-            .iter()
-            .filter(|c| self.world.modified.remove(&(c.x, c.z)))
-            .cloned()
-            .collect();
-        let modified = horizon_client::spans::time("with_entities", || self.with_entities(&dirty));
-        horizon_client::spans::time("unload_entities", || self.unload_entities(&unloaded));
         if !unloaded.is_empty() {
+            let dirty: Vec<_> = unloaded
+                .iter()
+                .filter(|c| self.world.modified.remove(&(c.x, c.z)))
+                .cloned()
+                .collect();
+            let modified = if dirty.is_empty() {
+                Vec::new()
+            } else {
+                horizon_client::spans::time("with_entities", || self.with_entities(&dirty))
+            };
+            horizon_client::spans::time("unload_entities", || self.unload_entities(&unloaded));
             let gone: horizon_client::fast_hash::FxHashSet<(i32, i32)> =
                 unloaded.iter().map(|c| (c.x, c.z)).collect();
             self.world
                 .block_entities
                 .unload(|p| gone.contains(&(p.0 >> 4, p.2 >> 4)));
-            self.world
-                .block_names
-                .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
-        }
-        if !modified.is_empty()
-            && let Err(e) = horizon_client::spans::time("save_chunks", || {
-                self.save
-                    .save_later(&modified, self.pack.assets.registry, world_biomes!(self))
-            })
-        {
-            log::warn!("Horizon: failed to save unloaded chunks: {e}");
+            if !self.world.block_names.is_empty() {
+                self.world
+                    .block_names
+                    .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
+            }
+            if !modified.is_empty()
+                && let Err(e) = horizon_client::spans::time("save_chunks", || {
+                    self.save
+                        .save_later(&modified, self.pack.assets.registry, world_biomes!(self))
+                })
+            {
+                log::warn!("Horizon: failed to save unloaded chunks: {e}");
+            }
         }
         let (far_distance, far_reduced) = self.far_terrain_choice();
         // Terrain still on its way from the server (single player's integrated one
@@ -16888,16 +17042,23 @@ impl Game<'_> {
         // `self.renderer.as_mut()` below borrows self mutably for the rest of
         // this function. Cheap: trigonometry on one angle, or None when the
         // view is not zoomed.
-        let lod_aim = self
-            .player
-            .as_ref()
-            .map(|p| [p.position.x, p.position.y, p.position.z])
-            .and_then(|camera| self.lod_aim(camera));
+        let lod_aim = if self.lod.is_some() {
+            self.player
+                .as_ref()
+                .map(|p| [p.position.x, p.position.y, p.position.z])
+                .and_then(|camera| self.lod_aim(camera))
+        } else {
+            None
+        };
         if let Some(renderer) = self.renderer.as_mut() {
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
             // The meshes, once copied, are freed by a worker (`Streaming::free`).
-            if !budgeted && self.pending_uploads.is_empty() && uploads.len() <= AUTO_UPLOADS_AT_ONCE
+            if uploads.is_empty() && self.pending_uploads.is_empty() {
+                // Nothing to upload this frame.
+            } else if !budgeted
+                && self.pending_uploads.is_empty()
+                && uploads.len() <= AUTO_UPLOADS_AT_ONCE
             {
                 horizon_client::spans::time("upload", || {
                     for (key, mesh) in &uploads {
@@ -16911,23 +17072,33 @@ impl Game<'_> {
                 // mesh of a waiting section replaces it, and sections of
                 // chunks no longer loaded are dropped.
                 let pending = &mut self.pending_uploads;
-                let fresh: horizon_client::fast_hash::FxHashSet<(i32, i32, i32)> =
-                    uploads.iter().map(|(k, _)| *k).collect();
                 let chunks = &self.world.chunks;
                 let loaded = |k: &(i32, i32, i32)| chunks.contains_key(&(k.0, k.2));
-                let mut spent: Vec<_> = pending
-                    .extract_if(.., |(k, _)| fresh.contains(k) || !loaded(k))
-                    .collect();
-                for upload in uploads {
-                    if loaded(&upload.0) {
-                        pending.push(upload);
-                    } else {
-                        spent.push(upload);
+                let mut spent = Vec::new();
+                if !uploads.is_empty() {
+                    if !pending.is_empty() {
+                        let fresh: horizon_client::fast_hash::FxHashSet<(i32, i32, i32)> =
+                            uploads.iter().map(|(k, _)| *k).collect();
+                        spent.extend(
+                            pending.extract_if(.., |(k, _)| fresh.contains(k) || !loaded(k)),
+                        );
                     }
+                    for upload in uploads {
+                        if loaded(&upload.0) {
+                            pending.push(upload);
+                        } else {
+                            spent.push(upload);
+                        }
+                    }
+                } else if !pending.is_empty() {
+                    spent.extend(pending.extract_if(.., |(k, _)| !loaded(k)));
                 }
-                let centre = self.streaming.center;
-                let far = |k: &(i32, i32, i32)| (k.0 - centre.0).pow(2) + (k.2 - centre.1).pow(2);
-                pending.sort_unstable_by_key(|(k, _)| std::cmp::Reverse(far(k)));
+                if pending.len() > 1 {
+                    let centre = self.streaming.center;
+                    let far =
+                        |k: &(i32, i32, i32)| (k.0 - centre.0).pow(2) + (k.2 - centre.1).pow(2);
+                    pending.sort_unstable_by_key(|(k, _)| std::cmp::Reverse(far(k)));
+                }
                 let (limit, budget) = if budgeted {
                     (
                         g.chunk_updates as usize,
@@ -16946,9 +17117,12 @@ impl Game<'_> {
                 } else {
                     AUTO_UPLOAD_TIME
                 };
-                let started = Instant::now();
+                let started = (auto && !pending.is_empty()).then(Instant::now);
                 while let Some((_, mesh)) = pending.last() {
-                    if auto && count > 0 && started.elapsed() >= auto_time {
+                    if let Some(started) = started
+                        && count > 0
+                        && started.elapsed() >= auto_time
+                    {
                         break;
                     }
                     let size = ((mesh.solid.len() + mesh.translucent.len())
@@ -16965,9 +17139,13 @@ impl Game<'_> {
                     count += 1;
                     bytes += size;
                 }
-                self.streaming.free(spent);
+                if !spent.is_empty() {
+                    self.streaming.free(spent);
+                }
             }
-            renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
+            if !unloaded.is_empty() {
+                renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
+            }
             // Meshes in the works are the view's terrain while it is new, then edits'.
             let meshing = self.streaming.busy() || !self.pending_uploads.is_empty();
             let sampling = self.lod.as_ref().is_some_and(|lod| lod.sampling());

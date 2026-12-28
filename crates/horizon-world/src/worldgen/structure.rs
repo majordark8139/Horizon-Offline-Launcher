@@ -26,9 +26,11 @@ use crate::{
     nbt::{self, Limits},
     registry::{BlockRegistry, BlockStateId},
 };
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 use horizon_core::geometry::Direction;
 use processor::ProcessorList;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     io::Read,
     path::{Path, PathBuf},
@@ -50,6 +52,7 @@ impl Rotation {
         Self::Clockwise180,
         Self::Counterclockwise90,
     ];
+    #[inline]
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "none" => Self::None,
@@ -63,20 +66,25 @@ impl Rotation {
     pub fn random(random: &mut impl horizon_core::random::RandomSource) -> Self {
         Self::ALL[random.next_int_bound(4).unwrap_or(0) as usize]
     }
+    #[inline]
     pub fn rotate_direction(self, direction: Direction) -> Direction {
-        if matches!(direction, Direction::Up | Direction::Down) {
-            return direction;
-        }
-        let order = [
+        let index = match direction {
+            Direction::North => 0,
+            Direction::East => 1,
+            Direction::South => 2,
+            Direction::West => 3,
+            Direction::Up | Direction::Down => return direction,
+        };
+        const ORDER: [Direction; 4] = [
             Direction::North,
             Direction::East,
             Direction::South,
             Direction::West,
         ];
-        let index = order.iter().position(|d| *d == direction).unwrap();
-        order[(index + self as usize) % 4]
+        ORDER[(index + self as usize) % 4]
     }
     /// `Rotation.getSerializedName`: the value of `Rotation.CODEC`.
+    #[inline]
     pub fn serialized_name(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -85,10 +93,12 @@ impl Rotation {
             Self::Counterclockwise90 => "counterclockwise_90",
         }
     }
+    #[inline]
     pub fn get_rotated(self, other: Self) -> Self {
         Self::ALL[(self as usize + other as usize) % 4]
     }
     /// `Rotation.name()`, as structure pieces save it.
+    #[inline]
     pub fn saved_name(self) -> &'static str {
         match self {
             Self::None => "NONE",
@@ -106,6 +116,7 @@ pub enum Mirror {
 }
 impl Mirror {
     /// `Mirror.name()`, as structure pieces save it.
+    #[inline]
     pub fn saved_name(self) -> &'static str {
         match self {
             Self::None => "NONE",
@@ -122,44 +133,73 @@ pub struct BoundingBox {
     pub max: [i32; 3],
 }
 impl BoundingBox {
+    #[inline]
     pub fn new(min: [i32; 3], max: [i32; 3]) -> Self {
         Self { min, max }
     }
+    #[inline]
     pub fn from_corners(a: [i32; 3], b: [i32; 3]) -> Self {
         Self {
-            min: std::array::from_fn(|i| a[i].min(b[i])),
-            max: std::array::from_fn(|i| a[i].max(b[i])),
+            min: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+            max: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
         }
     }
+    #[inline]
     pub fn moved(self, d: [i32; 3]) -> Self {
         Self {
-            min: std::array::from_fn(|i| self.min[i] + d[i]),
-            max: std::array::from_fn(|i| self.max[i] + d[i]),
+            min: [self.min[0] + d[0], self.min[1] + d[1], self.min[2] + d[2]],
+            max: [self.max[0] + d[0], self.max[1] + d[1], self.max[2] + d[2]],
         }
     }
+    #[inline]
     pub fn is_inside(&self, p: [i32; 3]) -> bool {
-        (0..3).all(|i| p[i] >= self.min[i] && p[i] <= self.max[i])
+        p[0] >= self.min[0]
+            && p[0] <= self.max[0]
+            && p[1] >= self.min[1]
+            && p[1] <= self.max[1]
+            && p[2] >= self.min[2]
+            && p[2] <= self.max[2]
     }
+    #[inline]
     pub fn intersects(&self, other: &Self) -> bool {
-        (0..3).all(|i| self.max[i] >= other.min[i] && self.min[i] <= other.max[i])
+        self.max[0] >= other.min[0]
+            && self.min[0] <= other.max[0]
+            && self.max[1] >= other.min[1]
+            && self.min[1] <= other.max[1]
+            && self.max[2] >= other.min[2]
+            && self.min[2] <= other.max[2]
     }
+    #[inline]
     pub fn encapsulate(&mut self, other: &Self) {
-        for i in 0..3 {
-            self.min[i] = self.min[i].min(other.min[i]);
-            self.max[i] = self.max[i].max(other.max[i]);
-        }
+        self.min[0] = self.min[0].min(other.min[0]);
+        self.min[1] = self.min[1].min(other.min[1]);
+        self.min[2] = self.min[2].min(other.min[2]);
+        self.max[0] = self.max[0].max(other.max[0]);
+        self.max[1] = self.max[1].max(other.max[1]);
+        self.max[2] = self.max[2].max(other.max[2]);
     }
+    #[inline]
     pub fn inflated(self, xz: i32, y: i32) -> Self {
         Self {
             min: [self.min[0] - xz, self.min[1] - y, self.min[2] - xz],
             max: [self.max[0] + xz, self.max[1] + y, self.max[2] + xz],
         }
     }
+    #[inline]
     pub fn span(&self) -> [i32; 3] {
-        std::array::from_fn(|i| self.max[i] - self.min[i] + 1)
+        [
+            self.max[0] - self.min[0] + 1,
+            self.max[1] - self.min[1] + 1,
+            self.max[2] - self.min[2] + 1,
+        ]
     }
+    #[inline]
     pub fn center(&self) -> [i32; 3] {
-        std::array::from_fn(|i| self.min[i] + (self.max[i] - self.min[i] + 1) / 2)
+        [
+            self.min[0] + (self.max[0] - self.min[0] + 1) / 2,
+            self.min[1] + (self.max[1] - self.min[1] + 1) / 2,
+            self.min[2] + (self.max[2] - self.min[2] + 1) / 2,
+        ]
     }
     pub fn corners(&self) -> [[i32; 3]; 8] {
         let (a, b) = (self.min, self.max);
@@ -183,9 +223,9 @@ pub struct StateTransforms {
     rotate: Vec<[u32; 3]>,
     mirror: Vec<[u32; 2]>,
     full: Vec<bool>,
-    loot: BTreeSet<BlockStateId>,
+    loot: FxHashSet<BlockStateId>,
     /// Block entity type of every state that has one (`BlockState.hasBlockEntity`).
-    entity_types: HashMap<BlockStateId, Arc<str>>,
+    entity_types: FxHashMap<BlockStateId, Arc<str>>,
 }
 impl StateTransforms {
     pub fn from_json(json: &str, states: usize) -> Result<Self, super::DecodeError> {
@@ -231,7 +271,7 @@ impl StateTransforms {
             .into_iter()
             .map(BlockStateId)
             .collect();
-        let mut entity_types = HashMap::new();
+        let mut entity_types = FxHashMap::default();
         if let Some(types) = value["block_entities"].as_object() {
             for (name, states) in types {
                 let name: Arc<str> = Arc::from(name.as_str());
@@ -249,9 +289,11 @@ impl StateTransforms {
         })
     }
     /// The block entity type a state carries, when it has one.
+    #[inline]
     pub fn entity_type(&self, state: BlockStateId) -> Option<&Arc<str>> {
         self.entity_types.get(&state)
     }
+    #[inline]
     pub fn rotate(&self, state: BlockStateId, rotation: Rotation) -> BlockStateId {
         match rotation {
             Rotation::None => state,
@@ -261,6 +303,7 @@ impl StateTransforms {
                 .map_or(state, |t| BlockStateId(t[r as usize - 1])),
         }
     }
+    #[inline]
     pub fn mirror(&self, state: BlockStateId, mirror: Mirror) -> BlockStateId {
         match mirror {
             Mirror::None => state,
@@ -270,9 +313,11 @@ impl StateTransforms {
                 .map_or(state, |t| BlockStateId(t[m as usize - 1])),
         }
     }
+    #[inline]
     pub fn full_block(&self, state: BlockStateId) -> bool {
         self.full.get(state.0 as usize).copied().unwrap_or(false)
     }
+    #[inline]
     pub fn loot_container(&self, state: BlockStateId) -> bool {
         self.loot.contains(&state)
     }
@@ -284,13 +329,13 @@ pub struct StructureResources {
     pub registry: &'static BlockRegistry,
     pub transforms: StateTransforms,
     dir: PathBuf,
-    templates: RwLock<HashMap<String, Option<Arc<StructureTemplate>>>>,
+    templates: RwLock<FxHashMap<String, Option<Arc<StructureTemplate>>>>,
     /// Data packs' template files, which win over the prepared ones.
     pack_templates: BTreeMap<String, Arc<[u8]>>,
     pub processor_lists: BTreeMap<String, String>,
-    jigsaw_states: BTreeMap<BlockStateId, bool>,
+    jigsaw_states: FxHashMap<BlockStateId, bool>,
     pub(crate) waterlogged: HashMap<BlockStateId, BlockStateId>,
-    sources: BTreeSet<BlockStateId>,
+    sources: FxHashSet<BlockStateId>,
     /// Block names in each block tag, for processors matching tags by block.
     pub block_tags: BTreeMap<String, BTreeSet<String>>,
 }
@@ -307,9 +352,9 @@ impl StructureResources {
         processor_lists: BTreeMap<String, String>,
         block_tags: &BTreeMap<String, Vec<String>>,
     ) -> Self {
-        let mut sources = BTreeSet::new();
+        let mut sources = FxHashSet::default();
         let fluids = crate::fluid::FluidStateTable::new(registry).ok();
-        let mut jigsaw_states = BTreeMap::new();
+        let mut jigsaw_states = FxHashMap::default();
         let mut waterlogged = HashMap::new();
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
@@ -318,8 +363,8 @@ impl StructureResources {
                 let orientation = state
                     .properties
                     .get("orientation")
-                    .cloned()
-                    .unwrap_or_default();
+                    .map(String::as_str)
+                    .unwrap_or("");
                 let front = orientation.split('_').next().unwrap_or("");
                 jigsaw_states.insert(id, !matches!(front, "up" | "down"));
             }
@@ -347,7 +392,7 @@ impl StructureResources {
             registry,
             transforms,
             dir: dir.to_owned(),
-            templates: RwLock::new(HashMap::new()),
+            templates: RwLock::new(FxHashMap::default()),
             pack_templates: BTreeMap::new(),
             processor_lists,
             jigsaw_states,
@@ -366,23 +411,27 @@ impl StructureResources {
     }
     /// StructureTemplateManager.getOrCreate; missing templates are empty.
     pub fn template(&self, id: &str) -> Option<Arc<StructureTemplate>> {
-        let id = if id.contains(':') {
-            id.to_owned()
+        let id: Cow<'_, str> = if id.contains(':') {
+            Cow::Borrowed(id)
         } else {
-            format!("minecraft:{id}")
+            Cow::Owned(format!("minecraft:{id}"))
         };
-        if let Some(found) = self.templates.read().unwrap().get(&id) {
+        if let Some(found) = self.templates.read().unwrap().get(id.as_ref()) {
             return found.clone();
         }
         let (namespace, path) = id.split_once(':').unwrap();
         let file = self.dir.join(namespace).join(format!("{path}.nbt"));
-        let bytes = match self.pack_templates.get(&id) {
-            Some(bytes) => Some(bytes.to_vec()),
-            None => horizon_core::prepared_files::read(&file).ok(),
+        let owned;
+        let bytes = match self.pack_templates.get(id.as_ref()) {
+            Some(bytes) => Some(bytes.as_ref()),
+            None => {
+                owned = horizon_core::prepared_files::read(&file).ok();
+                owned.as_deref()
+            }
         };
         let loaded = bytes.and_then(|bytes| {
             let mut raw = Vec::new();
-            flate2::read::GzDecoder::new(bytes.as_slice())
+            flate2::read::GzDecoder::new(bytes)
                 .read_to_end(&mut raw)
                 .ok()?;
             let tag = nbt::read_named(&raw, Limits::templates()).ok()?.0.tag;
@@ -394,15 +443,20 @@ impl StructureResources {
         });
         // StructureTemplateManager.getOrCreate: missing templates are empty.
         let mut loaded = loaded.unwrap_or_else(StructureTemplate::empty);
-        loaded.location = id.as_str().into();
+        loaded.location = id.as_ref().into();
         let loaded = Some(Arc::new(loaded));
-        self.templates.write().unwrap().insert(id, loaded.clone());
+        self.templates
+            .write()
+            .unwrap()
+            .insert(id.into_owned(), loaded.clone());
         loaded
     }
     /// Whether the state's fluid is a source (water/lava level 0, waterlogged).
+    #[inline]
     pub fn source_fluid(&self, state: BlockStateId) -> bool {
         self.sources.contains(&state)
     }
+    #[inline]
     pub fn jigsaw_horizontal(&self, state: BlockStateId) -> Option<bool> {
         self.jigsaw_states.get(&state).copied()
     }
@@ -413,6 +467,7 @@ impl StructureResources {
     ) -> Result<ProcessorList, super::DecodeError> {
         ProcessorList::decode(json, self, bindings)
     }
+    #[inline]
     pub fn is_jigsaw(&self, state: BlockStateId) -> bool {
         self.jigsaw_states.contains_key(&state)
     }

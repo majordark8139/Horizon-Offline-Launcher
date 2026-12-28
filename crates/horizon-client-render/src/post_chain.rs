@@ -90,19 +90,50 @@ impl Uniform {
 
 /// A uniform block in std140 order, as `PostPass` builds it with `Std140Builder`.
 pub fn pack_block(values: &[Uniform]) -> Result<[u8; BLOCK_BYTES], String> {
-    let mut bytes = Vec::new();
-    for value in values {
-        let (align, _) = value.layout();
-        while bytes.len() % align != 0 {
-            bytes.push(0);
-        }
-        value.write(&mut bytes);
-    }
-    if bytes.len() > BLOCK_BYTES {
-        return Err(format!("a uniform block of {} bytes", bytes.len()));
-    }
     let mut block = [0u8; BLOCK_BYTES];
-    block[..bytes.len()].copy_from_slice(&bytes);
+    let mut len = 0usize;
+    for value in values {
+        let (align, size) = value.layout();
+        let rem = len % align;
+        if rem != 0 {
+            len += align - rem;
+        }
+        let end = len + size;
+        if end > BLOCK_BYTES {
+            return Err(format!("a uniform block of {end} bytes"));
+        }
+        let dst = &mut block[len..end];
+        match value {
+            Uniform::Int(v) => dst.copy_from_slice(&v.to_le_bytes()),
+            Uniform::Float(v) => dst.copy_from_slice(&v.to_le_bytes()),
+            Uniform::IVec3(v) => {
+                for (i, x) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            Uniform::Vec2(v) => {
+                for (i, x) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            Uniform::Vec3(v) => {
+                for (i, x) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            Uniform::Vec4(v) => {
+                for (i, x) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            Uniform::Matrix(v) => {
+                for (i, x) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                }
+            }
+        }
+        len = end;
+    }
     Ok(block)
 }
 
@@ -490,21 +521,26 @@ pub struct Globals {
 
 impl Globals {
     /// The std140 block: `ivec3, float, vec3, float, vec2, int, int`.
+    #[inline]
     pub(crate) fn bytes(&self, size: [u32; 2], menu_blur_radius: i32) -> [u8; 48] {
-        let mut out = Vec::with_capacity(48);
+        let mut out = [0u8; 48];
+        let mut i = 0usize;
         for v in self.camera_block_pos {
-            out.extend_from_slice(&v.to_le_bytes());
+            out[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            i += 4;
         }
-        out.extend_from_slice(&self.glint_alpha.to_le_bytes());
+        out[i..i + 4].copy_from_slice(&self.glint_alpha.to_le_bytes());
+        i += 4;
         for v in self.camera_offset {
-            out.extend_from_slice(&v.to_le_bytes());
+            out[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            i += 4;
         }
-        out.extend_from_slice(&self.game_time.to_le_bytes());
-        out.extend_from_slice(&(size[0] as f32).to_le_bytes());
-        out.extend_from_slice(&(size[1] as f32).to_le_bytes());
-        out.extend_from_slice(&menu_blur_radius.to_le_bytes());
-        out.extend_from_slice(&i32::from(self.use_rgss).to_le_bytes());
-        out.try_into().expect("48 bytes")
+        out[i..i + 4].copy_from_slice(&self.game_time.to_le_bytes());
+        out[i + 4..i + 8].copy_from_slice(&(size[0] as f32).to_le_bytes());
+        out[i + 8..i + 12].copy_from_slice(&(size[1] as f32).to_le_bytes());
+        out[i + 12..i + 16].copy_from_slice(&menu_blur_radius.to_le_bytes());
+        out[i + 16..i + 20].copy_from_slice(&i32::from(self.use_rgss).to_le_bytes());
+        out
     }
 }
 
@@ -1130,26 +1166,40 @@ impl PostEffects {
     ) -> bool {
         self.use_root(req.root);
         self.collect_preloaded();
-        let mut applied = Vec::new();
+        if req.effects.is_empty() {
+            return false;
+        }
+        let mut applied: Vec<String> = Vec::with_capacity(req.effects.len());
         for effect in req.effects {
-            let id = normalise(effect);
+            let id: std::borrow::Cow<'_, str> = if effect.contains(':') {
+                std::borrow::Cow::Borrowed(effect)
+            } else {
+                std::borrow::Cow::Owned(format!("minecraft:{effect}"))
+            };
             // A chain still compiling on `preload`'s thread waits for it.
-            if self.failed.contains(&id) || applied.contains(&id) || self.pending.contains(&id) {
+            if self.failed.contains(id.as_ref())
+                || applied.iter().any(|a| a == id.as_ref())
+                || self.pending.contains(id.as_ref())
+            {
                 continue;
             }
-            if !self.chains.contains_key(&id) {
-                let loaded = match Self::load(&self.root, device, queue, &id) {
+            if !self.chains.contains_key(id.as_ref()) {
+                let owned = id.into_owned();
+                let loaded = match Self::load(&self.root, device, queue, &owned) {
                     Ok(chain) => chain,
                     Err(e) => {
-                        log::warn!("Failed to load post effect {id}: {e}");
-                        self.failed.insert(id.clone());
+                        log::warn!("Failed to load post effect {owned}: {e}");
+                        self.failed.insert(owned.clone());
                         None
                     }
                 };
-                self.chains.insert(id.clone(), loaded);
-            }
-            if matches!(self.chains.get(&id), Some(Some(_))) {
-                applied.push(id);
+                let present = loaded.is_some();
+                self.chains.insert(owned.clone(), loaded);
+                if present {
+                    applied.push(owned);
+                }
+            } else if matches!(self.chains.get(id.as_ref()), Some(Some(_))) {
+                applied.push(id.into_owned());
             }
         }
         if applied.is_empty() {
@@ -1259,7 +1309,7 @@ impl PostEffects {
                 translated.ensure_pipeline(device, format);
             }
         }
-        let sizes: Vec<[u32; 2]> = chain
+        let sizes: smallvec::SmallVec<[[u32; 2]; 8]> = chain
             .targets
             .iter()
             .map(|(_, t)| [t.width.unwrap_or(size[0]), t.height.unwrap_or(size[1])])
@@ -1364,7 +1414,7 @@ impl PostEffects {
         };
         for pass in &chain.passes {
             if let Some(translated) = &pass.translated {
-                let inputs: Vec<(&wgpu::TextureView, [u32; 2])> = pass
+                let inputs: smallvec::SmallVec<[(&wgpu::TextureView, [u32; 2]); 8]> = pass
                     .refs
                     .iter()
                     .map(|r| match r.src {
@@ -1422,17 +1472,19 @@ impl PostEffects {
             return;
         };
         // SamplerInfo: OutSize, then each input's size.
-        let sizes = std::iter::once(output.1).chain(inputs.iter().map(|i| i.1));
-        let info: Vec<u8> = sizes
-            .flat_map(|s| s.map(|v| (v as f32).to_le_bytes()))
-            .flatten()
-            .collect();
-        queue.write_buffer(
-            &pass.info,
-            0,
-            &info[..info.len().min(UNIFORM_BYTES as usize)],
-        );
-        let mut entries = Vec::new();
+        let mut info = [0u8; UNIFORM_BYTES as usize];
+        let mut info_len = 0usize;
+        for s in std::iter::once(output.1).chain(inputs.iter().map(|i| i.1)) {
+            if info_len + 8 > info.len() {
+                break;
+            }
+            info[info_len..info_len + 4].copy_from_slice(&(s[0] as f32).to_le_bytes());
+            info[info_len + 4..info_len + 8].copy_from_slice(&(s[1] as f32).to_le_bytes());
+            info_len += 8;
+        }
+        queue.write_buffer(&pass.info, 0, &info[..info_len]);
+        let mut entries =
+            Vec::with_capacity(translated.blocks.len() + translated.samplers.len() * 2);
         for (binding, block) in &translated.blocks {
             let buffer = match block {
                 Block::Info => &pass.info,
@@ -1509,7 +1561,11 @@ impl PostEffects {
             menu_radius,
             0.0,
         ];
-        queue.write_buffer(&pass.info, 0, &info.map(f32::to_le_bytes).concat());
+        let mut info_bytes = [0u8; 32];
+        for (i, v) in info.iter().enumerate() {
+            info_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(&pass.info, 0, &info_bytes);
         self.pipeline(device, (pass.vs, pass.fs), format);
         let Some(pipeline) = self.pipelines.get(&(pass.vs, pass.fs, format)) else {
             return;

@@ -1846,14 +1846,18 @@ impl Menu {
         if self.slots[s].role == Role::CombineResult {
             // SmithingMenu.onTake: awardUsedRecipes, then one of each input.
             if self.kind == Kind::Smithing {
-                let inputs = [0, 1, 2].map(|i| self.containers[MAIN][i].clone());
                 if let Some((id, _)) = env.station_recipes.smithing_recipe(
                     env.enchantments,
-                    inputs[0].as_ref(),
-                    inputs[1].as_ref(),
-                    inputs[2].as_ref(),
+                    self.containers[MAIN][0].as_ref(),
+                    self.containers[MAIN][1].as_ref(),
+                    self.containers[MAIN][2].as_ref(),
                 ) {
-                    self.crafted.push((id.to_owned(), inputs.to_vec()));
+                    let inputs = vec![
+                        self.containers[MAIN][0].clone(),
+                        self.containers[MAIN][1].clone(),
+                        self.containers[MAIN][2].clone(),
+                    ];
+                    self.crafted.push((id.to_owned(), inputs));
                 }
             }
             for i in 0..3 {
@@ -1905,14 +1909,13 @@ impl Menu {
                 .and_then(|maps| maps.state(id))
                 .map(|(_, scale)| scale)
         };
-        if let Some((id, _)) = env.recipes.find_with(&grid, n, &map_scale) {
-            self.crafted.push((format!("minecraft:{id}"), grid.clone()));
-            self.item_crafted
-                .push((format!("minecraft:{id}"), taken.clone()));
+        let found = env.recipes.find_with(&grid, n, &map_scale);
+        if let Some((id, _)) = found {
+            let full = format!("minecraft:{id}");
+            self.crafted.push((full.clone(), grid.clone()));
+            self.item_crafted.push((full, taken.clone()));
         }
-        let remaining = env
-            .recipes
-            .find_with(&grid, n, &map_scale)
+        let remaining = found
             .map(|(id, _)| env.recipes.remainders(id, &grid, n))
             .unwrap_or_else(|| {
                 // CraftingRecipe.defaultCraftingReminder
@@ -2941,16 +2944,11 @@ impl Menu {
         let clicked = self.slot(s).cloned();
         match clicked {
             None => {
-                if let Some(mut carried) = self.carried.take() {
+                if let Some(carried) = self.carried.take() {
                     let amount = if primary { carried.count } else { 1 };
-                    let mut input = Some(carried.clone());
+                    let mut input = Some(carried);
                     self.safe_insert(env, s, &mut input, amount);
-                    carried = input.unwrap_or_else(|| {
-                        let mut e = carried.clone();
-                        e.count = 0;
-                        e
-                    });
-                    self.carried = Some(carried);
+                    self.carried = input;
                     tidy(&mut self.carried);
                 }
             }
@@ -2976,14 +2974,9 @@ impl Menu {
                     if self.may_place(env, s, &carried) {
                         if clicked.same_item_same_components(&carried) {
                             let amount = if primary { carried.count } else { 1 };
-                            let mut input = Some(carried.clone());
+                            let mut input = Some(carried);
                             self.safe_insert(env, s, &mut input, amount);
-                            carried = input.unwrap_or_else(|| {
-                                let mut e = carried.clone();
-                                e.count = 0;
-                                e
-                            });
-                            self.carried = Some(carried);
+                            self.carried = input;
                             tidy(&mut self.carried);
                         } else if carried.count <= self.slot_max(env, s, &carried) {
                             self.carried = Some(clicked);
@@ -2993,7 +2986,7 @@ impl Menu {
                         }
                     } else if clicked.same_item_same_components(&carried) {
                         let room = Self::max_stack(env, &carried).saturating_sub(carried.count);
-                        self.carried = Some(carried.clone());
+                        self.carried = Some(carried);
                         if let Some(mut taken) = self.try_remove(env, s, clicked.count, room) {
                             if let Some(c) = self.carried.as_mut() {
                                 c.count += taken.count;

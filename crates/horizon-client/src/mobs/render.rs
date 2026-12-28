@@ -236,21 +236,16 @@ fn interned(args: std::fmt::Arguments) -> Cow<'static, str> {
         Cow::Borrowed(name)
     })
 }
-fn climate(m: &Mob) -> &'static str {
-    match m.extra.variant {
-        1 => "warm",
-        2 => "cold",
-        _ => "temperate",
-    }
-}
 /// `AvatarRenderer` entities: a mannequin draws exactly like a player —
 /// the player model, its resolved skin and the same scale.
+#[inline]
 fn avatar(m: &Mob) -> bool {
     matches!(&*m.kind.id, "minecraft:player" | "minecraft:mannequin")
 }
 /// `AvatarRenderer.shouldRenderLayers`: a spectating player or mannequin
 /// draws no layers at all (armour, held items, head item, cape, wings,
 /// parrots, ears, stuck arrows), only its translucent head.
+#[inline]
 pub fn layers_shown(m: &Mob) -> bool {
     !(avatar(m) && m.extra.spectator)
 }
@@ -258,13 +253,6 @@ pub fn layers_shown(m: &Mob) -> bool {
 pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
     use Species as S;
     let baby = m.is_baby();
-    let b = |s: &str| -> Cow<'static, str> {
-        if baby {
-            interned(format_args!("{s}_baby"))
-        } else {
-            interned(format_args!("{s}"))
-        }
-    };
     if avatar(m) {
         // AvatarRenderer: PlayerModel's slim layer for a slim skin.
         return (
@@ -272,22 +260,22 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
             m.skin.as_deref().unwrap_or(&m.kind.texture).into(),
         );
     }
-    match m.species() {
-        S::Llama | S::TraderLlama => {
-            let name = if m.species() == S::Llama {
-                "llama"
-            } else {
-                "trader_llama"
-            };
-            (
-                baby_or(
-                    m,
-                    interned(format_args!("{name}#main")),
-                    interned(format_args!("{name}_baby#main")),
-                ),
-                super::llama::texture(m).into(),
-            )
+    let kind_tex = |s: &str| -> Cow<'_, str> {
+        if baby {
+            interned(format_args!("{s}_baby"))
+        } else {
+            Cow::Borrowed(s)
         }
+    };
+    match m.species() {
+        S::Llama => (
+            baby_or(m, "llama#main", "llama_baby#main"),
+            super::llama::texture(m).into(),
+        ),
+        S::TraderLlama => (
+            baby_or(m, "trader_llama#main", "trader_llama_baby#main"),
+            super::llama::texture(m).into(),
+        ),
         s if super::equine::is_equine(s) => {
             let name = super::equine::model_name(s);
             (
@@ -310,10 +298,11 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
         S::HappyGhast => (
             baby_or(m, "happy_ghast#main", "happy_ghast_baby#main"),
             if baby {
-                "entity/ghast/happy_ghast_baby".into()
+                "entity/ghast/happy_ghast_baby"
             } else {
-                "entity/ghast/happy_ghast".into()
-            },
+                "entity/ghast/happy_ghast"
+            }
+            .into(),
         ),
         S::Nautilus | S::ZombieNautilus => (
             super::nautilus::model(m).into(),
@@ -326,10 +315,11 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
         S::Sniffer => (
             baby_or(m, "sniffer#main", "sniffer_baby#main"),
             if baby {
-                "entity/sniffer/snifflet".into()
+                "entity/sniffer/snifflet"
             } else {
-                "entity/sniffer/sniffer".into()
-            },
+                "entity/sniffer/sniffer"
+            }
+            .into(),
         ),
         S::Shulker => ("shulker#main".into(), super::shulker::texture(m).into()),
         S::Vex => ("vex#main".into(), super::vex::texture(m).into()),
@@ -337,10 +327,11 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
         S::Ghast => (
             "ghast#main".into(),
             if m.extra.flag {
-                "entity/ghast/ghast_shooting".into()
+                "entity/ghast/ghast_shooting"
             } else {
-                "entity/ghast/ghast".into()
-            },
+                "entity/ghast/ghast"
+            }
+            .into(),
         ),
         S::Cat => (
             baby_or(m, "cat#main", "cat_baby#main"),
@@ -348,45 +339,76 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
         ),
         S::Frog => (
             "frog#main".into(),
-            interned(format_args!("entity/frog/frog_{}", climate(m))),
+            match m.extra.variant {
+                1 => "entity/frog/frog_warm",
+                2 => "entity/frog/frog_cold",
+                _ => "entity/frog/frog_temperate",
+            }
+            .into(),
         ),
         // RabbitRenderer.getTextureLocation: the Toast name tag, else the
         // variant (the killer bunny's id is 99).
         S::Rabbit => {
-            let name = if m.custom_name.as_deref() == Some("Toast") {
-                "toast"
+            let texture = if m.custom_name.as_deref() == Some("Toast") {
+                if baby {
+                    "entity/rabbit/rabbit_toast_baby"
+                } else {
+                    "entity/rabbit/rabbit_toast"
+                }
             } else {
-                match m.extra.variant {
-                    1 => "white",
-                    2 => "black",
-                    3 => "white_splotched",
-                    4 => "gold",
-                    5 => "salt",
-                    99 => "caerbannog",
-                    _ => "brown",
+                match (m.extra.variant, baby) {
+                    (1, false) => "entity/rabbit/rabbit_white",
+                    (1, true) => "entity/rabbit/rabbit_white_baby",
+                    (2, false) => "entity/rabbit/rabbit_black",
+                    (2, true) => "entity/rabbit/rabbit_black_baby",
+                    (3, false) => "entity/rabbit/rabbit_white_splotched",
+                    (3, true) => "entity/rabbit/rabbit_white_splotched_baby",
+                    (4, false) => "entity/rabbit/rabbit_gold",
+                    (4, true) => "entity/rabbit/rabbit_gold_baby",
+                    (5, false) => "entity/rabbit/rabbit_salt",
+                    (5, true) => "entity/rabbit/rabbit_salt_baby",
+                    (99, false) => "entity/rabbit/rabbit_caerbannog",
+                    (99, true) => "entity/rabbit/rabbit_caerbannog_baby",
+                    (_, false) => "entity/rabbit/rabbit_brown",
+                    (_, true) => "entity/rabbit/rabbit_brown_baby",
                 }
             };
-            (
-                baby_or(m, "rabbit#main", "rabbit_baby#main"),
-                b(&interned(format_args!("entity/rabbit/rabbit_{name}"))),
-            )
+            (baby_or(m, "rabbit#main", "rabbit_baby#main"), texture.into())
         }
         // ParrotRenderer.getVariantTexture.
         S::Parrot => {
-            let name = ["red_blue", "blue", "green", "yellow_blue", "grey"]
-                [usize::from(m.extra.variant).min(4)];
+            const TEXTURES: [&str; 5] = [
+                "entity/parrot/parrot_red_blue",
+                "entity/parrot/parrot_blue",
+                "entity/parrot/parrot_green",
+                "entity/parrot/parrot_yellow_blue",
+                "entity/parrot/parrot_grey",
+            ];
             (
                 m.kind.model_name().into(),
-                interned(format_args!("entity/parrot/parrot_{name}")),
+                TEXTURES[usize::from(m.extra.variant).min(4)].into(),
             )
         }
         // AxolotlRenderer.getTextureLocation.
         S::Axolotl => {
-            let name =
-                ["lucy", "wild", "gold", "cyan", "blue"][usize::from(m.extra.variant).min(4)];
+            const ADULT: [&str; 5] = [
+                "entity/axolotl/axolotl_lucy",
+                "entity/axolotl/axolotl_wild",
+                "entity/axolotl/axolotl_gold",
+                "entity/axolotl/axolotl_cyan",
+                "entity/axolotl/axolotl_blue",
+            ];
+            const BABY: [&str; 5] = [
+                "entity/axolotl/axolotl_lucy_baby",
+                "entity/axolotl/axolotl_wild_baby",
+                "entity/axolotl/axolotl_gold_baby",
+                "entity/axolotl/axolotl_cyan_baby",
+                "entity/axolotl/axolotl_blue_baby",
+            ];
+            let i = usize::from(m.extra.variant).min(4);
             (
                 baby_or(m, "axolotl#main", "axolotl_baby#main"),
-                b(&interned(format_args!("entity/axolotl/axolotl_{name}"))),
+                if baby { BABY[i] } else { ADULT[i] }.into(),
             )
         }
         // SalmonRenderer.submit: the model of the salmon's size.
@@ -402,72 +424,78 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
         // subclasses.
         S::Goat => (
             baby_or(m, "goat#main", "goat_baby#main"),
-            b(&m.kind.texture),
+            kind_tex(&m.kind.texture),
         ),
         S::PolarBear => (
             baby_or(m, "polar_bear#main", "polar_bear_baby#main"),
-            b(&m.kind.texture),
+            kind_tex(&m.kind.texture),
         ),
         S::Ocelot => (
             baby_or(m, "ocelot#main", "ocelot_baby#main"),
-            b(&m.kind.texture),
+            kind_tex(&m.kind.texture),
         ),
         S::Turtle => (
             baby_or(m, "turtle#main", "turtle_baby#main"),
-            b(&m.kind.texture),
+            kind_tex(&m.kind.texture),
         ),
         S::Armadillo => (
             baby_or(m, "armadillo#main", "armadillo_baby#main"),
-            b(&m.kind.texture),
+            kind_tex(&m.kind.texture),
         ),
         // FoxRenderer.getTextureLocation: snow variant, sleeping, baby.
-        S::Fox => (
-            baby_or(m, "fox#main", "fox_baby#main"),
-            interned(format_args!(
-                "entity/fox/fox{}{}{}",
-                if m.extra.variant == 0 { "" } else { "_snow" },
-                if super::fox::flag(m, super::fox::SLEEPING) {
-                    "_sleep"
-                } else {
-                    ""
-                },
-                if baby { "_baby" } else { "" },
-            )),
-        ),
+        S::Fox => {
+            let snow = m.extra.variant != 0;
+            let sleep = super::fox::flag(m, super::fox::SLEEPING);
+            let texture = match (snow, sleep, baby) {
+                (false, false, false) => "entity/fox/fox",
+                (false, false, true) => "entity/fox/fox_baby",
+                (false, true, false) => "entity/fox/fox_sleep",
+                (false, true, true) => "entity/fox/fox_sleep_baby",
+                (true, false, false) => "entity/fox/fox_snow",
+                (true, false, true) => "entity/fox/fox_snow_baby",
+                (true, true, false) => "entity/fox/fox_snow_sleep",
+                (true, true, true) => "entity/fox/fox_snow_sleep_baby",
+            };
+            (baby_or(m, "fox#main", "fox_baby#main"), texture.into())
+        }
         S::Pig => {
             let model = if baby {
-                "pig_baby#main".into()
+                "pig_baby#main"
             } else if m.extra.variant == 2 {
-                "cold_pig#main".into()
+                "cold_pig#main"
             } else {
-                "pig#main".into()
+                "pig#main"
             };
-            (
-                model,
-                b(&interned(format_args!("entity/pig/pig_{}", climate(m)))),
-            )
+            let texture = match (m.extra.variant, baby) {
+                (1, false) => "entity/pig/pig_warm",
+                (1, true) => "entity/pig/pig_warm_baby",
+                (2, false) => "entity/pig/pig_cold",
+                (2, true) => "entity/pig/pig_cold_baby",
+                (_, false) => "entity/pig/pig_temperate",
+                (_, true) => "entity/pig/pig_temperate_baby",
+            };
+            (model.into(), texture.into())
         }
         S::Cow => {
-            let model = match (m.extra.variant, baby) {
-                (1, false) => "warm_cow#main",
-                (1, true) => "warm_cow_baby#main",
-                (2, false) => "cold_cow#main",
-                (2, true) => "cold_cow_baby#main",
-                (_, true) => "cow_baby#main",
-                _ => "cow#main",
+            let (model, texture) = match (m.extra.variant, baby) {
+                (1, false) => ("warm_cow#main", "entity/cow/cow_warm"),
+                (1, true) => ("warm_cow_baby#main", "entity/cow/cow_warm_baby"),
+                (2, false) => ("cold_cow#main", "entity/cow/cow_cold"),
+                (2, true) => ("cold_cow_baby#main", "entity/cow/cow_cold_baby"),
+                (_, true) => ("cow_baby#main", "entity/cow/cow_temperate_baby"),
+                _ => ("cow#main", "entity/cow/cow_temperate"),
             };
-            (
-                model.into(),
-                b(&interned(format_args!("entity/cow/cow_{}", climate(m)))),
-            )
+            (model.into(), texture.into())
         }
         S::Mooshroom => (
             baby_or(m, "mooshroom#main", "mooshroom_baby#main"),
-            b(if m.extra.variant == 1 {
-                "entity/cow/mooshroom_brown"
-            } else {
-                "entity/cow/mooshroom_red"
-            }),
+            match (m.extra.variant == 1, baby) {
+                (true, false) => "entity/cow/mooshroom_brown",
+                (true, true) => "entity/cow/mooshroom_brown_baby",
+                (false, false) => "entity/cow/mooshroom_red",
+                (false, true) => "entity/cow/mooshroom_red_baby",
+            }
+            .into(),
         ),
         S::Chicken => {
             let model = if baby {
@@ -477,91 +505,160 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
             } else {
                 "chicken#main"
             };
-            (
-                model.into(),
-                b(&interned(format_args!(
-                    "entity/chicken/chicken_{}",
-                    climate(m)
-                ))),
-            )
+            let texture = match (m.extra.variant, baby) {
+                (1, false) => "entity/chicken/chicken_warm",
+                (1, true) => "entity/chicken/chicken_warm_baby",
+                (2, false) => "entity/chicken/chicken_cold",
+                (2, true) => "entity/chicken/chicken_cold_baby",
+                (_, false) => "entity/chicken/chicken_temperate",
+                (_, true) => "entity/chicken/chicken_temperate_baby",
+            };
+            (model.into(), texture.into())
         }
         S::Sheep => (
             baby_or(m, "sheep#main", "sheep_baby#main"),
-            b("entity/sheep/sheep"),
+            if baby {
+                "entity/sheep/sheep_baby"
+            } else {
+                "entity/sheep/sheep"
+            }
+            .into(),
         ),
         S::Zombie => (
             baby_or(m, "zombie#main", "zombie_baby#main"),
-            b("entity/zombie/zombie"),
+            if baby {
+                "entity/zombie/zombie_baby"
+            } else {
+                "entity/zombie/zombie"
+            }
+            .into(),
         ),
         S::Husk => (
             baby_or(m, "husk#main", "husk_baby#main"),
-            b("entity/zombie/husk"),
+            if baby {
+                "entity/zombie/husk_baby"
+            } else {
+                "entity/zombie/husk"
+            }
+            .into(),
         ),
         S::Drowned => (
             baby_or(m, "drowned#main", "drowned_baby#main"),
-            b("entity/zombie/drowned"),
+            if baby {
+                "entity/zombie/drowned_baby"
+            } else {
+                "entity/zombie/drowned"
+            }
+            .into(),
         ),
         S::ZombieVillager => (
             baby_or(m, "zombie_villager#main", "zombie_villager_baby#main"),
-            b("entity/zombie_villager/zombie_villager"),
+            if baby {
+                "entity/zombie_villager/zombie_villager_baby"
+            } else {
+                "entity/zombie_villager/zombie_villager"
+            }
+            .into(),
         ),
         S::Villager => (
             baby_or(m, "villager#main", "villager_baby#main"),
-            b("entity/villager/villager"),
+            if baby {
+                "entity/villager/villager_baby"
+            } else {
+                "entity/villager/villager"
+            }
+            .into(),
         ),
         S::Piglin => (
             baby_or(m, "piglin#main", "piglin_baby#main"),
-            b("entity/piglin/piglin"),
+            if baby {
+                "entity/piglin/piglin_baby"
+            } else {
+                "entity/piglin/piglin"
+            }
+            .into(),
         ),
         S::ZombifiedPiglin => (
             baby_or(m, "zombified_piglin#main", "zombified_piglin_baby#main"),
-            b("entity/piglin/zombified_piglin"),
+            if baby {
+                "entity/piglin/zombified_piglin_baby"
+            } else {
+                "entity/piglin/zombified_piglin"
+            }
+            .into(),
         ),
         S::Hoglin => (
             baby_or(m, "hoglin#main", "hoglin_baby#main"),
-            b("entity/hoglin/hoglin"),
+            if baby {
+                "entity/hoglin/hoglin_baby"
+            } else {
+                "entity/hoglin/hoglin"
+            }
+            .into(),
         ),
         S::Zoglin => (
             baby_or(m, "zoglin#main", "zoglin_baby#main"),
-            b("entity/hoglin/zoglin"),
+            if baby {
+                "entity/hoglin/zoglin_baby"
+            } else {
+                "entity/hoglin/zoglin"
+            }
+            .into(),
         ),
         S::Strider => (
             baby_or(m, "strider#main", "strider_baby#main"),
-            b(if m.extra.flag {
-                "entity/strider/strider_cold"
-            } else {
-                "entity/strider/strider"
-            }),
+            match (m.extra.flag, baby) {
+                (true, false) => "entity/strider/strider_cold",
+                (true, true) => "entity/strider/strider_cold_baby",
+                (false, false) => "entity/strider/strider",
+                (false, true) => "entity/strider/strider_baby",
+            }
+            .into(),
         ),
         // BeeRenderer.getTextureLocation: angry, carrying nectar, or both.
         S::Bee => {
             let angry = super::bee::get(m).is_some_and(|b| b.anger_end > 0);
             let nectar = super::bee::has_nectar(m);
-            let texture = match (angry, nectar) {
-                (true, true) => "entity/bee/bee_angry_nectar",
-                (true, false) => "entity/bee/bee_angry",
-                (false, true) => "entity/bee/bee_nectar",
-                (false, false) => "entity/bee/bee",
-            };
             let layer = baby_or(m, "bee#main", "bee_baby#main");
-            let texture = if layer.starts_with("bee_baby") {
-                b(texture)
-            } else {
-                texture.into()
+            let baby_tex = layer.starts_with("bee_baby");
+            let texture = match (angry, nectar, baby_tex) {
+                (true, true, false) => "entity/bee/bee_angry_nectar",
+                (true, true, true) => "entity/bee/bee_angry_nectar_baby",
+                (true, false, false) => "entity/bee/bee_angry",
+                (true, false, true) => "entity/bee/bee_angry_baby",
+                (false, true, false) => "entity/bee/bee_nectar",
+                (false, true, true) => "entity/bee/bee_nectar_baby",
+                (false, false, false) => "entity/bee/bee",
+                (false, false, true) => "entity/bee/bee_baby",
             };
-            (layer, texture)
+            (layer, texture.into())
         }
         S::Squid => (
             baby_or(m, "squid#main", "squid_baby#main"),
-            b("entity/squid/squid"),
+            if baby {
+                "entity/squid/squid_baby"
+            } else {
+                "entity/squid/squid"
+            }
+            .into(),
         ),
         S::GlowSquid => (
             baby_or(m, "glow_squid#main", "glow_squid_baby#main"),
-            b("entity/squid/glow_squid"),
+            if baby {
+                "entity/squid/glow_squid_baby"
+            } else {
+                "entity/squid/glow_squid"
+            }
+            .into(),
         ),
         S::Dolphin => (
             baby_or(m, "dolphin#main", "dolphin_baby#main"),
-            b("entity/dolphin/dolphin"),
+            if baby {
+                "entity/dolphin/dolphin_baby"
+            } else {
+                "entity/dolphin/dolphin"
+            }
+            .into(),
         ),
         S::Pufferfish => {
             let model = match m.extra.size {
@@ -604,15 +701,26 @@ pub fn body_color(m: &Mob, alpha: f32) -> u32 {
         _ => 0xFFFF_FFFF,
     }
 }
+thread_local! {
+    static LAYERS_SCRATCH: std::cell::RefCell<Vec<Layer>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Extra render layers drawn over the body with the same pose. `age` is the
 /// render state's `ageInTicks` (`Mob.age` plus the partial tick).
 pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
-    use Species as S;
     let mut v = Vec::new();
+    layers_into(m, age, &mut v);
+    v
+}
+
+fn layers_into(m: &Mob, age: f32, v: &mut Vec<Layer>) {
+    use Species as S;
     if avatar(m) {
-        return v;
+        return;
     }
     let white = 0xFFFF_FFFF;
+    #[inline]
     fn push(
         v: &mut Vec<Layer>,
         model: impl Into<Cow<'static, str>>,
@@ -641,27 +749,27 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 let left = (super::WOLF_ARMOR_DURABILITY - m.extra.body_damage) as f32
                     / super::WOLF_ARMOR_DURABILITY as f32;
                 push(
-                    &mut v,
+                    v,
                     "wolf_armor#main",
                     "entity/equipment/wolf_body/armadillo_scute",
                     white,
                     false,
                 );
-                let crack = [(0.32, "high"), (0.69, "medium"), (0.95, "low")]
-                    .iter()
-                    .find(|(t, _)| left < *t);
-                if let Some((_, level)) = crack {
-                    push(
-                        &mut v,
-                        "wolf_armor#main",
-                        interned(format_args!("entity/wolf/wolf_armor_crackiness_{level}")),
-                        white,
-                        false,
-                    );
+                let crack = if left < 0.32 {
+                    Some("entity/wolf/wolf_armor_crackiness_high")
+                } else if left < 0.69 {
+                    Some("entity/wolf/wolf_armor_crackiness_medium")
+                } else if left < 0.95 {
+                    Some("entity/wolf/wolf_armor_crackiness_low")
+                } else {
+                    None
+                };
+                if let Some(crack) = crack {
+                    push(v, "wolf_armor#main", crack, white, false);
                 }
             }
             push(
-                &mut v,
+                v,
                 model,
                 texture,
                 abgr(DYE[m.extra.color as usize & 15]),
@@ -678,13 +786,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
             if !m.is_baby()
                 && let Some(texture) = &harness
             {
-                push(
-                    &mut v,
-                    "happy_ghast_harness#main",
-                    texture.clone(),
-                    white,
-                    false,
-                );
+                push(v, "happy_ghast_harness#main", texture.clone(), white, false);
             }
             // RopesLayer: the ropes over a harnessed body while the ghast
             // holds a quad lead (`isLeashHolder`), the baby's model for a baby.
@@ -694,13 +796,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 } else {
                     "happy_ghast_ropes#main"
                 };
-                push(
-                    &mut v,
-                    model,
-                    "entity/ghast/happy_ghast_ropes",
-                    white,
-                    false,
-                );
+                push(v, model, "entity/ghast/happy_ghast_ropes", white, false);
             }
         }
         // BreezeWindLayer and BreezeEyesLayer. The wind layer's texture
@@ -714,18 +810,12 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 full_bright: false,
                 scroll: scroll_offset(age, BREEZE_WIND_SCROLL),
             });
-            push(
-                &mut v,
-                "breeze#eyes",
-                "entity/breeze/breeze_eyes",
-                white,
-                true,
-            );
+            push(v, "breeze#eyes", "entity/breeze/breeze_eyes", white, true);
         }
         // LlamaDecorLayer: the carpet, or the trader's blanket.
         S::Llama | S::TraderLlama => {
             if let Some((model, texture)) = super::llama::decor(m) {
-                push(&mut v, model, texture, white, false);
+                push(v, model, texture, white, false);
             }
         }
         // HorseMarkingLayer, the saddle and the horse armour.
@@ -737,11 +827,11 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 interned(format_args!("{name}#main"))
             };
             if let Some(tex) = super::equine::markings(m) {
-                push(&mut v, body, tex, white, false);
+                push(v, body, tex, white, false);
             }
             if m.extra.saddled && !m.is_baby() {
                 push(
-                    &mut v,
+                    v,
                     interned(format_args!("{name}#saddle")),
                     super::equine::saddle_texture(s),
                     white,
@@ -765,19 +855,19 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 } else {
                     "horse_armor#main"
                 };
-                push(&mut v, layer, tex, color, false);
+                push(v, layer, tex, color, false);
             }
         }
         // SimpleEquipmentLayer: pig and strider saddles.
         S::Pig if m.extra.saddled && !m.is_baby() => push(
-            &mut v,
+            v,
             "pig#saddle",
             "entity/equipment/pig_saddle/saddle",
             white,
             false,
         ),
         S::Strider if m.extra.saddled && !m.is_baby() => push(
-            &mut v,
+            v,
             "strider#saddle",
             "entity/equipment/strider_saddle/saddle",
             white,
@@ -791,7 +881,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 ("cat#collar", "entity/cat/cat_collar")
             };
             push(
-                &mut v,
+                v,
                 model,
                 texture,
                 abgr(DYE[m.extra.color as usize & 15]),
@@ -801,7 +891,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
         // IronGolemCrackinessLayer.
         S::IronGolem => {
             if let Some(texture) = super::golem::crackiness(m) {
-                push(&mut v, "iron_golem#main", texture, white, false);
+                push(v, "iron_golem#main", texture, white, false);
             }
         }
         // NautilusRenderer: the armour and saddle SimpleEquipmentLayers.
@@ -812,11 +902,11 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 .as_deref()
                 .and_then(super::nautilus::armor_texture)
             {
-                push(&mut v, "nautilus_armor#main", texture, white, false);
+                push(v, "nautilus_armor#main", texture, white, false);
             }
             if m.extra.saddled {
                 push(
-                    &mut v,
+                    v,
                     "nautilus#saddle",
                     "entity/equipment/nautilus_saddle/saddle",
                     white,
@@ -827,11 +917,11 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
         // SulfurCubeInnerLayer.
         S::SulfurCube => {
             if let Some((model, texture)) = super::sulfur_cube::inner(m) {
-                push(&mut v, model, texture, white, false);
+                push(v, model, texture, white, false);
             }
         }
         // SlimeOuterLayer: the translucent outer cube.
-        S::Slime => push(&mut v, "slime#outer", "entity/slime/slime", white, false),
+        S::Slime => push(v, "slime#outer", "entity/slime/slime", white, false),
         // SheepWoolUndercoatLayer has no isSheared guard: a sheared dyed sheep
         // keeps it, while only SheepWoolLayer stops.
         S::Sheep => {
@@ -844,7 +934,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
             });
             if !m.is_baby() && (jeb || m.extra.color != 0) {
                 push(
-                    &mut v,
+                    v,
                     "sheep#wool_undercoat",
                     "entity/sheep/sheep_wool_undercoat",
                     color,
@@ -858,11 +948,11 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 } else {
                     ("sheep#wool", "entity/sheep/sheep_wool")
                 };
-                push(&mut v, model, texture, color, false);
+                push(v, model, texture, color, false);
             }
         }
         S::Creaking if super::creaking::eyes_glowing(m) => push(
-            &mut v,
+            v,
             "creaking#eyes",
             "entity/creaking/creaking_eyes",
             white,
@@ -873,24 +963,24 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
         // from ModelLayers.COPPER_GOLEM, the body's, not COPPER_GOLEM_EYES.
         S::CopperGolem => {
             let eyes = super::copper_golem::eye_texture(m);
-            push(&mut v, m.kind.model_name(), eyes, white, true);
+            push(v, m.kind.model_name(), eyes, white, true);
         }
         S::Spider | S::CaveSpider => push(
-            &mut v,
+            v,
             m.kind.model_name(),
             "entity/spider/spider_eyes",
             white,
             true,
         ),
         S::Enderman => push(
-            &mut v,
+            v,
             "enderman#main",
             "entity/enderman/enderman_eyes",
             white,
             true,
         ),
         S::Phantom => push(
-            &mut v,
+            v,
             "phantom#main",
             "entity/phantom/phantom_eyes",
             white,
@@ -899,7 +989,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
         S::Drowned => {
             if m.is_baby() {
                 push(
-                    &mut v,
+                    v,
                     "drowned_baby#outer",
                     "entity/zombie/drowned_outer_layer_baby",
                     white,
@@ -907,7 +997,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 );
             } else {
                 push(
-                    &mut v,
+                    v,
                     "drowned#outer",
                     "entity/zombie/drowned_outer_layer",
                     white,
@@ -916,14 +1006,14 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
             }
         }
         S::Stray => push(
-            &mut v,
+            v,
             "stray#outer",
             "entity/skeleton/stray_overlay",
             white,
             false,
         ),
         S::Bogged if !m.extra.sheared => push(
-            &mut v,
+            v,
             "bogged#outer",
             "entity/skeleton/bogged_overlay",
             white,
@@ -937,7 +1027,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                 ("tropical_fish_large#pattern", "b", m.extra.variant - 5)
             };
             push(
-                &mut v,
+                v,
                 model,
                 interned(format_args!("entity/fish/tropical_{letter}_pattern_{n}")),
                 abgr(DYE[m.extra.variant3 as usize & 15]),
@@ -945,36 +1035,34 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
             );
         }
         S::Villager | S::ZombieVillager => {
-            let base = if m.species() == S::Villager {
-                "villager"
-            } else {
-                "zombie_villager"
-            };
-            let model = if m.is_baby() {
-                interned(format_args!("{base}_baby#main"))
-            } else {
-                interned(format_args!("{base}#main"))
+            let is_villager = m.species() == S::Villager;
+            let baby = m.is_baby();
+            let model: &'static str = match (is_villager, baby) {
+                (true, false) => "villager#main",
+                (true, true) => "villager_baby#main",
+                (false, false) => "zombie_villager#main",
+                (false, true) => "zombie_villager_baby#main",
             };
             let t = VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()];
-            let folder = if m.species() == S::Villager {
+            let folder = if is_villager {
                 "entity/villager"
             } else {
                 "entity/zombie_villager"
             };
             // VillagerProfessionLayer: a baby's type texture is in `baby/`.
-            let group = if m.is_baby() { "baby" } else { "type" };
+            let group = if baby { "baby" } else { "type" };
             push(
-                &mut v,
-                model.clone(),
+                v,
+                model,
                 interned(format_args!("{folder}/{group}/{t}")),
                 white,
                 false,
             );
             let prof = PROFESSIONS[m.extra.variant2 as usize % PROFESSIONS.len()];
-            if !m.is_baby() && prof != "none" {
+            if !baby && prof != "none" {
                 push(
-                    &mut v,
-                    model.clone(),
+                    v,
+                    model,
                     interned(format_args!("{folder}/profession/{prof}")),
                     white,
                     false,
@@ -984,7 +1072,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
                     let level = ["stone", "iron", "gold", "emerald", "diamond"]
                         [(m.extra.variant3.max(1) as usize - 1).min(4)];
                     push(
-                        &mut v,
+                        v,
                         model,
                         interned(format_args!("{folder}/profession_level/{level}")),
                         white,
@@ -995,8 +1083,7 @@ pub fn layers(m: &Mob, age: f32) -> Vec<Layer> {
         }
         _ => {}
     }
-    humanoid_armor(m, &mut v);
-    v
+    humanoid_armor(m, v);
 }
 /// `HumanoidArmorLayer.renderArmorPiece`: a baby wears the `humanoid_baby`
 /// layer type for every slot (leggings included), an adult the leggings layer
@@ -1109,6 +1196,31 @@ fn enderman_render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
     let z = random.next_gaussian() * d;
     glam::DVec3::new(x, 0.0, z)
 }
+#[inline(always)]
+fn rotate_x_inplace(m: &mut glam::Mat4, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    let y = m.y_axis;
+    let z = m.z_axis;
+    m.y_axis = y * c + z * s;
+    m.z_axis = z * c - y * s;
+}
+#[inline(always)]
+fn rotate_y_inplace(m: &mut glam::Mat4, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    let x = m.x_axis;
+    let z = m.z_axis;
+    m.x_axis = x * c - z * s;
+    m.z_axis = x * s + z * c;
+}
+#[inline(always)]
+fn rotate_z_inplace(m: &mut glam::Mat4, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    let x = m.x_axis;
+    let y = m.y_axis;
+    m.x_axis = x * c + y * s;
+    m.y_axis = y * c - x * s;
+}
+
 /// `base_transform` from a pose of the entity's origin (`EntityRenderDispatcher.submit`
 /// under a pose stack, as `SpawnerRenderer` draws the mob inside a spawner).
 pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 {
@@ -1118,87 +1230,87 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
         let ticks = (m.age as f32 + alpha).floor();
         body += (f64::from(ticks * 3.25).cos() * std::f64::consts::PI * 0.4) as f32;
     }
+    let species = m.species();
+    let is_avatar = avatar(m);
     // A sleeping villager, or another player lying in their bed.
-    let sleep = (m.species() == Species::Villager || avatar(m))
+    let sleep = (species == Species::Villager || is_avatar)
         .then(|| super::villager::sleep_pose(m))
         .flatten();
     // `LivingEntityRenderer.submit` moves a sleeper toward the pillow before
     // it scales the model, so the bed offset is not scaled and the pose after
-    // it is. Keep the two apart.
-    let (sleep_offset, rotation) = match sleep {
-        Some((angle, step)) => {
-            // The eye height of the standing pose (LivingEntityRenderer
-            // extracts `getEyeHeight(Pose.STANDING)` for a bed).
-            let eye = if avatar(m) {
-                // `getEyeHeight(Pose.STANDING)` on an avatar is the standing
-                // box's eye height, `minecraft:scale` included.
-                m.kind.eye_height as f32 * m.model_scale()
-            } else {
-                m.awake_dims().2 as f32
-            };
-            let head = eye - 0.1;
-            (
-                glam::Mat4::from_translation(glam::Vec3::new(
-                    -step[0] * head,
-                    0.0,
-                    -step[1] * head,
-                )),
-                // setupRotations for Pose.SLEEPING.
-                glam::Mat4::from_rotation_y(angle.to_radians())
-                    * glam::Mat4::from_rotation_z(90.0_f32.to_radians())
-                    * glam::Mat4::from_rotation_y(270.0_f32.to_radians()),
-            )
-        }
-        None => (
-            glam::Mat4::IDENTITY,
-            super::aquatic::rotations(m, alpha, body)
-                .unwrap_or_else(|| glam::Mat4::from_rotation_y((180.0 - body).to_radians())),
-        ),
-    };
-    // `LivingEntityRenderer.submit`: `poseStack.scale(state.scale, ...)` for
-    // every living entity, after the sleeping offset and before
-    // setupRotations, so a pose translation scales with the model but the bed
-    // it lies in does not.
-    let mut base = origin
-        * sleep_offset
-        * glam::Mat4::from_scale(glam::Vec3::splat(m.model_scale()))
-        * pufferfish_bob(m, alpha)
-        * rotation;
+    // it is.
+    let mut base = origin;
+    let model_scale = m.model_scale();
+    if let Some((_, step)) = sleep {
+        // The eye height of the standing pose (LivingEntityRenderer
+        // extracts `getEyeHeight(Pose.STANDING)` for a bed).
+        let eye = if is_avatar {
+            // `getEyeHeight(Pose.STANDING)` on an avatar is the standing
+            // box's eye height, `minecraft:scale` included.
+            m.kind.eye_height as f32 * model_scale
+        } else {
+            m.awake_dims().2 as f32
+        };
+        let head = eye - 0.1;
+        base.w_axis = base.x_axis * (-step[0] * head)
+            + base.z_axis * (-step[1] * head)
+            + base.w_axis;
+    }
+    if model_scale != 1.0 {
+        base.x_axis *= model_scale;
+        base.y_axis *= model_scale;
+        base.z_axis *= model_scale;
+    }
+    if species == Species::Pufferfish {
+        base.w_axis += base.y_axis * pufferfish_bob_y(m.age as f32 + alpha);
+    }
+    if let Some((angle, _)) = sleep {
+        // setupRotations for Pose.SLEEPING.
+        rotate_y_inplace(&mut base, angle.to_radians());
+        rotate_z_inplace(&mut base, std::f32::consts::FRAC_PI_2);
+        rotate_y_inplace(&mut base, 270.0_f32.to_radians());
+    } else if let Some(rot) = super::aquatic::rotations(m, alpha, body) {
+        base *= rot;
+    } else {
+        rotate_y_inplace(&mut base, (180.0 - body).to_radians());
+    }
     if m.death_time > 0 && !super::creaking::tearing_down(m) {
         let f = ((m.death_time as f32 + alpha - 1.0) / 20.0 * 1.6)
             .sqrt()
             .min(1.0);
-        base *= glam::Mat4::from_rotation_z(f * flip_degrees(m).to_radians());
+        rotate_z_inplace(&mut base, f * flip_degrees(m).to_radians());
     } else if m.extra.auto_spin_attack {
         // Riptide: lying along the look direction, spinning 75 degrees a tick.
         let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
-        base *= glam::Mat4::from_rotation_x((-90.0 - pitch).to_radians())
-            * glam::Mat4::from_rotation_y(((m.age as f32 + alpha) * -75.0).to_radians());
+        rotate_x_inplace(&mut base, (-90.0 - pitch).to_radians());
+        rotate_y_inplace(&mut base, ((m.age as f32 + alpha) * -75.0).to_radians());
     } else if matches!(m.custom_name.as_deref(), Some("Dinnerbone" | "Grumm")) {
-        // isEntityUpsideDown
-        base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, m.height() + 0.1, 0.0))
-            * glam::Mat4::from_rotation_z(PI);
+        // isEntityUpsideDown: translate(0, height + 0.1, 0) * Rz(PI).
+        base.w_axis += base.y_axis * (m.height() + 0.1);
+        base.x_axis = -base.x_axis;
+        base.y_axis = -base.y_axis;
     }
     // IronGolemRenderer.setupRotations, after LivingEntityRenderer's: the body
     // tilts side to side while it walks.
-    if m.species() == Species::IronGolem {
+    if species == Species::IronGolem {
         let s = anim::state(m, alpha);
         if s.speed >= 0.01 {
             let wp = s.pos + 6.0;
             let triangle_wave = ((wp % 13.0 - 6.5).abs() - 3.25) / 3.25;
-            base *= glam::Mat4::from_rotation_z((6.5 * triangle_wave).to_radians());
+            rotate_z_inplace(&mut base, (6.5 * triangle_wave).to_radians());
         }
     }
     // AvatarRenderer.setupRotations, after LivingEntityRenderer's.
     if m.extra.fall_flying {
         let ticks = m.extra.fall_fly_ticks as f32 + alpha;
-        let scale = (ticks * ticks / 100.0).min(1.0);
+        let scale = (ticks * ticks * 0.01).min(1.0);
         let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
         if !m.extra.auto_spin_attack {
-            base *= glam::Mat4::from_rotation_x((scale * (-90.0 - pitch)).to_radians());
+            rotate_x_inplace(&mut base, (scale * (-90.0 - pitch)).to_radians());
         }
         let yaw = m.previous_head_yaw + wrap(m.head_yaw - m.previous_head_yaw) * alpha;
-        let (look_x, look_z) = (-(yaw.to_radians()).msin(), (yaw.to_radians()).mcos());
+        let yaw_rad = yaw.to_radians();
+        let (look_x, look_z) = (-yaw_rad.msin(), yaw_rad.mcos());
         let v = m.extra.previous_velocity.lerp(m.velocity, f64::from(alpha));
         let view_scale = (pitch.to_radians()).mcos();
         let (look_x, look_z) = (look_x * view_scale, look_z * view_scale);
@@ -1208,59 +1320,107 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
             let dot =
                 (v.x * f64::from(look_x) + v.z * f64::from(look_z)) / (speed * view_length).sqrt();
             let sign = (v.x * f64::from(look_z) - v.z * f64::from(look_x)).signum();
-            base *= glam::Mat4::from_rotation_y(
+            rotate_y_inplace(
+                &mut base,
                 (sign * horizon_core::jmath::acos(dot.abs().min(1.0))) as f32,
             );
         }
-    } else if m.species() == Species::Drowned {
+    } else if species == Species::Drowned {
         // DrownedRenderer.setupRotations: tip toward the look pitch about
         // the middle of the box while swimming.
         let amount = m.extra.swim.amount(alpha);
         if amount > 0.0 {
             let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
-            let middle = glam::Vec3::new(0.0, m.height() / 2.0, 0.0);
-            base *= glam::Mat4::from_translation(middle)
-                * glam::Mat4::from_rotation_x((amount * (-10.0 - pitch)).to_radians())
-                * glam::Mat4::from_translation(-middle);
+            let half_h = m.height() * 0.5;
+            base.w_axis += base.y_axis * half_h;
+            rotate_x_inplace(&mut base, (amount * (-10.0 - pitch)).to_radians());
+            base.w_axis -= base.y_axis * half_h;
         }
-    } else if m.extra.swim.amount(alpha) > 0.0 {
-        // AvatarRenderer.setupRotations: tip forward with the swim amount,
-        // following the pitch in water, then lie along the swimming box.
+    } else {
         let amount = m.extra.swim.amount(alpha);
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
-        let target = if m.extra.swim.in_water {
-            -90.0 - pitch
-        } else {
-            -90.0
-        };
-        base *= glam::Mat4::from_rotation_x((amount * target).to_radians());
-        if m.extra.swim.visually {
-            base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.0, 0.3));
+        if amount > 0.0 {
+            // AvatarRenderer.setupRotations: tip forward with the swim amount,
+            // following the pitch in water, then lie along the swimming box.
+            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            let target = if m.extra.swim.in_water {
+                -90.0 - pitch
+            } else {
+                -90.0
+            };
+            rotate_x_inplace(&mut base, (amount * target).to_radians());
+            if m.extra.swim.visually {
+                base.w_axis = base.y_axis * -1.0 + base.z_axis * 0.3 + base.w_axis;
+            }
         }
     }
-    base *= species_rotations(m, alpha);
-    base *= glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
-    base *= species_scale(m, alpha);
-    base * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0))
-}
-/// `PufferfishRenderer.setupRotations`: `translate(0, cos(ageInTicks * 0.05) * 0.08, 0)`
-/// before the usual rotations, so a pufferfish bobs up and down.
-fn pufferfish_bob(m: &Mob, alpha: f32) -> glam::Mat4 {
-    if m.species() != Species::Pufferfish {
-        return glam::Mat4::IDENTITY;
+    match species {
+        Species::Cat => base *= super::tame::cat_rotations(m, alpha),
+        Species::Panda => base *= super::panda::rotations(m, alpha),
+        Species::Shulker => base *= super::shulker::rotations(m),
+        // FoxRenderer.setupRotations: the body follows a pounce's pitch.
+        Species::Fox if super::fox::flag(m, super::fox::POUNCING | super::fox::FACEPLANTED) => {
+            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            rotate_x_inplace(&mut base, (-pitch).to_radians());
+        }
+        // PhantomRenderer.setupRotations: the body follows its pitch.
+        Species::Phantom => {
+            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+            rotate_x_inplace(&mut base, pitch.to_radians());
+        }
+        _ => {}
     }
-    glam::Mat4::from_translation(glam::Vec3::new(
-        0.0,
-        pufferfish_bob_y(m.age as f32 + alpha),
-        0.0,
-    ))
+    base.x_axis = -base.x_axis;
+    base.y_axis = -base.y_axis;
+    if is_avatar {
+        // AvatarRenderer.scale, shared by the inventory and world renderer.
+        base.x_axis *= 0.9375;
+        base.y_axis *= 0.9375;
+        base.z_axis *= 0.9375;
+    } else {
+        match species {
+            Species::Wither => {
+                let s = super::wither::scale(m, alpha);
+                base.x_axis *= s;
+                base.y_axis *= s;
+                base.z_axis *= s;
+            }
+            Species::Creeper => {
+                // CreeperRenderer.scale: swelling with a wobble.
+                let g = creeper_swelling(m, alpha);
+                let wobble = 1.0 + (g * 100.0).msin() * g * 0.01;
+                let s = g.clamp(0.0, 1.0);
+                let s4 = s * s * s * s;
+                let xz = (1.0 + s4 * 0.4) * wobble;
+                let y = (1.0 + s4 * 0.1) / wobble;
+                base.x_axis *= xz;
+                base.y_axis *= y;
+                base.z_axis *= xz;
+            }
+            Species::Slime | Species::MagmaCube => base *= super::cube::scale(m, alpha),
+            Species::SulfurCube => base *= super::sulfur_cube::scale(m, alpha),
+            Species::Phantom => {
+                // PhantomRenderer.scale: 15% bigger per size, and the model moved
+                // down to the box (it is modelled 1.3125 blocks above the feet).
+                let s = 1.0 + 0.15 * m.extra.size as f32;
+                base.x_axis *= s;
+                base.y_axis *= s;
+                base.z_axis *= s;
+                base.w_axis = base.y_axis * 1.3125 + base.z_axis * 0.1875 + base.w_axis;
+            }
+            _ => {}
+        }
+    }
+    base.w_axis += base.y_axis * -1.501;
+    base
 }
+#[inline]
 fn pufferfish_bob_y(age_in_ticks: f32) -> f32 {
     (age_in_ticks * 0.05).mcos() * 0.08
 }
 /// `LivingEntityRenderer.isShaking`: a fully frozen mob (the skeleton's own
 /// `isShaking` is its stray conversion only), converting zombies, piglins
 /// and hoglins, a zombie villager being cured and a cold strider.
+#[inline]
 fn shaking(m: &Mob) -> bool {
     if m.is_fully_frozen() && m.species() != Species::Skeleton {
         return true;
@@ -1281,24 +1441,6 @@ fn flip_degrees(m: &Mob) -> f32 {
         _ => 90.0,
     }
 }
-fn species_rotations(m: &Mob, alpha: f32) -> glam::Mat4 {
-    match m.species() {
-        Species::Cat => super::tame::cat_rotations(m, alpha),
-        Species::Panda => super::panda::rotations(m, alpha),
-        Species::Shulker => super::shulker::rotations(m),
-        // FoxRenderer.setupRotations: the body follows a pounce's pitch.
-        Species::Fox if super::fox::flag(m, super::fox::POUNCING | super::fox::FACEPLANTED) => {
-            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
-            glam::Mat4::from_rotation_x((-pitch).to_radians())
-        }
-        // PhantomRenderer.setupRotations: the body follows its pitch.
-        Species::Phantom => {
-            let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
-            glam::Mat4::from_rotation_x(pitch.to_radians())
-        }
-        _ => glam::Mat4::IDENTITY,
-    }
-}
 /// Creeper.getSwelling: the fuse's progress, past 1 in its last two ticks.
 fn creeper_swelling(m: &Mob, alpha: f32) -> f32 {
     (m.previous_swell as f32 + alpha * (m.swell - m.previous_swell) as f32)
@@ -1306,6 +1448,7 @@ fn creeper_swelling(m: &Mob, alpha: f32) -> f32 {
 }
 /// LivingEntityRenderer.getOverlayCoords for the body: the hurt red, or a
 /// swelling creeper's white flash. Layers take the red only (progress 0).
+#[inline]
 fn body_overlay(m: &Mob, alpha: f32) -> u32 {
     let white = if m.species() == Species::Creeper {
         crate::overlay::creeper_progress(creeper_swelling(m, alpha))
@@ -1316,41 +1459,9 @@ fn body_overlay(m: &Mob, alpha: f32) -> u32 {
 }
 /// LivingEntityRenderState.hasRedOverlay: hurt or dying (not a creaking
 /// tearing down).
+#[inline]
 fn red_overlay(m: &Mob) -> bool {
     m.hurt_time > 0 || (m.death_time > 0 && !super::creaking::tearing_down(m))
-}
-fn species_scale(m: &Mob, alpha: f32) -> glam::Mat4 {
-    if avatar(m) {
-        // AvatarRenderer.scale, shared by the inventory and world renderer.
-        // The entity's own `scale` is `LivingEntityRenderer.submit`'s, applied
-        // by `base_transform_at` before setupRotations.
-        return glam::Mat4::from_scale(glam::Vec3::splat(0.9375));
-    }
-    match m.species() {
-        Species::Wither => {
-            glam::Mat4::from_scale(glam::Vec3::splat(super::wither::scale(m, alpha)))
-        }
-        Species::Creeper => {
-            // CreeperRenderer.scale: swelling with a wobble.
-            let g = creeper_swelling(m, alpha);
-            let wobble = 1.0 + (g * 100.0).msin() * g * 0.01;
-            let s = g.clamp(0.0, 1.0);
-            let s4 = s * s * s * s;
-            let xz = (1.0 + s4 * 0.4) * wobble;
-            let y = (1.0 + s4 * 0.1) / wobble;
-            glam::Mat4::from_scale(glam::Vec3::new(xz, y, xz))
-        }
-        Species::Slime | Species::MagmaCube => super::cube::scale(m, alpha),
-        Species::SulfurCube => super::sulfur_cube::scale(m, alpha),
-        Species::Phantom => {
-            // PhantomRenderer.scale: 15% bigger per size, and the model moved
-            // down to the box (it is modelled 1.3125 blocks above the feet).
-            let s = 1.0 + 0.15 * m.extra.size as f32;
-            glam::Mat4::from_scale(glam::Vec3::splat(s))
-                * glam::Mat4::from_translation(glam::Vec3::new(0.0, 1.3125, 0.1875))
-        }
-        _ => glam::Mat4::IDENTITY,
-    }
 }
 /// Draw a part tree with a pose map, texture rect, colour and light.
 #[allow(clippy::too_many_arguments)]
@@ -1407,38 +1518,90 @@ fn draw_normals(
     overlay: u32,
     out: &mut Vec<Vertex>,
 ) {
-    let p = poses.pose(part);
-    let m = posed(base, p);
-    if poses.is_hidden(part) || p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
+    if poses.is_hidden(part) {
         return;
     }
-    let normals = normals.part(p);
+    let p = poses.pose(part);
+    if p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
+        return;
+    }
     // `skips` is a name lookup: ask once per part, not once per polygon. A part
     // hidden this way still draws its children, so only the polygons are gated.
-    if !poses.skips(part) {
-        for poly in &part.polygons {
-            let normal = poly.vertex_normal(normals);
-            for v in poly.vertices {
-                let pos = m.transform_point3(glam::Vec3::new(v[0], v[1], v[2]) / 16.0);
-                // The armour glint scrolls the layer's model UV in the shader;
-                // the item path already passed its transformed UV.
-                let glint_uv = if overlay == ARMOR_GLINT {
-                    [v[3], v[4]]
-                } else {
-                    [0.0, 0.0]
-                };
-                out.push(Vertex {
+    let draw_polys = !part.polygons.is_empty() && !poses.skips(part);
+    if !draw_polys && part.children.is_empty() {
+        return;
+    }
+    let m = posed(base, p);
+    let normals = normals.part(p);
+    if draw_polys {
+        const INV16: f32 = 1.0 / 16.0;
+        let ax = m.x_axis.truncate() * INV16;
+        let ay = m.y_axis.truncate() * INV16;
+        let az = m.z_axis.truncate() * INV16;
+        let aw = m.w_axis.truncate();
+        let u0 = uv[0];
+        let v0 = uv[1];
+        let du = uv[2] - u0;
+        let dv = uv[3] - v0;
+        out.reserve(part.polygons.len() * 4);
+        if scroll == 0.0 && overlay != ARMOR_GLINT {
+            for poly in &part.polygons {
+                let normal = poly.vertex_normal(normals);
+                let [a, b, c, d] = poly.vertices;
+                out.extend_from_slice(&[
+                    Vertex {
+                        normal,
+                        pos: (ax * a[0] + ay * a[1] + az * a[2] + aw).to_array(),
+                        uv: [u0 + du * a[3], v0 + dv * a[4]],
+                        layer: overlay,
+                        color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal,
+                        pos: (ax * b[0] + ay * b[1] + az * b[2] + aw).to_array(),
+                        uv: [u0 + du * b[3], v0 + dv * b[4]],
+                        layer: overlay,
+                        color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal,
+                        pos: (ax * c[0] + ay * c[1] + az * c[2] + aw).to_array(),
+                        uv: [u0 + du * c[3], v0 + dv * c[4]],
+                        layer: overlay,
+                        color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal,
+                        pos: (ax * d[0] + ay * d[1] + az * d[2] + aw).to_array(),
+                        uv: [u0 + du * d[3], v0 + dv * d[4]],
+                        layer: overlay,
+                        color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                ]);
+            }
+        } else {
+            let armor_glint = overlay == ARMOR_GLINT;
+            for poly in &part.polygons {
+                let normal = poly.vertex_normal(normals);
+                let [a, b, c, d] = poly.vertices;
+                let make_v = |v: [f32; 5]| Vertex {
                     normal,
-                    pos: pos.to_array(),
-                    uv: [
-                        uv[0] + (uv[2] - uv[0]) * scroll_u(v[3], scroll),
-                        uv[1] + (uv[3] - uv[1]) * v[4],
-                    ],
+                    pos: (ax * v[0] + ay * v[1] + az * v[2] + aw).to_array(),
+                    uv: [u0 + du * scroll_u(v[3], scroll), v0 + dv * v[4]],
                     layer: overlay,
                     color,
                     light,
-                    glint_uv,
-                });
+                    glint_uv: if armor_glint { [v[3], v[4]] } else { [0.0, 0.0] },
+                };
+                out.extend_from_slice(&[make_v(a), make_v(b), make_v(c), make_v(d)]);
             }
         }
     }
@@ -1448,22 +1611,54 @@ fn draw_normals(
 }
 /// A part's matrix under `base` for its pose (`ModelPart.translateAndRotate`
 /// and its scale), as `draw` and the GPU path (`super::skin`) both use it.
-pub(super) fn posed(base: glam::Mat4, p: [f32; 9]) -> glam::Mat4 {
-    base * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
-        * glam::Mat4::from_quat(glam::Quat::from_euler(
-            glam::EulerRot::ZYX,
-            p[5],
-            p[4],
-            p[3],
-        ))
-        * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]))
+#[inline]
+pub(super) fn posed(mut base: glam::Mat4, p: [f32; 9]) -> glam::Mat4 {
+    const INV16: f32 = 1.0 / 16.0;
+    if p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 {
+        let tx = p[0] * INV16;
+        let ty = p[1] * INV16;
+        let tz = p[2] * INV16;
+        base.w_axis = base.x_axis * tx + base.y_axis * ty + base.z_axis * tz + base.w_axis;
+    }
+    // Equivalent to `base * Mat4::from_quat(Quat::from_euler(EulerRot::ZYX, p[5], p[4], p[3]))`.
+    if p[5] != 0.0 {
+        rotate_z_inplace(&mut base, p[5]);
+    }
+    if p[4] != 0.0 {
+        rotate_y_inplace(&mut base, p[4]);
+    }
+    if p[3] != 0.0 {
+        rotate_x_inplace(&mut base, p[3]);
+    }
+    if p[6] != 1.0 || p[7] != 1.0 || p[8] != 1.0 {
+        base.x_axis *= p[6];
+        base.y_axis *= p[7];
+        base.z_axis *= p[8];
+    }
+    base
 }
 
 /// Keeps the original multiplication order when the local rotation was reused.
-pub(super) fn posed_rotated(base: glam::Mat4, p: [f32; 9], rotation: glam::Mat4) -> glam::Mat4 {
-    base * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
-        * rotation
-        * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]))
+#[inline]
+pub(super) fn posed_rotated(
+    mut base: glam::Mat4,
+    p: [f32; 9],
+    rotation: glam::Mat4,
+) -> glam::Mat4 {
+    const INV16: f32 = 1.0 / 16.0;
+    if p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 {
+        let tx = p[0] * INV16;
+        let ty = p[1] * INV16;
+        let tz = p[2] * INV16;
+        base.w_axis = base.x_axis * tx + base.y_axis * ty + base.z_axis * tz + base.w_axis;
+    }
+    base *= rotation;
+    if p[6] != 1.0 || p[7] != 1.0 || p[8] != 1.0 {
+        base.x_axis *= p[6];
+        base.y_axis *= p[7];
+        base.z_axis *= p[8];
+    }
+    base
 }
 /// `draw_scrolled` through the GPU path when the mob takes it (`skin`), on
 /// the CPU otherwise.
@@ -1596,7 +1791,8 @@ pub fn cape(
         return;
     };
     let s = anim::state(m, alpha);
-    let mut poses = Poses::new(model);
+    let mut poses = Poses::pooled();
+    poses.reset(model);
     anim::setup(m, &s, &mut poses, &data.animations);
     let a = f64::from(alpha);
     let at = [
@@ -1607,13 +1803,13 @@ pub fn cape(
     let body = m.previous_body_yaw + wrap(m.body_yaw - m.previous_body_yaw) * alpha;
     // LivingEntityRenderState.fallFlyingScale.
     let ticks = m.extra.fall_fly_ticks as f32 + alpha;
-    let gliding = (ticks * ticks / 100.0).clamp(0.0, 1.0);
+    let gliding = (ticks * ticks * 0.01).clamp(0.0, 1.0);
     let [flap, lean, lean2] = m.extra.avatar.cape(alpha, at, body, gliding);
     let pose = poses.get("cape");
     let by = glam::Quat::from_rotation_y(-PI)
-        * glam::Quat::from_rotation_x((6.0 + lean / 2.0 + flap).to_radians())
-        * glam::Quat::from_rotation_z((lean2 / 2.0).to_radians())
-        * glam::Quat::from_rotation_y((180.0 - lean2 / 2.0).to_radians());
+        * glam::Quat::from_rotation_x((6.0 + lean * 0.5 + flap).to_radians())
+        * glam::Quat::from_rotation_z((lean2 * 0.5).to_radians())
+        * glam::Quat::from_rotation_y((180.0 - lean2 * 0.5).to_radians());
     let now = glam::Quat::from_euler(glam::EulerRot::ZYX, pose[5], pose[4], pose[3]);
     let (z, y, x) = (now * by).to_euler(glam::EulerRot::ZYX);
     (pose[3], pose[4], pose[5]) = (x, y, z);
@@ -1641,7 +1837,8 @@ pub fn ears(
         return;
     };
     let s = anim::state(m, alpha);
-    let mut poses = Poses::new(model);
+    let mut poses = Poses::pooled();
+    poses.reset(model);
     anim::setup(m, &s, &mut poses, &data.animations);
     // LivingEntityRenderer.getOverlayCoords(state, 0.0F).
     draw(
@@ -1718,17 +1915,18 @@ pub fn stuck_in_body(
     let base = base_transform(m, alpha, camera);
     let s = anim::state(m, alpha);
     let (model_key, _) = body(m);
-    let model = m
+    let model: &Part = m
         .kind
         .layer(&model_key)
-        .cloned()
-        .unwrap_or_else(|| m.kind.model.clone());
-    let mut poses = Poses::new(&model);
+        .map(std::sync::Arc::as_ref)
+        .unwrap_or(&m.kind.model);
+    let mut poses = Poses::pooled();
+    poses.reset(model);
     anim::setup(m, &s, &mut poses, &data.animations);
     let mut random = LegacyRandom::new(i64::from(id));
     for _ in 0..count {
         let name = BODY_PARTS[random.next_int_bound(BODY_PARTS.len() as i32).unwrap_or(0) as usize];
-        let Some(part) = find_part(&model, name) else {
+        let Some(part) = find_part(model, name) else {
             return;
         };
         let cubes = cube_bounds(part);
@@ -1736,7 +1934,7 @@ pub fn stuck_in_body(
             return;
         };
         let cube = cubes[index as usize];
-        let Some(mut t) = part_matrix(&model, base, &poses, name, 0.0) else {
+        let Some(mut t) = part_matrix(model, base, &poses, name, 0.0) else {
             return;
         };
         let mut mid = [
@@ -1751,7 +1949,7 @@ pub fn stuck_in_body(
             }
         }
         let lerp = |k: usize| cube[k] + mid[k] * (cube[3 + k] - cube[k]);
-        t *= glam::Mat4::from_translation(glam::Vec3::new(lerp(0), lerp(1), lerp(2)) / 16.0);
+        t *= glam::Mat4::from_translation(glam::Vec3::new(lerp(0), lerp(1), lerp(2)) * (1.0 / 16.0));
         let (dx, dy, dz) = (
             -(mid[0] * 2.0 - 1.0),
             -(mid[1] * 2.0 - 1.0),
@@ -1764,8 +1962,8 @@ pub fn stuck_in_body(
         };
         let y_rot = degrees(dx, dz);
         let x_rot = degrees(dy, dxz);
-        t *= glam::Mat4::from_rotation_y((y_rot - 90.0).to_radians())
-            * glam::Mat4::from_rotation_z(x_rot.to_radians());
+        rotate_y_inplace(&mut t, (y_rot - 90.0).to_radians());
+        rotate_z_inplace(&mut t, x_rot.to_radians());
         super::render_model(item, t, &|p| p.pose, uv, light, 0, out);
     }
 }
@@ -1785,15 +1983,16 @@ pub fn shoulder_parrot(
     light: u32,
     out: &mut Vec<Vertex>,
 ) {
-    let Some(uv) = atlas(&shoulder_parrot_texture(variant)) else {
+    let Some(uv) = atlas(shoulder_parrot_texture(variant)) else {
         return;
     };
-    let model = parrot.layer(&parrot.model_key()).unwrap_or(&parrot.model);
+    let model = parrot.layer(parrot.model_name()).unwrap_or(&parrot.model);
     let s = anim::State {
         baby: false,
         ..anim::state(avatar, alpha)
     };
-    let mut poses = Poses::new(model);
+    let mut poses = Poses::pooled();
+    poses.reset(model);
     // ParrotRenderState.flapAngle stays 0.
     super::body_anim::parrot(
         &mut poses,
@@ -1803,19 +2002,28 @@ pub fn shoulder_parrot(
     );
     let y = if avatar.extra.crouching { -1.3 } else { -1.5 };
     let x = if left { 0.4 } else { -0.4 };
-    let base = base * glam::Mat4::from_translation(glam::Vec3::new(x, y, 0.0));
+    let mut base = base;
+    base.w_axis = base.x_axis * x + base.y_axis * y + base.w_axis;
     // ParrotModel's cutout render type with OverlayTexture.NO_OVERLAY.
     draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
 }
 /// `ParrotRenderer.getVariantTexture` for `Parrot.Variant.byId` (an id out
 /// of range is clamped).
-fn shoulder_parrot_texture(variant: i32) -> String {
-    const NAMES: [&str; 5] = ["red_blue", "blue", "green", "yellow_blue", "grey"];
-    let name = usize::try_from(variant)
-        .ok()
-        .and_then(|i| NAMES.get(i))
-        .unwrap_or(if variant < 0 { &NAMES[0] } else { &NAMES[4] });
-    format!("entity/parrot/parrot_{name}")
+fn shoulder_parrot_texture(variant: i32) -> &'static str {
+    const TEXTURES: [&str; 5] = [
+        "entity/parrot/parrot_red_blue",
+        "entity/parrot/parrot_blue",
+        "entity/parrot/parrot_green",
+        "entity/parrot/parrot_yellow_blue",
+        "entity/parrot/parrot_grey",
+    ];
+    if variant <= 0 {
+        TEXTURES[0]
+    } else if variant >= 4 {
+        TEXTURES[4]
+    } else {
+        TEXTURES[variant as usize]
+    }
 }
 /// `render_with` without the body, for an avatar the viewer can't see:
 /// `LivingEntityRenderer.submit` gets no render type for an invisible body
@@ -1928,7 +2136,7 @@ fn posed_body(
     m: &Mob,
     alpha: f32,
     data: &MobData,
-) -> (std::sync::Arc<Part>, Poses, Vec<(String, String, [f32; 3])>) {
+) -> (std::sync::Arc<Part>, anim::PooledPoses, Vec<(String, String, [f32; 3])>) {
     let s = anim::state(m, alpha);
     let (model_key, _) = body(m);
     let cem = data
@@ -1944,7 +2152,8 @@ fn posed_body(
             .cloned()
             .unwrap_or_else(|| m.kind.model.clone()),
     };
-    let mut poses = Poses::new(&model);
+    let mut poses = Poses::pooled();
+    poses.reset(&model);
     anim::setup(m, &s, &mut poses, &data.animations);
     if let Some(c) = custom
         && let Some(animation) = &c.animation
@@ -1981,15 +2190,15 @@ fn render_visible(
     let cem_key = cem_key(&model_key);
     let custom_body = cem.layer(cem_key);
     let body_animation = custom_body.and_then(|c| c.animation.as_ref());
-    let model = match custom_body {
-        Some(custom) => custom.model.clone(),
+    let model: &std::sync::Arc<Part> = match custom_body {
+        Some(custom) => &custom.model,
         // 3D skin layers: the player's own outer layer, one slab per painted
         // texel (`mobs::skin_layers`), in place of the flat inflated box.
         None => m
             .skin_3d
-            .clone()
-            .or_else(|| m.kind.layer(&model_key).cloned())
-            .unwrap_or_else(|| m.kind.model.clone()),
+            .as_ref()
+            .or_else(|| m.kind.layer(&model_key))
+            .unwrap_or(&m.kind.model),
     };
     let texture = cem_texture(custom_body, &texture, atlas);
     // OptiFine random textures and ETF blinking: the sprite a texture draws with instead, when
@@ -2003,24 +2212,33 @@ fn render_visible(
         .blinks
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let has_random = !random.is_empty();
+    let has_blinks = !blinks.is_empty();
     let sprite = |texture: &str| {
-        let variant = (!random.is_empty())
-            .then(|| super::random_textures::texture(m, &random, texture))
-            .flatten()
-            .filter(|v| atlas(v).is_some());
-        let frame = (!blinks.is_empty())
-            .then(|| blinks.get(variant.unwrap_or(texture)))
-            .flatten()
-            .and_then(|b| {
-                if super::villager::sleeping(m) {
-                    Some(b.shut.as_str())
-                } else {
-                    b.frame(s.age as u32, m.id.wrapping_mul(0x9E37_79B1))
-                }
-            })
-            .filter(|f| atlas(f).is_some());
-        let name = frame.or(variant)?;
-        Some((name, atlas(name)?))
+        if !has_random && !has_blinks {
+            return None;
+        }
+        let variant = if has_random {
+            super::random_textures::texture(m, &random, texture)
+                .and_then(|v| atlas(v).map(|uv| (v, uv)))
+        } else {
+            None
+        };
+        let frame = if has_blinks {
+            blinks
+                .get(variant.map_or(texture, |(v, _)| v))
+                .and_then(|b| {
+                    if super::villager::sleeping(m) {
+                        Some(b.shut.as_str())
+                    } else {
+                        b.frame(s.age as u32, m.id.wrapping_mul(0x9E37_79B1))
+                    }
+                })
+                .and_then(|f| atlas(f).map(|uv| (f, uv)))
+        } else {
+            None
+        };
+        frame.or(variant)
     };
     // OptiFine emissive overlays: the drawn sprite's `_e`, at full brightness with the model's
     // shading, as OptiFine draws them.
@@ -2028,19 +2246,22 @@ fn render_visible(
         .emissive
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let has_emissive = !emissive.is_empty();
     let emissive_uv = |drawn: &str| {
-        if emissive.is_empty() {
+        if !has_emissive {
             return None;
         }
         atlas(emissive.overlay(drawn)?)
     };
     let mut poses = Poses::pooled();
-    poses.reset(&model);
+    poses.reset(model);
     anim::setup(m, &s, &mut poses, &data.animations);
     if let Some(animation) = body_animation {
         animation.run(m, &s, &mut poses);
     }
-    let mut all_layers = layers(m, s.age);
+    let mut all_layers = LAYERS_SCRATCH.with_borrow_mut(std::mem::take);
+    all_layers.clear();
+    layers_into(m, s.age, &mut all_layers);
     // WardenRenderer: the translucent emissive layers fade with the animations.
     if m.species() == Species::Warden {
         for (model, texture, a) in super::warden::emissive_layers(m, alpha) {
@@ -2055,6 +2276,7 @@ fn render_visible(
             }
         }
     }
+    let swirl = energy_swirl(m, s.age);
     // The GPU path takes the whole mob or none of it, so its draws keep their
     // order: only plain draws of models it can pose (no custom models,
     // translucent body or energy swirl, which the CPU path changes after
@@ -2066,8 +2288,8 @@ fn render_visible(
                 && extra.is_empty()
                 && m.species() != Species::SulfurCube
                 && !translucent_body(m)
-                && energy_swirl(m, s.age).is_none()
-                && skin.supports(&model)
+                && swirl.is_none()
+                && skin.supports(model)
                 && all_layers.iter().all(|layer| {
                     // With improved transparency off, a translucent layer's tag
                     // is the only difference from a plain draw.
@@ -2085,6 +2307,9 @@ fn render_visible(
         skin = None;
     }
     let draw_body = |out: &mut Vec<Vertex>, skin: &mut Option<&mut super::skin::Skin>| {
+        if !body_visible {
+            return;
+        }
         // A player or mannequin whose skin has no atlas sprite (an evicted or
         // never stored download) draws with its default skin, not invisibly.
         let drawn = sprite(texture).or_else(|| Some((texture, atlas(texture)?)));
@@ -2095,16 +2320,17 @@ fn render_visible(
                 None
             }
         });
-        if body_visible && let Some(uv) = uv {
+        if let Some(uv) = uv {
             let start = out.len();
+            let color = body_color(m, alpha);
             put(
                 skin,
-                &model,
+                model,
                 base,
                 &poses,
                 uv,
                 0.0,
-                body_color(m, alpha),
+                color,
                 light,
                 body_overlay(m, alpha),
                 out,
@@ -2112,12 +2338,12 @@ fn render_visible(
             if let Some(glow) = drawn.and_then(|(name, _)| emissive_uv(name)) {
                 put(
                     skin,
-                    &model,
+                    model,
                     base,
                     &poses,
                     glow,
                     0.0,
-                    body_color(m, alpha),
+                    color,
                     FULL_BRIGHT,
                     0,
                     out,
@@ -2138,10 +2364,11 @@ fn render_visible(
         let light = if *glows { FULL_BRIGHT } else { light };
         draw(part, base, &poses, *uv, *color, light, *layer_overlay, out);
     }
-    // One Poses refilled for every layer (armour draws up to seven): it keeps
-    // its maps' capacity.
-    let mut layer_poses = Poses::pooled();
+    // Lazily acquire a pooled Poses only when a layer actually needs distinct
+    // poses from the body (different model, CEM animation, or villager hat).
+    let mut layer_poses: Option<anim::PooledPoses> = None;
     let body_keys = [&*model_key, cem_key];
+    let is_villager_family = matches!(m.species(), Species::Villager | Species::ZombieVillager);
     for (i, layer) in all_layers.iter().enumerate() {
         let custom = cem.layer(&layer.model);
         // `layer.texture` stays the vanilla name (the villager hats below look for its
@@ -2151,39 +2378,49 @@ fn render_visible(
             &layer.texture,
             atlas,
         );
-        let part = match custom {
-            Some(custom) => custom.model.clone(),
+        let part: &std::sync::Arc<Part> = match custom {
+            Some(custom) => &custom.model,
             None => match m.kind.layer(&layer.model) {
-                Some(part) => part.clone(),
+                Some(part) => part,
                 None => continue,
             },
         };
         let Some((drawn, uv)) = sprite(texture).or_else(|| Some((texture, atlas(texture)?))) else {
             continue;
         };
-        if custom.is_none() && custom_body.is_none() && std::sync::Arc::ptr_eq(&part, &model) {
-            // A layer over the body's own model (a villager's type, profession
-            // and level, a spider's eyes): `setupAnim` gives the body's poses.
-            layer_poses.copy_from(&poses);
-        } else {
-            layer_poses.reset(&part);
-            anim::setup(m, &s, &mut layer_poses, &data.animations);
-            if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
-                animation.run(m, &s, &mut layer_poses);
-            }
-        }
-        if matches!(m.species(), Species::Villager | Species::ZombieVillager)
-            && let Some((folder, variant)) = layer
+        let same_as_body =
+            custom.is_none() && custom_body.is_none() && std::sync::Arc::ptr_eq(part, model);
+        let villager_hat = if is_villager_family {
+            layer
                 .texture
                 .split_once("/type/")
                 .or_else(|| layer.texture.split_once("/baby/"))
-        {
-            let profession = PROFESSIONS[m.extra.variant2 as usize % PROFESSIONS.len()];
-            data.villager_hats
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .apply(folder, variant, profession, &mut layer_poses);
-        }
+        } else {
+            None
+        };
+        let active_poses: &Poses = if same_as_body && villager_hat.is_none() {
+            &poses
+        } else {
+            let lp: &mut Poses = layer_poses.get_or_insert_with(Poses::pooled);
+            if same_as_body {
+                // A layer over the body's own model that mutates villager hat visibility.
+                lp.copy_from(&poses);
+            } else {
+                lp.reset(part);
+                anim::setup(m, &s, lp, &data.animations);
+                if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
+                    animation.run(m, &s, lp);
+                }
+            }
+            if let Some((folder, variant)) = villager_hat {
+                let profession = PROFESSIONS[m.extra.variant2 as usize % PROFESSIONS.len()];
+                data.villager_hats
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .apply(folder, variant, profession, lp);
+            }
+            &*lp
+        };
         let light = if layer.full_bright {
             FULL_BRIGHT
         } else {
@@ -2200,9 +2437,9 @@ fn render_visible(
         let first_job = skin.as_deref().map(|skin| skin.frame.jobs.len());
         put(
             &mut skin,
-            &part,
+            part,
             base,
-            &layer_poses,
+            active_poses,
             uv,
             layer.scroll,
             layer.color,
@@ -2213,9 +2450,9 @@ fn render_visible(
         if let Some(glow) = emissive_uv(drawn) {
             put(
                 &mut skin,
-                &part,
+                part,
                 base,
-                &layer_poses,
+                active_poses,
                 glow,
                 layer.scroll,
                 layer.color,
@@ -2259,19 +2496,20 @@ fn render_visible(
         }
     }
     // EnergySwirlLayer: the armour model, additive, scrolling over the sprite.
-    if let Some((model, texture, x_offset)) = energy_swirl(m, s.age)
-        && let Some(part) = m.kind.layer(model)
+    if let Some((swirl_model, texture, x_offset)) = swirl
+        && let Some(part) = m.kind.layer(swirl_model)
         && let Some([u0, v0, u1, v1]) = atlas(texture)
     {
-        layer_poses.reset(part);
-        anim::setup(m, &s, &mut layer_poses, &data.animations);
+        let lp: &mut Poses = layer_poses.get_or_insert_with(Poses::pooled);
+        lp.reset(part);
+        anim::setup(m, &s, lp, &data.animations);
         // `RenderTypes.energySwirl`'s texture offset, as the sprite-local UV.
         let (du, dv) = (x_offset % 1.0, s.age * 0.01 % 1.0);
         let start = out.len();
         draw(
             part,
             base,
-            &layer_poses,
+            lp,
             [du, dv, 1.0 + du, 1.0 + dv],
             crate::breaking::stage_light([u1 - u0, v1 - v0]),
             crate::breaking::stage_light([u0, v0]),
@@ -2286,6 +2524,15 @@ fn render_visible(
     if shell_last {
         draw_body(out, &mut skin);
     }
+    all_layers.clear();
+    if all_layers.capacity() > 64 {
+        all_layers.shrink_to(64);
+    }
+    LAYERS_SCRATCH.with_borrow_mut(|slot| {
+        if all_layers.capacity() >= slot.capacity() {
+            *slot = all_layers;
+        }
+    });
 }
 /// `EnergySwirlLayer`'s model, texture and `xOffset(t)` for a charged creeper
 /// (`CreeperPowerLayer`) or a powered wither (`WitherArmorLayer`); `t` is `ageInTicks`.
@@ -2324,10 +2571,11 @@ pub fn render_single(
     let base = base_transform(m, alpha, camera);
     let overlay = body_overlay(m, alpha);
     let s = anim::state(m, alpha);
-    let model = m.kind.model.clone();
-    let mut poses = Poses::new(&model);
+    let model = &m.kind.model;
+    let mut poses = Poses::pooled();
+    poses.reset(model);
     anim::setup(m, &s, &mut poses, &std::collections::HashMap::new());
-    draw(&model, base, &poses, uv, 0xFFFF_FFFF, light, overlay, out);
+    draw(model, base, &poses, uv, 0xFFFF_FFFF, light, overlay, out);
 }
 
 /// The transform of a named part (ModelPart.translateAndRotate down the tree).
@@ -2338,22 +2586,15 @@ pub fn part_matrix(
     name: &str,
     x_offset: f32,
 ) -> Option<glam::Mat4> {
-    let mut p = poses.pose(part);
     if part.name == name {
+        let mut p = poses.pose(part);
         p[0] += x_offset;
+        return Some(posed(parent, p));
     }
-    let m = parent
-        * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
-        * glam::Mat4::from_quat(glam::Quat::from_euler(
-            glam::EulerRot::ZYX,
-            p[5],
-            p[4],
-            p[3],
-        ))
-        * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]));
-    if part.name == name {
-        return Some(m);
+    if part.children.is_empty() {
+        return None;
     }
+    let m = posed(parent, poses.pose(part));
     part.children
         .iter()
         .find_map(|c| part_matrix(c, m, poses, name, x_offset))
@@ -2375,22 +2616,27 @@ fn attachment_matrix(
     anchors: &[(String, String, [f32; 3])],
     key: &str,
 ) -> Option<glam::Mat4> {
-    let p = poses.pose(part);
-    let m = parent
-        * glam::Mat4::from_translation(glam::Vec3::new(p[0], p[1], p[2]) / 16.0)
-        * glam::Mat4::from_quat(glam::Quat::from_euler(
-            glam::EulerRot::ZYX,
-            p[5],
-            p[4],
-            p[3],
-        ))
-        * glam::Mat4::from_scale(glam::Vec3::new(p[6], p[7], p[8]));
+    if anchors.is_empty() {
+        return None;
+    }
     if let Some((_, _, [x, y, z])) = anchors
         .iter()
         .find(|(bone, kind, _)| *kind == key && part.name == *bone)
     {
-        return Some(m * glam::Mat4::from_translation(glam::Vec3::new(*x, *y, *z) / 16.0));
+        let mut m = posed(parent, poses.pose(part));
+        if *x != 0.0 || *y != 0.0 || *z != 0.0 {
+            const INV16: f32 = 1.0 / 16.0;
+            m.w_axis = m.x_axis * (*x * INV16)
+                + m.y_axis * (*y * INV16)
+                + m.z_axis * (*z * INV16)
+                + m.w_axis;
+        }
+        return Some(m);
     }
+    if part.children.is_empty() {
+        return None;
+    }
+    let m = posed(parent, poses.pose(part));
     part.children
         .iter()
         .find_map(|c| attachment_matrix(c, m, poses, anchors, key))

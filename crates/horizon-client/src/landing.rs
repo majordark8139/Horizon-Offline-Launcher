@@ -85,6 +85,7 @@ pub enum SceneSound {
 impl SceneSound {
     /// The sound event of `LivingEntity.getFallDamageSound` for a player, if
     /// this is one of the two fall sounds.
+    #[inline]
     pub fn player_fall_sound(self) -> Option<&'static str> {
         match self {
             Self::BigFall => Some("minecraft:entity.player.big_fall"),
@@ -95,6 +96,7 @@ impl SceneSound {
     /// The sound event a block plays where it is (`Level.playSound(null, pos,
     /// ..)`, which every player hears), if this is one: a turtle egg breaking
     /// (`TurtleEggBlock.decreaseEggs`), a shelf mushroom bouncing.
+    #[inline]
     pub fn block_sound(self) -> Option<&'static str> {
         match self {
             Self::Block(LandingSound::TurtleEggBreak) => Some("minecraft:entity.turtle.egg_break"),
@@ -107,6 +109,7 @@ impl SceneSound {
     /// `HoneyBlock.fallOn`: `entity.playSound` of the slide, and of the block's
     /// own fall sound when the landing still hurts. A player's `playSound`
     /// skips that player; their client plays the same event itself.
+    #[inline]
     pub fn honey_landing_sound(self) -> Option<&'static str> {
         match self {
             Self::Block(LandingSound::HoneySlide) => Some("minecraft:block.honey_block.slide"),
@@ -114,6 +117,7 @@ impl SceneSound {
             _ => None,
         }
     }
+    #[inline]
     fn name(self) -> &'static str {
         match self {
             Self::SmallFall => "small",
@@ -129,6 +133,7 @@ impl SceneSound {
 }
 /// `HoneyBlock.showParticles`: a slide (entity event 53) sheds 5 honey-block
 /// crumbs, a landing (entity event 54) sheds 10.
+#[inline]
 pub fn honey_particle_count(event: i8) -> Option<u32> {
     match event {
         53 => Some(5),
@@ -299,6 +304,7 @@ impl MotionWorld<'_, '_, '_> {
             damage,
         )
     }
+    #[inline]
     fn fall_event(&mut self, event: FallEvent) {
         self.player.events.push(MotionEvent::Fall(event));
     }

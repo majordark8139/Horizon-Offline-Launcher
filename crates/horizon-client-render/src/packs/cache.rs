@@ -43,9 +43,11 @@ impl Dependencies {
         self.record(path, true);
     }
     fn valid(&self) -> bool {
+        let mut cwd = None;
         !self.failed
             && self.entries.iter().all(|(path, directory, signature)| {
-                dependency_signature(path, *directory, &self.vanilla).is_ok_and(|s| s == *signature)
+                dependency_signature_with(path, *directory, &self.vanilla, &mut cwd)
+                    .is_ok_and(|s| s == *signature)
             })
     }
 }
@@ -136,8 +138,23 @@ fn entries(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 fn dependency_signature(path: &Path, directory: bool, vanilla: &Path) -> io::Result<String> {
+    let mut cwd = None;
+    dependency_signature_with(path, directory, vanilla, &mut cwd)
+}
+fn dependency_signature_with(
+    path: &Path,
+    directory: bool,
+    vanilla: &Path,
+    cwd: &mut Option<io::Result<PathBuf>>,
+) -> io::Result<String> {
     let mut hash = Sha256::new();
-    let read = !(path.starts_with(vanilla) || absolute(path).is_ok_and(|p| p.starts_with(vanilla)));
+    let under_vanilla = path.starts_with(vanilla)
+        || (!path.is_absolute()
+            && cwd
+                .get_or_insert_with(std::env::current_dir)
+                .as_ref()
+                .is_ok_and(|dir| dir.join(path).starts_with(vanilla)));
+    let read = !under_vanilla;
     match fs::metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => field(&mut hash, b"missing"),
         Err(e) => return Err(e),
@@ -193,7 +210,12 @@ fn tree_inner(
             return Ok(());
         }
     }
-    if path.is_dir() {
+    let is_dir = if meta.is_symlink() {
+        path.is_dir()
+    } else {
+        meta.is_dir()
+    };
+    if is_dir {
         let canonical = if pack.is_some() {
             let canonical = fs::canonicalize(path)?;
             if !active.insert(canonical.clone()) {

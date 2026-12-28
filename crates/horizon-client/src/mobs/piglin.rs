@@ -159,33 +159,27 @@ impl Memories {
 /// `Sensor.isEntityTargetable`: `TargetingConditions.forNonCombat()` within
 /// the follow range and in sight, which a `NearestVisibleLivingEntities`
 /// applies to every entity it lists.
-fn visible(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
-    let range = m.attrs.follow_range;
-    match who {
-        Who::Player => {
-            let Some(p) = &w.player else { return false };
-            let r = (range * p.visibility_percent(Some(m.kind.id.as_str()), w.items)).max(2.0);
-            p.alive && !p.spectator && m.distance_sqr(p.position) <= r * r && m.sees(w, who)
-        }
-        Who::Mob(id) => {
-            let Some(s) = w.seen(id) else { return false };
-            s.alive && m.distance_sqr(s.position) <= range * range && m.sees(w, who)
-        }
-    }
+#[inline]
+fn visible_mob(m: &mut Mob, w: &MobWorld, who: Who, pos: Vec3, range_sqr: f64) -> bool {
+    m.distance_sqr(pos) <= range_sqr && m.sees(w, who)
 }
 /// `PiglinAi.isPlayerHoldingLovedItem`: gold or anything else in
 /// `#piglin_loved`, in either hand.
+#[inline]
 fn holds_loved(w: &MobWorld, p: &super::PlayerView) -> bool {
+    if p.main_hand.is_none() && p.off_hand.is_none() {
+        return false;
+    }
     let Some(tag) = w
         .items
         .and_then(|i| i.item_tags.get("minecraft:piglin_loved"))
     else {
         return false;
     };
-    [&p.main_hand, &p.off_hand]
-        .into_iter()
-        .flatten()
-        .any(|item| tag.contains(&**item))
+    p.main_hand
+        .as_deref()
+        .is_some_and(|item| tag.contains(item))
+        || p.off_hand.as_deref().is_some_and(|item| tag.contains(item))
 }
 /// `HoglinSpecificSensor.doTick`: the adult piglins and hoglins in sight,
 /// counted, with the nearest piglin and the hoglins themselves. (The sensor
@@ -193,17 +187,24 @@ fn holds_loved(w: &MobWorld, p: &super::PlayerView) -> bool {
 fn hoglin_sense(m: &mut Mob, w: &MobWorld) {
     let mut piglins = 0;
     let mut nearest = None;
-    let mut hoglins = Vec::new();
+    let mut hoglins = std::mem::take(&mut m.extra.piglin.adults);
+    hoglins.clear();
+    let range_sqr = m.attrs.follow_range * m.attrs.follow_range;
     for who in living_near(m, w) {
         let Who::Mob(id) = who else { continue };
         let Some(s) = w.seen(id) else { continue };
-        if s.baby || !matches!(s.species, Species::Piglin | Species::Hoglin) || !visible(m, w, who)
+        if s.baby
+            || !s.alive
+            || !matches!(s.species, Species::Piglin | Species::Hoglin)
+            || !visible_mob(m, w, who, s.position, range_sqr)
         {
             continue;
         }
         if s.species == Species::Piglin {
             piglins += 1;
-            nearest = nearest.or(Some(id));
+            if nearest.is_none() {
+                nearest = Some(id);
+            }
         } else {
             hoglins.push(id);
         }
@@ -219,46 +220,62 @@ fn hoglin_sense(m: &mut Mob, w: &MobWorld) {
 /// piglin or zoglin, the nearest wither skeleton or wither, and a player
 /// holding gold.
 fn piglin_sense(m: &mut Mob, w: &MobWorld) {
-    let mut adults = Vec::new();
+    let mut adults = std::mem::take(&mut m.extra.piglin.adults);
+    adults.clear();
     let mut hoglins = 0;
     let mut baby_hoglin = None;
     let mut zombified = None;
     let mut nemesis = None;
     let mut loved = false;
+    let range = m.attrs.follow_range;
+    let range_sqr = range * range;
     for who in living_near(m, w) {
         match who {
             Who::Player => {
                 if !loved
-                    && w.player
-                        .as_ref()
-                        .is_some_and(|p| !p.spectator && holds_loved(w, p))
-                    && visible(m, w, who)
+                    && let Some(p) = &w.player
+                    && p.alive
+                    && !p.spectator
+                    && holds_loved(w, p)
                 {
-                    loved = true;
+                    let r =
+                        (range * p.visibility_percent(Some(m.kind.id.as_str()), w.items)).max(2.0);
+                    if m.distance_sqr(p.position) <= r * r && m.sees(w, who) {
+                        loved = true;
+                    }
                 }
             }
             Who::Mob(id) => {
                 let Some(s) = w.seen(id) else { continue };
-                let (species, baby) = (s.species, s.baby);
+                if !s.alive {
+                    continue;
+                }
+                let (species, baby, pos) = (s.species, s.baby, s.position);
                 match species {
-                    Species::Hoglin if baby && baby_hoglin.is_none() && visible(m, w, who) => {
-                        baby_hoglin = Some(id);
+                    Species::Hoglin if baby => {
+                        if baby_hoglin.is_none() && visible_mob(m, w, who, pos, range_sqr) {
+                            baby_hoglin = Some(id);
+                        }
                     }
-                    Species::Hoglin if !baby && visible(m, w, who) => {
-                        hoglins += 1;
+                    Species::Hoglin => {
+                        if visible_mob(m, w, who, pos, range_sqr) {
+                            hoglins += 1;
+                        }
                     }
-                    Species::Piglin | Species::PiglinBrute if !baby && visible(m, w, who) => {
-                        adults.push(id);
+                    Species::Piglin | Species::PiglinBrute => {
+                        if !baby && visible_mob(m, w, who, pos, range_sqr) {
+                            adults.push(id);
+                        }
                     }
-                    Species::WitherSkeleton | Species::Wither
-                        if nemesis.is_none() && visible(m, w, who) =>
-                    {
-                        nemesis = Some(who);
+                    Species::WitherSkeleton | Species::Wither => {
+                        if nemesis.is_none() && visible_mob(m, w, who, pos, range_sqr) {
+                            nemesis = Some(who);
+                        }
                     }
-                    Species::ZombifiedPiglin | Species::Zoglin
-                        if zombified.is_none() && visible(m, w, who) =>
-                    {
-                        zombified = Some(who);
+                    Species::ZombifiedPiglin | Species::Zoglin => {
+                        if zombified.is_none() && visible_mob(m, w, who, pos, range_sqr) {
+                            zombified = Some(who);
+                        }
                     }
                     _ => {}
                 }
@@ -283,6 +300,7 @@ fn piglin_sense(m: &mut Mob, w: &MobWorld) {
 /// piglin's list (admiring, fighting, avoiding, celebrating, riding, idle), of
 /// a brute's (fighting, idle) or of a hoglin's (fighting, avoiding, idle). An
 /// activity is valid while the memory it requires is there.
+#[inline]
 pub fn activity(m: &Mob) -> Activity {
     let b = &m.extra.piglin;
     let piglin = m.species() == Species::Piglin;
@@ -309,33 +327,25 @@ pub fn activity(m: &Mob) -> Activity {
 /// `EraseMemoryIf` and `updateActivity`, at the end of `customServerAiStep`'s
 /// brain.
 pub fn brain_step(m: &mut Mob, cx: &mut Cx) {
-    let expired = match m.extra.piglin.avoid.as_mut() {
-        Some(a) => {
-            a.ttl.tick();
-            !a.ttl.present()
+    if let Some(a) = m.extra.piglin.avoid.as_mut() {
+        a.ttl.tick();
+        if a.ttl.present() {
+            if let Some(p) = cx.w.target_info(a.who) {
+                a.at = p.position;
+            }
+        } else {
+            m.extra.piglin.avoid = None;
         }
-        None => false,
-    };
-    if expired {
-        m.extra.piglin.avoid = None;
     }
     // `RIDE_TARGET` expires the same way.
-    let ride_expired = match m.extra.piglin.ride.as_mut() {
-        Some(r) => {
-            r.ttl.tick();
-            !r.ttl.present()
+    if let Some(r) = m.extra.piglin.ride.as_mut() {
+        r.ttl.tick();
+        if !r.ttl.present() {
+            m.extra.piglin.ride = None;
         }
-        None => false,
-    };
-    if ride_expired {
-        m.extra.piglin.ride = None;
     }
-    if let Some(a) = m.extra.piglin.avoid.as_mut()
-        && let Some(p) = cx.w.target_info(a.who)
-    {
-        a.at = p.position;
-    }
-    if m.species() == Species::Piglin {
+    let is_piglin = m.species() == Species::Piglin;
+    if is_piglin {
         copy_to_avoid(m, cx);
         // The idle activity's behaviours: `babySometimesRideBabyHoglin`.
         if m.extra.piglin.activity == Activity::Idle {
@@ -346,7 +356,7 @@ pub fn brain_step(m: &mut Mob, cx: &mut Cx) {
         m.extra.piglin.avoid = None;
     }
     // The ride activity's behaviours.
-    if m.species() == Species::Piglin && m.extra.piglin.activity == Activity::Ride {
+    if is_piglin && m.extra.piglin.activity == Activity::Ride {
         mount(m, cx);
         dismount_or_skip_mounting(m, cx.w);
     }
@@ -354,6 +364,7 @@ pub fn brain_step(m: &mut Mob, cx: &mut Cx) {
 }
 /// `Zoglin.customServerAiStep` after the brain: `Zoglin.updateActivity` plays
 /// the angry grunt when the fight activity starts.
+#[inline]
 pub fn zoglin_step(m: &mut Mob, cx: &mut Cx) {
     let now = if m.ai.target.is_some() {
         Activity::Fight
@@ -381,13 +392,17 @@ fn update_activity(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         }
     }
     // A baby that rides a baby but has no ride target (any more) gets off.
-    if m.species() == Species::Piglin && m.extra.piglin.ride.is_none() && is_baby_riding_baby(m, w)
+    if m.extra.mount.is_some()
+        && m.extra.piglin.ride.is_none()
+        && m.species() == Species::Piglin
+        && is_baby_riding_baby(m, w)
     {
         dismount(m, w);
     }
 }
 /// `PiglinAi.isBabyRidingBaby`: a baby piglin on a baby piglin or a baby
 /// hoglin.
+#[inline]
 fn is_baby_riding_baby(m: &Mob, w: &MobWorld) -> bool {
     if !m.is_baby() {
         return false;
@@ -399,16 +414,19 @@ fn is_baby_riding_baby(m: &Mob, w: &MobWorld) -> bool {
 }
 /// `Hoglin.isConverting` and `AbstractPiglin.isConverting`: in a dimension
 /// that is not piglin safe, a mob that is not immune and has AI.
+#[inline]
 fn converting(m: &Mob, w: &MobWorld) -> bool {
     !w.nether && !m.extra.flag2 && !m.no_ai
 }
 /// `Hoglin.getAmbientSound`: the sound of the activity it is in
 /// (`HoglinAi.getSoundForCurrentActivity`).
+#[inline]
 pub fn hoglin_ambient(m: &Mob, w: &MobWorld) -> &'static str {
     hoglin_sound(m, w, m.extra.piglin.activity)
 }
 /// `Piglin.getAmbientSound`: the sound of the activity it is in
 /// (`PiglinAi.getSoundForCurrentActivity`).
+#[inline]
 pub fn piglin_ambient(m: &Mob, w: &MobWorld) -> &'static str {
     piglin_sound(m, w, m.extra.piglin.activity)
 }
@@ -465,10 +483,12 @@ fn maybe_play_brute_sound(m: &mut Mob, lr: &mut LegacyRandom, events: &mut Vec<M
     }
 }
 /// `PiglinAi.getAvoidTarget`: the avoid target while the memory is there.
+#[inline]
 pub fn avoid_target(m: &Mob) -> Option<Who> {
     m.extra.piglin.avoid.map(|a| a.who)
 }
 /// `Brain.setMemoryWithExpiry`: `AVOID_TARGET` for `ticks` more ticks.
+#[inline]
 fn remember_avoid(m: &mut Mob, who: Who, at: Vec3, ticks: i32) {
     let mut ttl = Ttl::default();
     ttl.set(ticks);
@@ -476,11 +496,13 @@ fn remember_avoid(m: &mut Mob, who: Who, at: Vec3, ticks: i32) {
 }
 /// `TimeUtil.rangeOfSeconds(5, 7)` of `PiglinAi.AVOID_ZOMBIFIED_DURATION` and
 /// `BABY_AVOID_NEMESIS_DURATION`, sampled from the level random.
+#[inline]
 fn avoid_duration(lr: &mut LegacyRandom) -> i32 {
     lr.next_int_between_inclusive(100, 140).unwrap_or(100)
 }
 /// `PiglinAi.isNearZombified`: the nearest visible zombified piglin or zoglin
 /// when it is closer than 6 blocks, and where it stands.
+#[inline]
 fn near_zombified(m: &Mob, w: &MobWorld) -> Option<(Who, Vec3)> {
     let who = m.extra.piglin.zombified?;
     let at = w.target_info(who)?.position;
@@ -491,8 +513,8 @@ fn near_zombified(m: &Mob, w: &MobWorld) -> Option<(Who, Vec3)> {
 /// wither skeleton or wither it sees, anyone a zombified piglin or zoglin
 /// that is near. Each tick it applies draws its expiry from the level random.
 fn copy_to_avoid(m: &mut Mob, cx: &mut Cx) {
-    if m.is_baby()
-        && let Some(who) = m.extra.piglin.nemesis
+    if let Some(who) = m.extra.piglin.nemesis
+        && m.is_baby()
         && let Some(p) = cx.w.target_info(who)
     {
         let ticks = avoid_duration(cx.lr);
@@ -506,6 +528,7 @@ fn copy_to_avoid(m: &mut Mob, cx: &mut Cx) {
 /// `SetEntityLookTargetSometimes.Ticker.tickDownAndCheck`: with nothing left
 /// to wait for, draw the next wait from `interval` and say no; otherwise
 /// count down and say yes when it reaches nothing.
+#[inline]
 fn tick_down_and_check(wait: &mut i32, lr: &mut LegacyRandom, interval: (i32, i32)) -> bool {
     if *wait == 0 {
         *wait = lr
@@ -545,6 +568,7 @@ fn baby_sometimes_ride_baby_hoglin(m: &mut Mob, cx: &mut Cx) {
 /// `PiglinAi.SPEED_MULTIPLIER_WHEN_MOUNTING`.
 const MOUNTING_SPEED: f64 = 0.8;
 /// The block under `at` (`BlockPos.containing`).
+#[inline]
 fn block_of(at: Vec3) -> [i32; 3] {
     [
         at.x.floor() as i32,
@@ -570,18 +594,23 @@ fn mount(m: &mut Mob, cx: &mut Cx) {
     };
     let target = block_of(at);
     let here = block_of(m.position);
-    let reached = (0..3).map(|i| (target[i] - here[i]).abs()).sum::<i32>() <= 1;
+    let reached = (target[0] - here[0]).abs()
+        + (target[1] - here[1]).abs()
+        + (target[2] - here[2]).abs()
+        <= 1;
     if !m.ai.nav.is_done() {
-        let moved = ride.aimed.is_none_or(|a| {
-            (0..3)
-                .map(|i| i64::from(target[i] - a[i]).pow(2))
-                .sum::<i64>()
-                > 4
-        });
         if reached {
             m.nav_stop();
-        } else if moved {
-            aim_at_ride_target(m, cx, at);
+        } else {
+            let moved = ride.aimed.is_none_or(|a| {
+                let dx = i64::from(target[0] - a[0]);
+                let dy = i64::from(target[1] - a[1]);
+                let dz = i64::from(target[2] - a[2]);
+                dx * dx + dy * dy + dz * dz > 4
+            });
+            if moved {
+                aim_at_ride_target(m, cx, at);
+            }
         }
         return;
     }
@@ -611,6 +640,7 @@ fn aim_at_ride_target(m: &mut Mob, cx: &mut Cx, at: Vec3) {
 /// or not alive any more, when it was hurt recently, or when it is a piglin
 /// that is not riding anything itself. (`wasHurtRecently` of the mob it rides
 /// is `HURT_BY` in that mob's brain, which a hoglin's does not have.)
+#[inline]
 fn wants_to_stop_riding(m: &Mob, vehicle: &Seen) -> bool {
     !vehicle.baby
         || !vehicle.alive
@@ -623,13 +653,16 @@ fn wants_to_stop_riding(m: &Mob, vehicle: &Seen) -> bool {
 /// blocks and the piglin does not want off it; if not, the piglin gets off
 /// and forgets the ride target. A vehicle gone from the level counts as dead.
 fn dismount_or_skip_mounting(m: &mut Mob, w: &MobWorld) {
-    let Some(vehicle) = m.extra.mount.or(m.extra.piglin.ride.map(|r| r.vehicle)) else {
+    let Some(vehicle) = m
+        .extra
+        .mount
+        .or_else(|| m.extra.piglin.ride.map(|r| r.vehicle))
+    else {
         return;
     };
-    let keep = match w.seen(vehicle) {
-        Some(s) => s.alive && m.distance_sqr(s.position) < 64.0 && !wants_to_stop_riding(m, s),
-        None => false,
-    };
+    let keep = w.seen(vehicle).is_some_and(|s| {
+        s.alive && !wants_to_stop_riding(m, s) && m.distance_sqr(s.position) < 64.0
+    });
     if keep {
         return;
     }
@@ -647,11 +680,13 @@ fn dismount(m: &mut Mob, w: &MobWorld) {
 }
 /// `HoglinAi.piglinsOutnumberHoglins`: an adult hoglin counts itself and
 /// sees more adult piglins than hoglins.
+#[inline]
 pub fn piglins_outnumber_hoglins(m: &Mob) -> bool {
     !m.is_baby() && m.extra.piglin.piglins > m.extra.piglin.hoglins + 1
 }
 /// `PiglinAi.hoglinsOutnumberPiglins`: a piglin counts itself and sees more
 /// adult hoglins than adult piglins.
+#[inline]
 pub fn hoglins_outnumber_piglins(m: &Mob) -> bool {
     m.extra.piglin.hoglins > m.extra.piglin.piglins + 1
 }
@@ -675,11 +710,13 @@ fn wants_to_stop_fleeing(m: &Mob, w: &MobWorld) -> bool {
 }
 /// `PiglinAi.RETREAT_DURATION` and `HoglinAi.RETREAT_DURATION`:
 /// `TimeUtil.rangeOfSeconds(5, 20)`, sampled from the level random.
+#[inline]
 fn retreat_duration(lr: &mut LegacyRandom) -> i32 {
     lr.next_int_between_inclusive(100, 400).unwrap_or(100)
 }
 /// `PiglinAi.TIME_BETWEEN_HUNTS` (30 to 120 seconds) sampled from the level
 /// random.
+#[inline]
 fn hunt_wait(lr: &mut LegacyRandom) -> i32 {
     lr.next_int_between_inclusive(600, 2400).unwrap_or(600)
 }
@@ -705,13 +742,20 @@ pub fn set_avoid_target_and_dont_hunt(m: &mut Mob, lr: &mut LegacyRandom, who: W
 /// it is strictly closer).
 pub fn retreat_from_nearest(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, who: Who, at: Vec3) {
     let mut nearest = (who, at);
-    let avoid = m.extra.piglin.avoid.map(|a| (a.who, a.at));
-    let attack =
-        m.ai.target
-            .and_then(|t| w.target_info(t).map(|i| (t, i.position)));
-    for other in [avoid, attack].into_iter().flatten() {
-        if m.distance_sqr(other.1) < m.distance_sqr(nearest.1) {
-            nearest = other;
+    let mut nearest_d2 = m.distance_sqr(at);
+    if let Some(a) = m.extra.piglin.avoid {
+        let d2 = m.distance_sqr(a.at);
+        if d2 < nearest_d2 {
+            nearest = (a.who, a.at);
+            nearest_d2 = d2;
+        }
+    }
+    if let Some(t) = m.ai.target
+        && let Some(i) = w.target_info(t)
+    {
+        let d2 = m.distance_sqr(i.position);
+        if d2 < nearest_d2 {
+            nearest = (t, i.position);
         }
     }
     if m.species() == Species::Hoglin {
@@ -724,21 +768,28 @@ pub fn retreat_from_nearest(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, wh
 /// hoglin (for a piglin, every adult piglin but the brutes) this one sees
 /// retreats from `who` too, once its tick starts.
 pub fn broadcast_retreat(m: &Mob, w: &MobWorld, who: Who, at: Vec3, events: &mut Vec<MobEvent>) {
+    if m.extra.piglin.adults.is_empty() {
+        return;
+    }
+    let is_piglin = m.species() == Species::Piglin;
+    let at_arr = [at.x, at.y, at.z];
+    if !is_piglin {
+        events.reserve(m.extra.piglin.adults.len());
+    }
     for &id in &m.extra.piglin.adults {
-        if m.species() == Species::Piglin
-            && !w.seen(id).is_some_and(|s| s.species == Species::Piglin)
-        {
+        if is_piglin && !w.seen(id).is_some_and(|s| s.species == Species::Piglin) {
             continue;
         }
         events.push(MobEvent::Retreat {
             mob: id,
             from: who,
-            at: [at.x, at.y, at.z],
+            at: at_arr,
         });
     }
 }
 /// What `broadcastRetreat` asks of a mob: it handles the retreat when its
 /// next tick starts.
+#[inline]
 pub fn receive_retreat(m: &mut Mob, from: Who, at: [f64; 3]) {
     m.extra
         .piglin
@@ -748,6 +799,7 @@ pub fn receive_retreat(m: &mut Mob, from: Who, at: [f64; 3]) {
 /// `BehaviorUtils.isOtherTargetMuchFurtherAwayThanCurrentAttackTarget` with
 /// 4 blocks: `other` is more than 4 blocks further away than the attack
 /// target.
+#[inline]
 fn much_further_than_target(m: &Mob, w: &MobWorld, other: Vec3) -> bool {
     let Some(current) =
         m.ai.target
@@ -760,6 +812,7 @@ fn much_further_than_target(m: &Mob, w: &MobWorld, other: Vec3) -> bool {
 /// `Sensor.isEntityAttackable`, or `isEntityAttackableIgnoringLineOfSight`
 /// without `check_sight`: `TargetingConditions.forCombat()` within the
 /// follow range.
+#[inline]
 fn attackable(m: &mut Mob, w: &MobWorld, who: Who, check_sight: bool) -> bool {
     let range = m.attrs.follow_range;
     match who {
@@ -814,12 +867,13 @@ pub fn stop_admiring(m: &mut Mob) {
 }
 /// Whether two entities are of one type: both the player, or both mobs of
 /// one species.
+#[inline]
 fn same_type(w: &MobWorld, a: Who, b: Who) -> bool {
     match (a, b) {
         (Who::Player, Who::Player) => true,
-        (Who::Mob(_), Who::Mob(_)) => {
-            species_of(w, a).is_some() && species_of(w, a) == species_of(w, b)
-        }
+        (Who::Mob(a_id), Who::Mob(b_id)) => w
+            .seen(a_id)
+            .is_some_and(|sa| w.seen(b_id).is_some_and(|sb| sa.species == sb.species)),
         _ => false,
     }
 }
@@ -828,34 +882,42 @@ fn same_type(w: &MobWorld, a: Who, b: Who) -> bool {
 /// (brutes too, unless the attacker is a hoglin, which they cannot hunt) take
 /// the attacker as theirs.
 fn broadcast_anger(m: &Mob, w: &MobWorld, by: Who, at: Vec3, events: &mut Vec<MobEvent>) {
+    let hoglin = match by {
+        Who::Mob(id) => match w.seen(id) {
+            Some(s) if s.species == Species::Hoglin => {
+                if !s.huntable {
+                    return;
+                }
+                true
+            }
+            _ => false,
+        },
+        Who::Player => false,
+    };
     let range = m.attrs.follow_range;
-    let hoglin = species_of(w, by) == Some(Species::Hoglin);
-    let huntable = matches!(by, Who::Mob(id) if w.seen(id).is_some_and(|s| s.huntable));
-    if hoglin && !huntable {
-        return;
-    }
+    let range_sqr = range * range;
     let id = m.id;
-    let others: Vec<u32> = w
-        .nearby(m.position, range, move |s| {
-            s.id != id
-                && !s.baby
-                && s.target.is_none()
-                && (s.species == Species::Piglin || (s.species == Species::PiglinBrute && !hoglin))
-                && s.position.distance_squared(at) <= range * range
-        })
-        .map(|s| s.id)
-        .collect();
-    for mob in others {
-        events.push(MobEvent::SetTarget { mob, target: by });
+    for s in w.nearby(m.position, range, move |s| {
+        s.id != id
+            && !s.baby
+            && s.target.is_none()
+            && (s.species == Species::Piglin || (s.species == Species::PiglinBrute && !hoglin))
+            && s.position.distance_squared(at) <= range_sqr
+    }) {
+        events.push(MobEvent::SetTarget {
+            mob: s.id,
+            target: by,
+        });
     }
 }
 /// `PiglinAi.maybeRetaliate`: the tests. Not while retreating, only against
 /// an attacker it can attack and that is not more than 4 blocks further away
 /// than its target.
+#[inline]
 fn piglin_retaliates(m: &mut Mob, w: &MobWorld, by: Who, at: Vec3) -> bool {
     m.extra.piglin.activity != Activity::Avoid
-        && attackable(m, w, by, false)
         && !much_further_than_target(m, w, at)
+        && attackable(m, w, by, false)
 }
 /// `PiglinAi.wasHurtBy`, which `Piglin.hurtServer` calls: another piglin's
 /// hit changes nothing. Any other ends the admiring, the celebration and the
@@ -872,9 +934,10 @@ fn piglin_hurt(
     by: Who,
 ) {
     let species = species_of(w, by);
+    let own_species = m.species();
     // `PiglinBruteAi.wasHurtBy` too: an `AbstractPiglin`'s hit is no one's to answer.
     if species == Some(Species::Piglin)
-        || (m.species() == Species::PiglinBrute && species == Some(Species::PiglinBrute))
+        || (own_species == Species::PiglinBrute && species == Some(Species::PiglinBrute))
     {
         return;
     }
@@ -890,7 +953,7 @@ fn piglin_hurt(
     // `PiglinAi.wasHurtBy` erases CELEBRATE_LOCATION, which `extra.home` is
     // for a piglin; `PiglinBruteAi.wasHurtBy` erases nothing, and the brute's
     // home there is the memory it walks back to.
-    if m.species() == Species::Piglin {
+    if own_species == Species::Piglin {
         m.extra.home = None;
     }
     if let Some(avoided) = avoid_target(m)
@@ -923,24 +986,32 @@ fn piglin_hurt(
 /// mobs broadcast to it, the hit `wasHurtBy` reacts to and, for a piglin,
 /// its celebration.
 pub fn before_goals(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<MobEvent>) {
-    for (from, at) in std::mem::take(&mut m.extra.piglin.retreats) {
-        retreat_from_nearest(m, w, lr, from, at);
+    if !m.extra.piglin.retreats.is_empty() {
+        let mut retreats = std::mem::take(&mut m.extra.piglin.retreats);
+        for (from, at) in retreats.drain(..) {
+            retreat_from_nearest(m, w, lr, from, at);
+        }
+        if m.extra.piglin.retreats.is_empty() {
+            m.extra.piglin.retreats = retreats;
+        }
     }
+    let species = m.species();
     if let Some(by) = m.ai.last_hurt_by
         && m.ai.last_hurt_by_time != m.extra.piglin.hurt_seen
     {
         m.extra.piglin.hurt_seen = m.ai.last_hurt_by_time;
-        if m.species() == Species::Hoglin {
+        if species == Species::Hoglin {
             hoglin_hurt(m, w, lr, by);
         } else {
             piglin_hurt(m, w, lr, events, by);
         }
     }
-    if m.species() == Species::Piglin {
+    if species == Species::Piglin {
         celebrate(m, w);
     }
 }
 /// What kind of mob `who` is: none for the player.
+#[inline]
 fn species_of(w: &MobWorld, who: Who) -> Option<Species> {
     match who {
         Who::Player => None,
@@ -985,6 +1056,7 @@ impl WalkAway {
     }
     /// Where the avoided entity stands, while the activity this behaviour
     /// belongs to is the active one.
+    #[inline]
     fn source(&self, m: &Mob, w: &MobWorld) -> Option<Vec3> {
         let b = &m.extra.piglin;
         match self.from {
@@ -999,13 +1071,13 @@ impl WalkAway {
     /// One run of the behaviour: whether it sets a new walk target, which
     /// it leaves as the path in `pending_path`.
     fn step(&self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let Some(from) = self.source(m, cx.w) else {
-            return false;
-        };
         let walking = !m.ai.nav.is_done();
         if walking && !self.interrupt {
             return false;
         }
+        let Some(from) = self.source(m, cx.w) else {
+            return false;
+        };
         if m.distance_sqr(from) >= self.desired * self.desired {
             return false;
         }
@@ -1051,7 +1123,7 @@ impl Goal for WalkAway {
         self.step(m, cx)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        self.source(m, cx.w).is_some() && !m.ai.nav.is_done()
+        !m.ai.nav.is_done() && self.source(m, cx.w).is_some()
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         let path = m.ai.pending_path.take();
@@ -1138,6 +1210,7 @@ impl<G: Goal + Clone + 'static> Goal for NotRiding<G> {
     }
 }
 
+#[inline]
 fn hostile_to_player(m: &Mob, w: &MobWorld) -> bool {
     // `StartAttacking` is in the idle and celebrate activities, not in the retreat.
     if m.is_baby() || m.extra.piglin.activity == Activity::Avoid {
@@ -1155,11 +1228,12 @@ fn hostile_to_player(m: &Mob, w: &MobWorld) -> bool {
 #[derive(Clone, Debug)]
 struct BackUpIfTooClose;
 impl BackUpIfTooClose {
+    #[inline]
     fn too_close(m: &mut Mob, cx: &mut Cx) -> Option<[f64; 3]> {
-        if m.extra.main_hand.as_deref() != Some("minecraft:crossbow") || !m.ai.nav.is_done() {
+        let who = m.ai.target?;
+        if !m.ai.nav.is_done() || m.extra.main_hand.as_deref() != Some("minecraft:crossbow") {
             return None;
         }
-        let who = m.ai.target?;
         let t = cx.w.target_info(who)?;
         if !t.position.closer_than(m.position, 5.0) || !m.sees(cx.w, who) {
             return None;
@@ -1263,30 +1337,24 @@ impl Goal for HuntHoglin {
         {
             return false;
         }
+        let w = cx.w;
         let range = m.attrs.follow_range;
+        let range_sqr = range * range;
         let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
         let id = m.id;
-        if cx
-            .w
-            .nearby(pos, range, |s| {
-                s.id != id && s.species == Species::Piglin && !s.baby && s.hunted_recently
-            })
-            .next()
-            .is_some()
+        if w.nearby(pos, range, move |s| {
+            s.hunted_recently && s.species == Species::Piglin && !s.baby && s.id != id
+        })
+        .next()
+        .is_some()
         {
             return false;
         }
-        let hoglins: Vec<(u32, Vec3)> =
-            // PiglinSpecificSensor: only a hoglin that `canBeHunted`.
-            cx.w.nearby(pos, range, |s| s.huntable)
-                .map(|s| (s.id, s.position))
-                .collect();
-        self.found = hoglins
-            .into_iter()
-            .find(|&(hoglin, at)| {
-                m.distance_sqr(at) <= range * range && m.sees(cx.w, Who::Mob(hoglin))
-            })
-            .map(|(hoglin, _)| hoglin);
+        // PiglinSpecificSensor: only a hoglin that `canBeHunted`.
+        self.found = w
+            .nearby(pos, range, |s| s.huntable)
+            .find(|s| m.distance_sqr(s.position) <= range_sqr && m.sees(w, Who::Mob(s.id)))
+            .map(|s| s.id);
         self.found.is_some()
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
@@ -1296,19 +1364,16 @@ impl Goal for HuntHoglin {
         let Some(hoglin) = self.found else { return };
         m.ai.target = Some(Who::Mob(hoglin));
         m.extra.ints[0] = time_between_hunts(m);
+        let w = cx.w;
         let range = m.attrs.follow_range;
         let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
         let id = m.id;
-        let others: Vec<u32> =
-            cx.w.nearby(pos, range, |s| {
-                s.id != id && s.species == Species::Piglin && !s.baby
-            })
-            .map(|s| s.id)
-            .collect();
-        for mob in others {
+        for s in w.nearby(pos, range, move |s| {
+            s.species == Species::Piglin && !s.baby && s.id != id
+        }) {
             let ticks = time_between_hunts(m);
             cx.events.push(MobEvent::HuntHoglin {
-                mob,
+                mob: s.id,
                 target: hoglin,
                 ticks,
             });
@@ -1364,6 +1429,9 @@ impl Goal for BruteStrollHome {
         MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if cx.w.game_time < self.next_ok {
+            return false;
+        }
         let Some(home) = m.extra.home else {
             return false;
         };
@@ -1374,10 +1442,7 @@ impl Goal for BruteStrollHome {
             f64::from(home[2]) + 0.5,
         );
         let distance = m.distance_sqr(center);
-        if distance >= HOME_TOO_FAR * HOME_TOO_FAR
-            || distance <= 10.0 * 10.0
-            || cx.w.game_time < self.next_ok
-        {
+        if distance >= HOME_TOO_FAR * HOME_TOO_FAR || distance <= 10.0 * 10.0 {
             return false;
         }
         self.next_ok = cx.w.game_time + 80;
@@ -1546,6 +1611,7 @@ impl Goal for PiglinAvoidRepellent {
 struct LookAtLoved;
 impl LookAtLoved {
     /// The eye of the player to watch, if there is one.
+    #[inline]
     fn watched(m: &mut Mob, cx: &mut Cx) -> Option<[f64; 3]> {
         let range_sqr = match m.extra.piglin.activity {
             Activity::Idle | Activity::Celebrate => 196.0,
@@ -1553,7 +1619,7 @@ impl LookAtLoved {
             _ => return None,
         };
         let p = cx.w.player.as_ref()?;
-        if !holds_loved(cx.w, p) || m.distance_sqr(p.position) > range_sqr {
+        if m.distance_sqr(p.position) > range_sqr || !holds_loved(cx.w, p) {
             return None;
         }
         let eye = p.eye;
@@ -1717,10 +1783,9 @@ pub fn celebrate(m: &mut Mob, w: &MobWorld) {
         if m.extra.scratch[1] == 0 {
             m.extra.scratch[0] = 0;
             m.extra.home = None;
+        } else {
+            return;
         }
-    }
-    if m.extra.scratch[1] > 0 {
-        return;
     }
     let Some(target) = m.ai.target else { return };
     let Some(t) = w.target_info(target).filter(|t| !t.alive) else {
@@ -1744,6 +1809,7 @@ pub fn celebrate(m: &mut Mob, w: &MobWorld) {
 /// dimension that is not piglin safe (`nether` is false), a mob that is not
 /// immune (`flag2`) and has AI shakes. `counter2 > 0` draws the shake, as it
 /// does on the server while the zombification counts up.
+#[inline]
 pub fn client_converting(m: &mut Mob, nether: bool) {
     m.extra.counter2 = i32::from(!nether && !m.extra.flag2 && !m.no_ai);
 }
@@ -1759,27 +1825,35 @@ pub fn ai_step(
     if m.extra.anim_ticks > 0 {
         m.extra.anim_ticks -= 1;
     }
-    if m.species() == Species::Hoglin && m.alive() {
-        hoglin_repellent(m, w);
-    }
-    if m.species() == Species::Piglin {
-        if m.extra.ints[0] > 0 {
-            m.extra.ints[0] -= 1;
+    let species = m.species();
+    match species {
+        Species::Hoglin => {
+            if m.alive() {
+                hoglin_repellent(m, w);
+            }
         }
-        // `StopAttackingIfTargetInvalid`: a hoglin handed over by a hunt
-        // broadcast has no target goal of its own to drop it when it dies.
-        if let Some(who @ Who::Mob(_)) = m.ai.target
-            && w.target_info(who)
-                .is_none_or(|t| !t.alive || !t.can_be_seen_as_enemy)
-        {
-            m.ai.target = None;
+        Species::Piglin => {
+            if m.extra.ints[0] > 0 {
+                m.extra.ints[0] -= 1;
+            }
+            // `StopAttackingIfTargetInvalid`: a hoglin handed over by a hunt
+            // broadcast has no target goal of its own to drop it when it dies.
+            if let Some(who @ Who::Mob(_)) = m.ai.target
+                && w.target_info(who)
+                    .is_none_or(|t| !t.alive || !t.can_be_seen_as_enemy)
+            {
+                m.ai.target = None;
+            }
         }
-    }
-    // `PiglinBrute.customServerAiStep`: `updateActivity`, then
-    // `maybePlayActivitySound`, after the goals that pick the brute's target.
-    if m.alive() && m.species() == Species::PiglinBrute {
-        update_activity(m, w, events);
-        maybe_play_brute_sound(m, level_random, events);
+        // `PiglinBrute.customServerAiStep`: `updateActivity`, then
+        // `maybePlayActivitySound`, after the goals that pick the brute's target.
+        Species::PiglinBrute => {
+            if m.alive() {
+                update_activity(m, w, events);
+                maybe_play_brute_sound(m, level_random, events);
+            }
+        }
+        _ => {}
     }
     if m.extra.anger > 0 {
         m.extra.anger -= 1;
@@ -1807,7 +1881,7 @@ pub fn ai_step(
             // `Piglin.finishConversion` runs `PiglinAi.cancelAdmiring` first:
             // the item the piglin is admiring leaves the off hand and lands
             // where it stands, so the zombified piglin never carries it.
-            if m.species() == Species::Piglin {
+            if species == Species::Piglin {
                 let admiring = (m.extra.off_hand.is_some() && m.extra.using_item > 0)
                     || m.extra.piglin.seen_admire > 0;
                 if admiring && let Some(item) = m.extra.off_hand.take() {
@@ -1823,7 +1897,7 @@ pub fn ai_step(
             // `Hoglin.finishConversion` is `ConversionParams.single(this, true,
             // false)`, `AbstractPiglin.finishConversion` `(this, true, true)`;
             // both leave the new mob nauseous (the game adds it).
-            let (kind, sound, params) = match m.species() {
+            let (kind, sound, params) = match species {
                 Species::Hoglin => (
                     "minecraft:zoglin",
                     "entity.hoglin.converted_to_zombified",
@@ -1851,11 +1925,11 @@ pub fn ai_step(
             });
             m.removed = true;
         }
-    } else {
+    } else if m.extra.counter2 != 0 {
         m.extra.counter2 = 0;
     }
     // PiglinSpecificSensor (every 20 ticks): the nearest repelling block.
-    if m.species() == Species::Piglin && m.alive() && m.age.wrapping_add(m.id).is_multiple_of(20) {
+    if species == Species::Piglin && m.age.wrapping_add(m.id).is_multiple_of(20) && m.alive() {
         m.extra.repellent = find_piglin_repellent(m, w);
         piglin_sense(m, w);
     }
@@ -1884,12 +1958,12 @@ fn throw_target(m: &mut Mob, who: Who, cx: &mut Cx) {
         Who::Player => 0.0,
     };
     let power = m.kind.attack_knockback - resistance;
-    let Some(t) = cx.w.target_info(who) else {
-        return;
-    };
     if power <= 0.0 {
         return;
     }
+    let Some(t) = cx.w.target_info(who) else {
+        return;
+    };
     let away = Vec3::new(
         t.position.x - m.position.x,
         0.0,
@@ -1910,36 +1984,36 @@ fn throw_target(m: &mut Mob, who: Who, cx: &mut Cx) {
 /// hoglins it sees to. (The broadcast of the attack target otherwise is not
 /// ported.)
 fn on_hit_target(m: &mut Mob, who: Who, cx: &mut Cx) {
-    if m.is_baby() {
+    if !piglins_outnumber_hoglins(m) || species_of(cx.w, who) != Some(Species::Piglin) {
         return;
     }
     let Some(at) = cx.w.target_info(who).map(|t| t.position) else {
         return;
     };
-    if species_of(cx.w, who) == Some(Species::Piglin) && piglins_outnumber_hoglins(m) {
-        set_avoid_target(m, cx.lr, who, at);
-        broadcast_retreat(m, cx.w, who, at, cx.events);
-    }
+    set_avoid_target(m, cx.lr, who, at);
+    broadcast_retreat(m, cx.w, who, at, cx.events);
 }
 /// `HoglinBase.hurtAndThrowTarget`.
 pub fn hoglin_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
+    let species = m.species();
+    let baby = m.is_baby();
+    let from = [m.position.x, m.position.y, m.position.z];
     m.extra.anim_ticks = 10;
     // Entity event 4: clients start the headbutt.
     cx.events.push(MobEvent::EntityEvent {
         mob: m.id,
         event: 4,
-        at: [m.position.x, m.position.y, m.position.z],
+        at: from,
     });
-    if m.species() == Species::Hoglin {
+    if species == Species::Hoglin {
         on_hit_target(m, who, cx);
     }
     let attack = m.attrs.attack_damage;
-    let amount = if !m.is_baby() && attack as i32 > 0 {
+    let amount = if !baby && attack as i32 > 0 {
         attack / 2.0 + m.random.next_int_bound(attack as i32).unwrap_or(0) as f32
     } else {
         attack
     };
-    let from = [m.position.x, m.position.y, m.position.z];
     match who {
         Who::Player => cx.events.push(MobEvent::AttackPlayer(amount, from)),
         Who::Mob(id) => cx.events.push(MobEvent::AttackMob {
@@ -1948,10 +2022,10 @@ pub fn hoglin_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
             source: super::Damage::mob(m.id, from),
         }),
     }
-    if !m.is_baby() {
+    if !baby {
         throw_target(m, who, cx);
     }
-    let sound = if m.species() == Species::Zoglin {
+    let sound = if species == Species::Zoglin {
         "entity.zoglin.attack"
     } else {
         "entity.hoglin.attack"
@@ -1960,6 +2034,7 @@ pub fn hoglin_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
 }
 /// `AbstractPiglinModel.setupAnim`: the ears flap around their default angle
 /// (30 degrees for adults, 5 for babies).
+#[inline]
 pub fn ears(p: &mut Poses, s: &State) {
     use horizon_core::geometry::trig::DEG_TO_RAD;
     let default = if s.baby { 5.0 } else { 30.0 } * DEG_TO_RAD;
@@ -1971,19 +2046,19 @@ pub fn ears(p: &mut Poses, s: &State) {
 /// Piglins' and brutes' ears flap (`AbstractPiglinModel`), arms follow the
 /// arm pose (`PiglinModel`).
 pub fn piglin_anim(m: &Mob, s: &State, p: &mut Poses) {
+    let main_hand = m.extra.main_hand.as_deref();
+    let using_item = m.extra.using_item;
+    let has_off_hand = m.extra.off_hand.is_some();
     // HumanoidMobRenderer.getArmPose: the main arm holding a spear (at rest
     // too), which charges while a spear is in use (an admired item is not).
-    let spear = m
-        .extra
-        .main_hand
-        .as_deref()
+    let spear = main_hand
         .and_then(crate::spear::Kinetic::of)
         .map(|kinetic| {
-            let using = m.extra.using_item > 0 && m.extra.off_hand.is_none();
+            let using = using_item > 0 && !has_off_hand;
             (
                 kinetic,
                 if using {
-                    m.extra.using_item as f32 + s.partial
+                    using_item as f32 + s.partial
                 } else {
                     0.0
                 },
@@ -1992,13 +2067,13 @@ pub fn piglin_anim(m: &Mob, s: &State, p: &mut Poses) {
     // Piglin.getArmPose: dancing comes first.
     let pose = if m.extra.scratch[0] > 0 {
         PiglinPose::Dancing
-    } else if m.extra.using_item > 0 && m.extra.off_hand.is_some() {
+    } else if using_item > 0 && has_off_hand {
         PiglinPose::AdmiringItem
     } else if m.extra.flag {
         PiglinPose::CrossbowCharge
-    } else if m.extra.main_hand.as_deref() == Some("minecraft:crossbow") && m.ai.aggressive {
+    } else if m.ai.aggressive && main_hand == Some("minecraft:crossbow") {
         PiglinPose::CrossbowHold
-    } else if m.ai.aggressive && m.extra.main_hand.is_some() && spear.is_none() {
+    } else if m.ai.aggressive && main_hand.is_some() && spear.is_none() {
         PiglinPose::MeleeWeapon
     } else {
         PiglinPose::Default
@@ -2007,7 +2082,7 @@ pub fn piglin_anim(m: &Mob, s: &State, p: &mut Poses) {
         p,
         s,
         pose,
-        (25.0, m.extra.using_item as f32),
+        (25.0, using_item as f32),
         m.main_arm_left(),
         m.extra.passenger,
         spear,
@@ -2025,6 +2100,7 @@ pub enum PiglinPose {
 }
 /// `PiglinModel.setupAnim`; `left` when the piglin's main arm is the left one
 /// and `passenger` when it rides something (`HumanoidModel`'s riding pose).
+#[inline]
 pub fn piglin_pose(
     p: &mut Poses,
     s: &State,
@@ -2065,44 +2141,61 @@ pub fn piglin_pose_holding(
     h.charge = (max_charge, ticks);
     humanoid(p, s, &h);
     ears(p, s);
-    let (hy, hx) = (s.y_rot.to_radians(), s.x_rot.to_radians());
-    let rad = |v: f64| v as f32;
-    let deg = horizon_core::geometry::trig::DEG_TO_RAD;
     match pose {
         PiglinPose::Dancing => {
+            let deg = horizon_core::geometry::trig::DEG_TO_RAD;
             let dance = s.age / 60.0;
+            let d30 = dance * 30.0;
+            let d40 = dance * 40.0;
+            let sin40 = d40.msin();
             p.zrot(
                 "right_ear",
-                rad(std::f64::consts::PI / 6.0) + deg * (dance * 30.0).msin() * 10.0,
+                (std::f64::consts::PI / 6.0) as f32 + deg * d30.msin() * 10.0,
             );
             p.zrot(
                 "left_ear",
-                rad(-std::f64::consts::PI / 6.0) - deg * (dance * 30.0).mcos() * 10.0,
+                (-std::f64::consts::PI / 6.0) as f32 - deg * d30.mcos() * 10.0,
             );
-            p.get("head")[0] += (dance * 10.0).msin();
-            p.get("head")[1] += (dance * 40.0).msin() + 0.4;
-            let z = deg * (70.0 + (dance * 40.0).mcos() * 10.0);
-            p.zrot("right_arm", z);
-            p.zrot("left_arm", -z);
-            p.get("right_arm")[1] += (dance * 40.0).msin() * 0.5 - 0.5;
-            p.get("left_arm")[1] += (dance * 40.0).msin() * 0.5 + 0.5;
-            p.get("body")[1] += (dance * 40.0).msin() * 0.35;
+            {
+                let head = p.get("head");
+                head[0] += (dance * 10.0).msin();
+                head[1] += sin40 + 0.4;
+            }
+            let z = deg * (70.0 + d40.mcos() * 10.0);
+            {
+                let r = p.get("right_arm");
+                r[5] = z;
+                r[1] += sin40 * 0.5 - 0.5;
+            }
+            {
+                let l = p.get("left_arm");
+                l[5] = -z;
+                l[1] += sin40 * 0.5 + 0.5;
+            }
+            p.get("body")[1] += sin40 * 0.35;
         }
         // holdWeaponHigh
         PiglinPose::MeleeWeapon if s.swing == 0.0 => {
             p.xrot(if left { "left_arm" } else { "right_arm" }, -1.8)
         }
-        PiglinPose::CrossbowHold => crossbow_hold(p, hx, hy, !left),
+        PiglinPose::CrossbowHold => {
+            crossbow_hold(p, s.x_rot.to_radians(), s.y_rot.to_radians(), !left)
+        }
         PiglinPose::CrossbowCharge => crossbow_charge(p, max_charge, ticks, !left),
         PiglinPose::AdmiringItem => {
-            p.xrot("head", 0.5);
-            p.yrot("head", 0.0);
+            {
+                let head = p.get("head");
+                head[3] = 0.5;
+                head[4] = 0.0;
+            }
             if left {
-                p.yrot("right_arm", -0.5);
-                p.xrot("right_arm", -0.9);
+                let r = p.get("right_arm");
+                r[4] = -0.5;
+                r[3] = -0.9;
             } else {
-                p.yrot("left_arm", 0.5);
-                p.xrot("left_arm", -0.9);
+                let l = p.get("left_arm");
+                l[4] = 0.5;
+                l[3] = -0.9;
             }
         }
         _ => {}
@@ -2110,12 +2203,14 @@ pub fn piglin_pose_holding(
 }
 /// `Hoglin.handleEntityEvent` and `Zoglin`'s event 4 on a client: the
 /// headbutt, which `aiStep` then counts down.
+#[inline]
 pub fn client_event(m: &mut Mob, event: u8) {
     if event == 4 {
         m.extra.anim_ticks = 10;
     }
 }
 /// The headbutt's countdown (`Hoglin.aiStep`, `Zoglin.aiStep`) on a client.
+#[inline]
 pub fn client_tick(m: &mut Mob) {
     if m.extra.anim_ticks > 0 {
         m.extra.anim_ticks -= 1;
@@ -2124,19 +2219,25 @@ pub fn client_tick(m: &mut Mob) {
 /// `HoglinModel.setupAnim`.
 pub fn hoglin_anim(m: &Mob, s: &State, p: &mut Poses) {
     let (pos, sp) = (s.pos, s.speed);
-    p.zrot("right_ear", -PI * 2.0 / 9.0 - sp * pos.msin());
-    p.zrot("left_ear", PI * 2.0 / 9.0 + sp * pos.msin());
-    p.yrot("head", s.y_rot.to_radians());
+    let ear = sp * pos.msin();
+    p.zrot("right_ear", -PI * 2.0 / 9.0 - ear);
+    p.zrot("left_ear", PI * 2.0 / 9.0 + ear);
     let remaining = m.extra.anim_ticks as f32;
     let f = 1.0 - (10.0 - 2.0 * remaining).abs() / 10.0;
-    p.xrot("head", 0.872_664_63 + (-PI / 9.0 - 0.872_664_63) * f);
-    if s.baby {
-        p.get("head")[1] += f * 2.5;
+    {
+        let head = p.get("head");
+        head[4] = s.y_rot.to_radians();
+        head[3] = 0.872_664_63 + (-PI / 9.0 - 0.872_664_63) * f;
+        if s.baby {
+            head[1] += f * 2.5;
+        }
     }
-    p.xrot("right_front_leg", pos.mcos() * 1.2 * sp);
-    p.xrot("left_front_leg", (pos + PI).mcos() * 1.2 * sp);
-    p.xrot("right_hind_leg", (pos + PI).mcos() * 1.2 * sp);
-    p.xrot("left_hind_leg", pos.mcos() * 1.2 * sp);
+    let leg_a = pos.mcos() * 1.2 * sp;
+    let leg_b = (pos + PI).mcos() * 1.2 * sp;
+    p.xrot("right_front_leg", leg_a);
+    p.xrot("left_front_leg", leg_b);
+    p.xrot("right_hind_leg", leg_b);
+    p.xrot("left_hind_leg", leg_a);
 }
 
 #[cfg(test)]

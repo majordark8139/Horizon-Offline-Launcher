@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type Cache<T> = Mutex<HashMap<String, Option<Arc<T>>>>;
+type Cache<T> = Mutex<horizon_core::fast_hash::FxHashMap<String, Option<Arc<T>>>>;
 
 pub struct LiveFeatures {
     data: Arc<GeneratorData>,
@@ -208,16 +208,18 @@ impl LiveFeatures {
             catalog,
             bindings,
             blocks: FeatureBlocks::from_registry(registry)?,
-            configured: Mutex::new(HashMap::new()),
-            placed: Mutex::new(HashMap::new()),
+            configured: Mutex::new(horizon_core::fast_hash::FxHashMap::default()),
+            placed: Mutex::new(horizon_core::fast_hash::FxHashMap::default()),
             bone_meal,
         }))
     }
+    #[inline]
     pub fn data(&self) -> &Arc<GeneratorData> {
         &self.data
     }
     /// The structure templates and processor lists of this bundle, for the
     /// pieces a level places live (`/place structure`).
+    #[inline]
     pub(crate) fn structures(&self) -> Option<&super::structure::StructureResources> {
         self.bindings.structures.as_deref()
     }
@@ -226,6 +228,7 @@ impl LiveFeatures {
     pub(crate) fn tree_blocks(&self) -> Option<Arc<super::tree_blocks::TreeBlocks>> {
         self.bindings.tree_blocks().ok()
     }
+    #[inline]
     pub fn biome_id(&self, name: &str) -> Option<BiomeId> {
         self.data.biome_id(name)
     }
@@ -241,39 +244,39 @@ impl LiveFeatures {
     }
     pub fn configured(&self, name: &str) -> Option<Arc<FeatureDefinition>> {
         let mut cache = self.configured.lock().unwrap();
-        cache
-            .entry(name.to_owned())
-            .or_insert_with(|| {
-                match self
-                    .catalog
-                    .feature_with_blocks(&Value::from(name).to_string(), &self.bindings)
-                {
-                    Ok(f) => Some(Arc::new(f)),
-                    Err(e) => {
-                        eprintln!("Horizon: feature {name} cannot be placed: {e}");
-                        None
-                    }
-                }
-            })
-            .clone()
+        if let Some(found) = cache.get(name) {
+            return found.clone();
+        }
+        let value = match self
+            .catalog
+            .feature_with_blocks(&Value::from(name).to_string(), &self.bindings)
+        {
+            Ok(f) => Some(Arc::new(f)),
+            Err(e) => {
+                eprintln!("Horizon: feature {name} cannot be placed: {e}");
+                None
+            }
+        };
+        cache.insert(name.to_owned(), value.clone());
+        value
     }
     pub fn placed(&self, name: &str) -> Option<Arc<PlacedFeatureDefinition>> {
         let mut cache = self.placed.lock().unwrap();
-        cache
-            .entry(name.to_owned())
-            .or_insert_with(|| {
-                match self
-                    .catalog
-                    .placed_feature_with_blocks(&Value::from(name).to_string(), &self.bindings)
-                {
-                    Ok(f) => Some(Arc::new(f)),
-                    Err(e) => {
-                        eprintln!("Horizon: placed feature {name} cannot be placed: {e}");
-                        None
-                    }
-                }
-            })
-            .clone()
+        if let Some(found) = cache.get(name) {
+            return found.clone();
+        }
+        let value = match self
+            .catalog
+            .placed_feature_with_blocks(&Value::from(name).to_string(), &self.bindings)
+        {
+            Ok(f) => Some(Arc::new(f)),
+            Err(e) => {
+                eprintln!("Horizon: placed feature {name} cannot be placed: {e}");
+                None
+            }
+        };
+        cache.insert(name.to_owned(), value.clone());
+        value
     }
     /// `ConfiguredFeature.place`. Unknown or unsupported features and
     /// execution errors report failure.
@@ -321,6 +324,7 @@ impl LiveFeatures {
         }
     }
     /// Temperature settings of a biome.
+    #[inline]
     pub fn biome_temperature(
         &self,
         biome: BiomeId,
@@ -328,6 +332,7 @@ impl LiveFeatures {
         self.temperatures.get(biome.0 as usize).copied()
     }
     /// Whether the named biome is in a biome tag (`minecraft:...`).
+    #[inline]
     pub fn biome_in_tag(&self, biome: &str, tag: &str) -> bool {
         self.data
             .biome_tags
@@ -335,10 +340,12 @@ impl LiveFeatures {
             .is_some_and(|members| members.iter().any(|m| m == biome))
     }
     /// A block tag's members in registry tag order (for `getRandomElementOf`).
+    #[inline]
     pub fn block_tag_entries(&self, tag: &str) -> &[String] {
         self.data.block_tags.get(tag).map_or(&[], Vec::as_slice)
     }
     /// `BiomeGenerationSettings.getBoneMealFeatures` of a biome.
+    #[inline]
     pub fn bone_meal_features(&self, biome: BiomeId) -> &[String] {
         self.bone_meal
             .get(biome.0 as usize)

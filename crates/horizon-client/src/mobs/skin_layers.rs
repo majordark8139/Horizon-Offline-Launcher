@@ -54,7 +54,7 @@ fn explode(part: &mut Part, skin: &[u8], size: usize, depth: f32, changed: &mut 
     if OUTER_PARTS.contains(&part.name.as_str()) {
         let mut polygons = Vec::with_capacity(part.polygons.len() * 8);
         for polygon in &part.polygons {
-            polygons.extend(extrude_polygon(polygon, skin, size, depth, changed));
+            extrude_polygon_into(polygon, skin, size, depth, changed, &mut polygons);
         }
         part.polygons = polygons;
     }
@@ -65,6 +65,7 @@ fn explode(part: &mut Part, skin: &[u8], size: usize, depth: f32, changed: &mut 
 
 /// The slabs a face's texels make, or the face itself when it cannot be read
 /// as a texel grid (a model whose UVs are not an axis-aligned rectangle).
+#[allow(dead_code)]
 fn extrude_polygon(
     polygon: &Polygon,
     skin: &[u8],
@@ -72,6 +73,19 @@ fn extrude_polygon(
     depth: f32,
     changed: &mut bool,
 ) -> Vec<Polygon> {
+    let mut out = Vec::new();
+    extrude_polygon_into(polygon, skin, size, depth, changed, &mut out);
+    out
+}
+
+fn extrude_polygon_into(
+    polygon: &Polygon,
+    skin: &[u8],
+    size: usize,
+    depth: f32,
+    changed: &mut bool,
+    out: &mut Vec<Polygon>,
+) {
     let (u0, u1, v0, v1) = polygon
         .vertices
         .iter()
@@ -81,26 +95,36 @@ fn extrude_polygon(
     let texels_u = ((u1 - u0) * size as f32).round() as i32;
     let texels_v = ((v1 - v0) * size as f32).round() as i32;
     if texels_u <= 0 || texels_v <= 0 || texels_u > 32 || texels_v > 32 {
-        return vec![polygon.clone()];
+        out.push(polygon.clone());
+        return;
     }
     let (Some(a), Some(b), Some(c)) = (
         corner(polygon, u0, v0),
         corner(polygon, u1, v0),
         corner(polygon, u0, v1),
     ) else {
-        return vec![polygon.clone()];
+        out.push(polygon.clone());
+        return;
     };
     let n = glam::Vec3::from_array(polygon.normal).normalize_or_zero();
     if n == glam::Vec3::ZERO {
-        return vec![polygon.clone()];
+        out.push(polygon.clone());
+        return;
     }
     // The face's own axes, from its UV grid, so the skirt normals point away
     // from the slab no matter how the quad is wound.
-    let du = (b - a).normalize_or_zero();
-    let dv = (c - a).normalize_or_zero();
+    let ba = b - a;
+    let ca = c - a;
+    let du = ba.normalize_or_zero();
+    let dv = ca.normalize_or_zero();
+    let neg_du = (-du).normalize_or_zero().to_array();
+    let pos_du = du.normalize_or_zero().to_array();
+    let neg_dv = (-dv).normalize_or_zero().to_array();
+    let pos_dv = dv.normalize_or_zero().to_array();
+    let lift = n * depth;
     let span_u = (u1 - u0).max(f32::EPSILON);
     let span_v = (v1 - v0).max(f32::EPSILON);
-    let at = |u: f32, v: f32| a + (b - a) * ((u - u0) / span_u) + (c - a) * ((v - v0) / span_v);
+    let at = |u: f32, v: f32| a + ba * ((u - u0) / span_u) + ca * ((v - v0) / span_v);
     let base_u = (u0 * size as f32).round() as i32;
     let base_v = (v0 * size as f32).round() as i32;
     let opaque = |i: i32, j: i32| {
@@ -111,18 +135,20 @@ fn extrude_polygon(
         let y = (base_v + j) as usize;
         x < size && y < size && skin[(y * size + x) * 4 + 3] > ALPHA_CUTOFF
     };
-    let mut out = Vec::with_capacity((texels_u * texels_v) as usize);
+    out.reserve((texels_u * texels_v) as usize);
     let step = 1.0 / size as f32;
     for j in 0..texels_v {
+        let va = v0 + j as f32 * step;
+        let vb = va + step;
+        let vc = (va + vb) * 0.5;
         for i in 0..texels_u {
             if !opaque(i, j) {
                 continue;
             }
-            let (ua, va) = (u0 + i as f32 * step, v0 + j as f32 * step);
-            let (ub, vb) = (ua + step, va + step);
+            let ua = u0 + i as f32 * step;
+            let ub = ua + step;
             let (p00, p10) = (at(ua, va), at(ub, va));
             let (p11, p01) = (at(ub, vb), at(ua, vb));
-            let lift = n * depth;
             out.push(quad(
                 [p00 + lift, p10 + lift, p11 + lift, p01 + lift],
                 [(ua, va), (ub, va), (ub, vb), (ua, vb)],
@@ -130,19 +156,17 @@ fn extrude_polygon(
             ));
             // Sides only where the neighbour is not painted: the ones between
             // two texels would be hidden inside the layer and cost fill rate.
-            let (uc, vc) = ((ua + ub) * 0.5, (va + vb) * 0.5);
+            let uv = ((ua + ub) * 0.5, vc);
             let sides = [
-                ((i - 1, j), -du, [p00, p01]),
-                ((i + 1, j), du, [p10, p11]),
-                ((i, j - 1), -dv, [p01, p11]),
-                ((i, j + 1), dv, [p00, p10]),
+                ((i - 1, j), neg_du, [p00, p01]),
+                ((i + 1, j), pos_du, [p10, p11]),
+                ((i, j - 1), neg_dv, [p01, p11]),
+                ((i, j + 1), pos_dv, [p00, p10]),
             ];
             for ((ni, nj), normal, [s0, s1]) in sides {
                 if opaque(ni, nj) {
                     continue;
                 }
-                let normal = normal.normalize_or_zero().to_array();
-                let uv = (uc, vc);
                 out.push(quad(
                     [s0, s1, s1 + lift, s0 + lift],
                     [uv, uv, uv, uv],
@@ -151,13 +175,7 @@ fn extrude_polygon(
             }
         }
     }
-    if out.is_empty() {
-        // A layer the skin leaves blank on this face: nothing to draw there.
-        *changed = true;
-        return out;
-    }
     *changed = true;
-    out
 }
 
 fn quad(positions: [glam::Vec3; 4], uvs: [(f32, f32); 4], normal: [f32; 3]) -> Polygon {

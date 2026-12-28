@@ -500,22 +500,36 @@ impl Default for OptionsFile {
     }
 }
 
+static TABLE_INDEX: LazyLock<horizon_core::fast_hash::FxHashMap<&'static str, usize>> =
+    LazyLock::new(|| {
+        TABLE
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.key.as_str(), i))
+            .collect()
+    });
+
 impl OptionsFile {
+    #[inline]
     fn index(key: &str) -> Option<usize> {
-        TABLE.iter().position(|d| d.key == key)
+        TABLE_INDEX.get(key).copied()
     }
+    #[inline]
     pub fn get(&self, key: &str) -> Option<&V> {
         Self::index(key).map(|i| &self.values[i])
     }
+    #[inline]
     pub fn bool(&self, key: &str) -> bool {
         matches!(self.get(key), Some(V::Bool(true)))
     }
+    #[inline]
     pub fn int(&self, key: &str) -> i32 {
         match self.get(key) {
             Some(V::Int(i)) => *i,
             _ => 0,
         }
     }
+    #[inline]
     pub fn double(&self, key: &str) -> f64 {
         match self.get(key) {
             Some(V::Double(d)) => *d,
@@ -579,7 +593,18 @@ impl OptionsFile {
         MODEL_PARTS
             .iter()
             .enumerate()
-            .filter(|(_, part)| self.bool(&format!("modelPart_{part}")))
+            .filter(|(_, part)| {
+                let key = match **part {
+                    "cape" => "modelPart_cape",
+                    "jacket" => "modelPart_jacket",
+                    "left_sleeve" => "modelPart_left_sleeve",
+                    "right_sleeve" => "modelPart_right_sleeve",
+                    "left_pants_leg" => "modelPart_left_pants_leg",
+                    "right_pants_leg" => "modelPart_right_pants_leg",
+                    _ => "modelPart_hat",
+                };
+                self.bool(key)
+            })
             .fold(0, |bits, (bit, _)| bits | 1 << bit)
     }
     /// Key mapping value by mapping name.

@@ -113,12 +113,18 @@ pub fn chunks_with_block_entities<'a, N: std::hash::BuildHasher>(
 
 use horizon_client_core::nbt_value::string;
 pub use horizon_client_core::nbt_value::{float, number, text};
+#[inline]
+fn js_eq_ascii(k: &JavaString, s: &str) -> bool {
+    k.0.len() == s.len() && k.0.iter().zip(s.bytes()).all(|(&u, b)| u == u16::from(b))
+}
 /// Insert or replace a key of a compound tag.
+#[inline]
 pub(crate) fn put(tag: &mut Tag, key: &str, value: Tag) {
     if let Tag::Compound(map) = tag {
         map.insert(key.into(), value);
     }
 }
+#[inline]
 fn compound_or_empty(tag: Option<Tag>) -> Tag {
     match tag {
         Some(t @ Tag::Compound(_)) => t,
@@ -127,6 +133,7 @@ fn compound_or_empty(tag: Option<Tag>) -> Tag {
 }
 
 /// `dimensions/<namespace>/<path>` inside a world folder.
+#[inline]
 pub fn dimension_dir(world: &Path, dimension: &str) -> PathBuf {
     let (namespace, path) = dimension
         .split_once(':')
@@ -548,22 +555,22 @@ pub fn consume_container_loot(extras: &mut ChunkExtras, pos: (i32, i32, i32)) {
     }
 }
 
-fn tick_list(ticks: &[SavedTick], name: impl Fn(u32) -> Option<String>) -> Tag {
-    Tag::List(
-        ticks
-            .iter()
-            .filter_map(|t| {
-                Some(Tag::compound([
-                    ("i", string(&name(t.kind.0)?)),
-                    ("x", Tag::Int(t.pos.x)),
-                    ("y", Tag::Int(t.pos.y)),
-                    ("z", Tag::Int(t.pos.z)),
-                    ("t", Tag::Int(t.delay)),
-                    ("p", Tag::Int(t.priority as i32)),
-                ]))
-            })
-            .collect(),
-    )
+fn tick_list<'a>(ticks: &[SavedTick], name: impl Fn(u32) -> Option<&'a str>) -> Tag {
+    let mut out = Vec::with_capacity(ticks.len());
+    for t in ticks {
+        let Some(id) = name(t.kind.0) else {
+            continue;
+        };
+        out.push(Tag::compound([
+            ("i", string(id)),
+            ("x", Tag::Int(t.pos.x)),
+            ("y", Tag::Int(t.pos.y)),
+            ("z", Tag::Int(t.pos.z)),
+            ("t", Tag::Int(t.delay)),
+            ("p", Tag::Int(t.priority as i32)),
+        ]));
+    }
+    Tag::List(out)
 }
 fn read_ticks(
     tag: Option<&Tag>,
@@ -594,20 +601,19 @@ fn read_ticks(
         })
         .collect()
 }
-fn fluid_name(kind: u32) -> Option<String> {
+#[inline]
+fn fluid_name(kind: u32) -> Option<&'static str> {
     use horizon_world::fluid::FluidKind;
     let fluid = *FluidKind::ALL.get(kind as usize)?;
-    Some(
-        match fluid {
-            FluidKind::Empty => return None,
-            FluidKind::FlowingWater => "minecraft:flowing_water",
-            FluidKind::Water => "minecraft:water",
-            FluidKind::FlowingLava => "minecraft:flowing_lava",
-            FluidKind::Lava => "minecraft:lava",
-        }
-        .to_owned(),
-    )
+    Some(match fluid {
+        FluidKind::Empty => return None,
+        FluidKind::FlowingWater => "minecraft:flowing_water",
+        FluidKind::Water => "minecraft:water",
+        FluidKind::FlowingLava => "minecraft:flowing_lava",
+        FluidKind::Lava => "minecraft:lava",
+    })
 }
+#[inline]
 fn fluid_id(name: &str) -> Option<u32> {
     use horizon_world::fluid::FluidKind;
     Some(match name {
@@ -624,16 +630,17 @@ pub use horizon_items::item_nbt::{
 };
 /// The block entity type ID for the block it sits in (a chest-like container
 /// is a chest, trapped chest or barrel).
-fn block_entity_id(e: &crate::containers::BlockEntity, block: &str) -> String {
+#[inline]
+fn block_entity_id<'a>(e: &'a crate::containers::BlockEntity, block: &'a str) -> &'a str {
     match (e, block) {
         (
             crate::containers::BlockEntity::Chest(_),
             "minecraft:trapped_chest" | "minecraft:barrel" | "minecraft:dropper",
-        ) => block.to_owned(),
+        ) => block,
         (crate::containers::BlockEntity::Chest(_), b) if b.ends_with("shulker_box") => {
-            "minecraft:shulker_box".to_owned()
+            "minecraft:shulker_box"
         }
-        _ => e.id().to_owned(),
+        _ => e.id(),
     }
 }
 pub fn encode_block_entity(
@@ -658,7 +665,7 @@ pub fn encode_block_entity(
         _ => Compound::new(),
     };
     let mut entries = vec![
-        ("id", string(&block_entity_id(e, block))),
+        ("id", string(block_entity_id(e, block))),
         ("x", Tag::Int(p.0)),
         ("y", Tag::Int(p.1)),
         ("z", Tag::Int(p.2)),
@@ -1012,8 +1019,8 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
             }
         }
         BlockEntity::Furnace(f) => {
-            let items = decode_items(tag.get("Items"), 3);
-            f.items = [items[0].clone(), items[1].clone(), items[2].clone()];
+            let mut items = decode_items(tag.get("Items"), 3).into_iter();
+            f.items = std::array::from_fn(|_| items.next().flatten());
             f.lit_remaining = int("lit_time_remaining").unwrap_or(0);
             f.lit_total = int("lit_total_time").unwrap_or(0);
             f.cooking_timer = int("cooking_time_spent").unwrap_or(0);
@@ -1036,14 +1043,8 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
             }
         }
         BlockEntity::Brewing(b) => {
-            let items = decode_items(tag.get("Items"), 5);
-            b.items = [
-                items[0].clone(),
-                items[1].clone(),
-                items[2].clone(),
-                items[3].clone(),
-                items[4].clone(),
-            ];
+            let mut items = decode_items(tag.get("Items"), 5).into_iter();
+            b.items = std::array::from_fn(|_| items.next().flatten());
             b.brew_time = int("BrewTime").unwrap_or(0);
             b.total_brew_time = int("total_brew_time").unwrap_or(400);
             if b.brew_time > 0 {
@@ -1364,7 +1365,7 @@ pub fn encode_with(
     shape: LevelShape,
 ) -> NamedTag {
     let sky_light = shape.sky_light;
-    let mut sections = Vec::new();
+    let mut sections = Vec::with_capacity(chunk.sections.len());
     let air = tables.map_or(0, |t| t.air);
     // Sky layers below the highest section with light other than 15 are
     // written (even all-zero ones): vanilla derives missing layers from the
@@ -1446,12 +1447,15 @@ pub fn encode_with(
         sections.push(Tag::compound(entries));
     }
     let extras = chunk.saved.as_deref();
-    let block_name = |p: &(i32, i32, i32)| -> String {
+    let block_name = |p: &(i32, i32, i32)| -> &str {
         registry
             .state(chunk.block(p.0 & 15, p.1, p.2 & 15))
-            .map_or_else(String::new, |s| s.name.clone())
+            .map_or("", |s| s.name.as_str())
     };
-    let mut block_entities: Vec<Tag> = chunk
+    let mut block_entities: Vec<Tag> = Vec::with_capacity(
+        chunk.block_entities.len() + extras.map_or(0, |e| e.block_entities.len()),
+    );
+    block_entities.extend(chunk
         .block_entities
         .iter()
         // A mod block entity a native mod is ticking right now
@@ -1459,7 +1463,7 @@ pub fn encode_with(
         .filter(|(_, e)| !matches!(e, crate::containers::BlockEntity::Mod(m) if m.id.is_empty()))
         .map(|(p, e)| {
             let block = block_name(p);
-            let mut current = encode_block_entity(*p, e, &block);
+            let mut current = encode_block_entity(*p, e, block);
             if let Some((_, name)) = chunk.block_names.iter().find(|(q, _)| q == p)
                 && let Tag::Compound(map) = &mut current
             {
@@ -1475,7 +1479,7 @@ pub fn encode_with(
                 Some(original) => {
                     let loaded = decode_block_entity(original).map_or_else(
                         || current.clone(),
-                        |(q, e)| encode_block_entity(q, &e, &block),
+                        |(q, e)| encode_block_entity(q, &e, block),
                     );
                     merge_block_entity(original, &loaded, &current)
                 }
@@ -1503,8 +1507,7 @@ pub fn encode_with(
                 map.remove(&"LootTableSeed".into());
             }
             saved
-        })
-        .collect();
+        }));
     if let Some(extras) = extras {
         for raw in &extras.block_entities {
             let pos = (
@@ -1594,7 +1597,7 @@ pub fn encode_with(
     }
     if let Some(t) = tables {
         put(&mut root, "Heightmaps", heightmaps(chunk, t, shape));
-        let names = |k: u32| t.block_names.get(k as usize).cloned();
+        let names = |k: u32| t.block_names.get(k as usize).map(String::as_str);
         let (blocks, fluids) = extras.map_or((&[][..], &[][..]), |e| {
             (&e.block_ticks[..], &e.fluid_ticks[..])
         });
@@ -1684,7 +1687,9 @@ fn decode_column(
         }
     }
     let air = registry.default_state("minecraft:air")?.0;
-    let mut cache: HashMap<String, u32> = HashMap::new();
+    let mut cache: crate::fast_hash::FxHashMap<String, u32> =
+        crate::fast_hash::FxHashMap::default();
+    let mut key_buf = String::new();
     let Some(Tag::List(sections)) = tag.get("sections") else {
         return Some(chunk);
     };
@@ -1701,28 +1706,31 @@ fn decode_column(
             let palette: Vec<u32> = palette
                 .iter()
                 .map(|p| {
-                    let state = BlockState::from_nbt(p).ok();
-                    let key = state
-                        .as_ref()
-                        .map(|s| format!("{}{:?}", s.name, s.properties))
-                        .unwrap_or_default();
-                    *cache.entry(key).or_insert_with(|| {
-                        state
-                            .and_then(|s| {
-                                registry.id(&s).or_else(|| {
-                                    // Missing properties take the block's defaults.
-                                    let default = registry.default_state(&s.name)?;
-                                    let mut full = registry.state(default)?.clone();
-                                    for (k, v) in &s.properties {
-                                        if full.properties.contains_key(k) {
-                                            full.properties.insert(k.clone(), v.clone());
-                                        }
-                                    }
-                                    registry.id(&full).or(Some(default))
-                                })
-                            })
-                            .map_or(air, |id| id.0)
-                    })
+                    let Some(s) = BlockState::from_nbt(p).ok() else {
+                        return air;
+                    };
+                    use std::fmt::Write;
+                    key_buf.clear();
+                    let _ = write!(key_buf, "{}{:?}", s.name, s.properties);
+                    if let Some(&id) = cache.get(key_buf.as_str()) {
+                        return id;
+                    }
+                    let id = registry
+                        .id(&s)
+                        .or_else(|| {
+                            // Missing properties take the block's defaults.
+                            let default = registry.default_state(&s.name)?;
+                            let mut full = registry.state(default)?.clone();
+                            for (k, v) in &s.properties {
+                                if full.properties.contains_key(k) {
+                                    full.properties.insert(k.clone(), v.clone());
+                                }
+                            }
+                            registry.id(&full).or(Some(default))
+                        })
+                        .map_or(air, |id| id.0);
+                    cache.insert(key_buf.clone(), id);
+                    id
                 })
                 .collect();
             let target = Arc::make_mut(&mut chunk.sections[si]);
@@ -1741,26 +1749,26 @@ fn decode_column(
         if let Some(b) = section.get("biomes")
             && let Some(Tag::List(palette)) = b.get("palette")
         {
-            let ids: Vec<u16> = palette
+            let palette: Vec<u32> = palette
                 .iter()
                 .map(|p| match p {
-                    Tag::String(s) => biomes.id(&s.to_string_lossy()),
+                    Tag::String(s) => u32::from(biomes.id(&s.to_string_lossy())),
                     _ => 0,
                 })
                 .collect();
+            let first = palette.first().copied();
             let data = match b.get("data") {
                 Some(Tag::LongArray(data)) => {
                     Some(data.iter().map(|&w| w as u64).collect::<Vec<_>>())
                 }
                 _ => None,
             };
-            let palette: Vec<u32> = ids.iter().map(|&id| u32::from(id)).collect();
             let target = Arc::make_mut(&mut chunk.sections[si]);
             if let Ok(container) =
-                PalettedContainer::from_packed(BIOME_STRATEGY, palette.clone(), data.as_deref())
+                PalettedContainer::from_packed(BIOME_STRATEGY, palette, data.as_deref())
             {
                 target.biomes = container;
-            } else if let Some(&first) = palette.first() {
+            } else if let Some(first) = first {
                 target.biomes = PalettedContainer::new(BIOME_STRATEGY, first);
             }
         }
@@ -1802,7 +1810,7 @@ fn decode_column(
         }
         extras.root = map
             .iter()
-            .filter(|(k, _)| !GENERATED_KEYS.contains(&k.to_string_lossy().as_str()))
+            .filter(|(k, _)| !GENERATED_KEYS.iter().any(|&key| js_eq_ascii(k, key)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
     }
@@ -2365,6 +2373,7 @@ enum Folder {
     Poi,
 }
 impl Folder {
+    #[inline]
     fn of(name: &str) -> Self {
         match name {
             "entities" => Self::Entities,
@@ -2372,6 +2381,7 @@ impl Folder {
             _ => Self::Region,
         }
     }
+    #[inline]
     fn name(self) -> &'static str {
         match self {
             Self::Region => "region",
@@ -2418,8 +2428,9 @@ pub struct SaveDir {
     /// What older chunks are upgraded with, found on the first one read.
     datafix_context: OnceLock<Option<DatafixContext>>,
 }
+#[inline]
 fn is_forced_ticket(ticket: &Tag) -> bool {
-    matches!(ticket.get("type"), Some(Tag::String(t)) if *t == JavaString::from("minecraft:forced"))
+    matches!(ticket.get("type"), Some(Tag::String(t)) if js_eq_ascii(t, "minecraft:forced"))
 }
 #[derive(Default)]
 struct LodDecoded {
@@ -3276,9 +3287,11 @@ pub fn random_uuid() -> [i32; 4] {
     let b = (b & !(0xC000_0000_0000_0000)) | 0x8000_0000_0000_0000;
     [(a >> 32) as i32, a as i32, (b >> 32) as i32, b as i32]
 }
+#[inline]
 pub(crate) fn uuid_tag(u: [i32; 4]) -> Tag {
     Tag::IntArray(u.to_vec())
 }
+#[inline]
 pub(crate) fn uuid_from_tag(tag: Option<&Tag>) -> Option<[i32; 4]> {
     match tag? {
         Tag::IntArray(v) if v.len() == 4 => Some([v[0], v[1], v[2], v[3]]),
@@ -3286,12 +3299,15 @@ pub(crate) fn uuid_from_tag(tag: Option<&Tag>) -> Option<[i32; 4]> {
         _ => None,
     }
 }
+#[inline]
 pub(crate) fn doubles(values: &[f64]) -> Tag {
     Tag::List(values.iter().map(|v| Tag::Double(v.to_bits())).collect())
 }
+#[inline]
 pub(crate) fn floats(values: &[f32]) -> Tag {
     Tag::List(values.iter().map(|v| Tag::Float(v.to_bits())).collect())
 }
+#[inline]
 pub(crate) fn read_doubles<const N: usize>(tag: Option<&Tag>) -> Option<[f64; N]> {
     match tag? {
         Tag::List(l) if l.len() == N => {
@@ -4712,33 +4728,79 @@ impl<G: ChunkGenerator> crate::streaming::LodSampler for SavedLodSampler<G> {
     }
 }
 
+/// Pre-validated reader for packed section palette indices.
+#[derive(Clone, Copy)]
+enum LodPalette<'a> {
+    Single(usize),
+    Packed {
+        data: &'a [i64],
+        entries: usize,
+        bits: usize,
+        per_word: usize,
+        mask: u64,
+        palette_len: usize,
+    },
+}
+impl<'a> LodPalette<'a> {
+    fn new(container: &'a Tag, entries: usize, minimum_bits: u32) -> Option<Self> {
+        let Tag::List(palette) = container.get("palette")? else {
+            return None;
+        };
+        if palette.is_empty() || palette.len() > entries {
+            return None;
+        }
+        if palette.len() == 1 {
+            return Some(Self::Single(entries));
+        }
+        let bits = (usize::BITS - (palette.len() - 1).leading_zeros()).max(minimum_bits) as usize;
+        let per_word = 64 / bits;
+        let Tag::LongArray(data) = container.get("data")? else {
+            return None;
+        };
+        if data.len() != entries.div_ceil(per_word) {
+            return None;
+        }
+        Some(Self::Packed {
+            data,
+            entries,
+            bits,
+            per_word,
+            mask: (1u64 << bits) - 1,
+            palette_len: palette.len(),
+        })
+    }
+    #[inline]
+    fn get(self, index: usize) -> Option<usize> {
+        match self {
+            Self::Single(entries) => (index < entries).then_some(0),
+            Self::Packed {
+                data,
+                entries,
+                bits,
+                per_word,
+                mask,
+                palette_len,
+            } => {
+                if index >= entries {
+                    return None;
+                }
+                let value =
+                    ((data[index / per_word] as u64 >> ((index % per_word) * bits)) & mask)
+                        as usize;
+                (value < palette_len).then_some(value)
+            }
+        }
+    }
+}
 /// Read one palette index without expanding the other entries in the section.
+#[allow(dead_code)]
 fn lod_palette_index(
     container: &Tag,
     index: usize,
     entries: usize,
     minimum_bits: u32,
 ) -> Option<usize> {
-    let Tag::List(palette) = container.get("palette")? else {
-        return None;
-    };
-    if palette.is_empty() || palette.len() > entries || index >= entries {
-        return None;
-    }
-    if palette.len() == 1 {
-        return Some(0);
-    }
-    let bits = (usize::BITS - (palette.len() - 1).leading_zeros()).max(minimum_bits);
-    let per_word = 64 / bits as usize;
-    let Tag::LongArray(data) = container.get("data")? else {
-        return None;
-    };
-    if data.len() != entries.div_ceil(per_word) {
-        return None;
-    }
-    let value = ((data[index / per_word] as u64 >> ((index % per_word) * bits as usize))
-        & ((1 << bits) - 1)) as usize;
-    (value < palette.len()).then_some(value)
+    LodPalette::new(container, entries, minimum_bits)?.get(index)
 }
 fn lod_light_layers(sections: &[(i32, &Tag)], layout: ColumnLayout, sky_light: bool) -> Box<[u8]> {
     let mut layers = vec![(None, None); layout.sections()];
@@ -4828,12 +4890,16 @@ fn decode_lod_surfaces(
                 .iter()
                 .map(|entry| {
                     let descriptor = BlockState::from_nbt(entry).ok()?;
-                    let state = *states.entry(descriptor.clone()).or_insert_with(|| {
-                        assets
+                    let state = if let Some(&cached) = states.get(&descriptor) {
+                        cached
+                    } else {
+                        let resolved = assets
                             .registry
                             .id(&descriptor)
-                            .or_else(|| assets.registry.default_state(&descriptor.name))
-                    });
+                            .or_else(|| assets.registry.default_state(&descriptor.name));
+                        states.insert(descriptor.clone(), resolved);
+                        resolved
+                    };
                     Some(state.map(|state| {
                         let properties = assets.properties.heightmap_state(state);
                         let fluid = matches!(
@@ -4870,29 +4936,25 @@ fn decode_lod_surfaces(
                     _ => 0,
                 })
                 .collect();
+            let block_reader = LodPalette::new(blocks, 4096, 4)?;
+            let biome_reader = section
+                .get("biomes")
+                .and_then(|container| LodPalette::new(container, 64, 1));
             for z in 0..16 {
                 for x in 0..16 {
                     let cell = z * 16 + x;
                     let column = &mut columns[cell];
                     for y in (0..16).rev() {
                         let index = y * 256 + cell;
-                        let palette_index = lod_palette_index(blocks, index, 4096, 4)?;
+                        let palette_index = block_reader.get(index)?;
                         let Some((state, fluid, kept)) = palette[palette_index] else {
                             continue;
                         };
                         if !kept {
                             continue;
                         }
-                        let biome = section
-                            .get("biomes")
-                            .and_then(|container| {
-                                lod_palette_index(
-                                    container,
-                                    (y / 4) * 16 + (z / 4) * 4 + x / 4,
-                                    64,
-                                    1,
-                                )
-                            })
+                        let biome = biome_reader
+                            .and_then(|reader| reader.get((y / 4) * 16 + (z / 4) * 4 + x / 4))
                             .and_then(|index| biome_palette.get(index))
                             .copied()
                             .unwrap_or(0);
@@ -5153,6 +5215,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
 
 /// `IOWorker.createOldDataForRegion`'s test of one record: saved before DataVersion 4997, or
 /// with `blending_data`.
+#[inline]
 fn record_is_old(root: &NamedTag) -> bool {
     let before_blending = match root.tag.get("DataVersion") {
         Some(Tag::Int(version)) => *version < 4997,

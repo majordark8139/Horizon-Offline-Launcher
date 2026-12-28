@@ -2,7 +2,7 @@
 //! resource paths inside the overlay resource root (`assets/<namespace>/...`, `/`-separated),
 //! the tree `horizon_client::packs::resource_root` builds from the enabled packs.
 
-use std::collections::HashSet;
+use horizon_core::fast_hash::FxHashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,12 +24,14 @@ pub fn resolve(props: &str, value: &str) -> Option<String> {
 
 /// Whether a resource path stays in the root: no `.`, `..` or empty segment, and no `\` (a
 /// separator on Windows, where `..\..` would climb).
+#[inline]
 pub fn valid(path: &str) -> bool {
     path.split('/')
         .all(|segment| !matches!(segment, "" | "." | "..") && !segment.contains('\\'))
 }
 
 /// `path` when it stays inside the resource root ([`valid`]).
+#[inline]
 pub(crate) fn in_root(path: String) -> Option<String> {
     valid(&path).then_some(path)
 }
@@ -67,7 +69,7 @@ pub fn properties_files(root: &Path, feature: &str) -> Vec<String> {
 /// (CIT Resewn's `citresewn/cit/`).
 pub fn properties_files_in(root: &Path, tops: &[&str], feature: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
         return out;
     };
@@ -98,7 +100,7 @@ pub fn files_under(root: &Path, dir: &str, endings: &[&str]) -> Vec<String> {
         dir,
         endings,
         0,
-        &mut HashSet::new(),
+        &mut FxHashSet::default(),
         &mut out,
     );
     out.sort();
@@ -114,7 +116,7 @@ fn walk(
     rel: &str,
     endings: &[&str],
     depth: usize,
-    seen: &mut HashSet<PathBuf>,
+    seen: &mut FxHashSet<PathBuf>,
     out: &mut Vec<String>,
 ) {
     // A prepared root's folder: from its data file, without listing the disk.

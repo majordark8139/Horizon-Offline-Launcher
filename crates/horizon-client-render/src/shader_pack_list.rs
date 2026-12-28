@@ -2,7 +2,11 @@
 //! Settings > Shader Packs lists them: Horizon's own (docs/shaders.md) and those in the
 //! `shaders/` format, side by side.
 
-use std::path::{Path, PathBuf};
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 use horizon_shader_api::{OptionKind, OptionPage, PackOption};
 
@@ -110,7 +114,7 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
     };
     let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
-    let mut keys = std::collections::HashSet::new();
+    let mut keys = FxHashSet::default();
     let mut packs: Vec<Entry> = paths
         .iter()
         .filter_map(|p| entry(p))
@@ -124,10 +128,7 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
             );
         }
     }
-    packs.sort_by(|a, b| {
-        (a.kind == Kind::Classic, a.title.to_lowercase())
-            .cmp(&(b.kind == Kind::Classic, b.title.to_lowercase()))
-    });
+    packs.sort_by_cached_key(|e| (e.kind == Kind::Classic, e.title.to_lowercase()));
     packs
 }
 
@@ -279,7 +280,7 @@ pub fn values_path(pack: &Path) -> PathBuf {
 /// out of the option's range is brought into it.
 pub fn load_values(pack: &Path, options: &[PackOption]) -> Vec<f64> {
     let text = std::fs::read_to_string(values_path(pack)).unwrap_or_default();
-    let saved: std::collections::HashMap<&str, f64> = text
+    let saved: FxHashMap<&str, f64> = text
         .lines()
         .filter_map(|l| l.split_once('='))
         .filter_map(|(k, v)| Some((k.trim(), v.trim().parse().ok()?)))
@@ -296,12 +297,12 @@ pub fn load_values(pack: &Path, options: &[PackOption]) -> Vec<f64> {
 
 /// Saves non-default values. An empty file records a reset, so old sidecars stay retired.
 fn save_values(pack: &Path, options: &[PackOption], values: &[f64]) -> std::io::Result<()> {
-    let text: String = options
-        .iter()
-        .zip(values)
-        .filter(|(o, v)| o.kind.default_constant() != **v)
-        .map(|(o, v)| format!("{}={v}\n", o.id))
-        .collect();
+    let mut text = String::new();
+    for (o, v) in options.iter().zip(values) {
+        if o.kind.default_constant() != *v {
+            let _ = writeln!(text, "{}={v}", o.id);
+        }
+    }
     let path = values_path(pack);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -309,6 +310,7 @@ fn save_values(pack: &Path, options: &[PackOption], values: &[f64]) -> std::io::
     std::fs::write(path, text)
 }
 
+#[inline]
 fn clamp(kind: &OptionKind, v: f64) -> f64 {
     match kind {
         OptionKind::Bool { .. } => f64::from(u8::from(v != 0.0)),
@@ -355,6 +357,7 @@ fn step_value(kind: &OptionKind, v: f64, back: bool) -> f64 {
 
 /// Where `v` sits between the option's minimum and maximum, 0 to 1; `None` for the options
 /// that are buttons.
+#[inline]
 fn slider_position(kind: &OptionKind, v: f64) -> Option<f32> {
     let (min, max) = match kind {
         OptionKind::Float { min, max, .. } => (f64::from(*min), f64::from(*max)),
@@ -385,6 +388,7 @@ fn slider_value(kind: &OptionKind, at: f32) -> Option<f64> {
 
 /// `v` as the `f32` the pack's `override` gets: a step of 0.05 is no f32, and 20 of them would
 /// otherwise miss a default of 1 by a hair.
+#[inline]
 fn on_f32(v: f64) -> f64 {
     f64::from(v as f32)
 }

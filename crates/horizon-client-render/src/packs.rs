@@ -553,7 +553,12 @@ fn pack_files(pack: &Pack) -> io::Result<BTreeMap<String, Provided>> {
                             stack.push(p);
                         } else if let Ok(rel) = p.strip_prefix(&base) {
                             let rel = rel.to_string_lossy().replace('\\', "/");
-                            out.insert(rel.clone(), (Some(p.clone()), format!("{root}{rel}")));
+                            let inner = if root.is_empty() {
+                                rel.clone()
+                            } else {
+                                format!("{root}{rel}")
+                            };
+                            out.insert(rel, (Some(p), inner));
                         }
                     }
                 }
@@ -576,6 +581,7 @@ fn pack_files(pack: &Pack) -> io::Result<BTreeMap<String, Provided>> {
 /// Whether a zip entry's name, joined to the overlay folder, stays in it: `/`-separated parts
 /// (zip.rs turns `\` into `/`), none empty, `.` or `..`, and no `:` (a drive or a stream on
 /// Windows). A pack, a server's too, may name entries anything.
+#[inline]
 fn stays_inside(name: &str) -> bool {
     !name.contains([':', '\0'])
         && name
@@ -631,8 +637,10 @@ fn build_overlay_uncached(
     let mut stacks: BTreeMap<String, Vec<(usize, Provided)>> = BTreeMap::new();
     for (i, p) in packs.iter().enumerate() {
         // A pack's filter hides what the packs below it provide.
-        files.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
-        stacks.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
+        if !p.filter.is_empty() {
+            files.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
+            stacks.retain(|name, _| !p.filter.iter().any(|f| f.blocks(name)));
+        }
         for (name, provided) in pack_files(p)? {
             if merge_kind(&name).is_some() {
                 stacks
@@ -680,13 +688,15 @@ fn build_overlay_uncached(
     }
     // Vanilla sits below every pack, so filters hide its files too.
     let filters: Vec<&Filter> = packs.iter().flat_map(|p| &p.filter).collect();
-    let touched_dirs: BTreeSet<String> = files
-        .keys()
-        .flat_map(|f| {
-            let parts: Vec<&str> = f.split('/').collect();
-            (1..parts.len()).map(move |n| parts[..n].join("/"))
-        })
-        .collect();
+    let mut touched_dirs = BTreeSet::new();
+    for f in files.keys() {
+        for (idx, _) in f.match_indices('/') {
+            let dir = &f[..idx];
+            if !touched_dirs.contains(dir) {
+                touched_dirs.insert(dir.to_owned());
+            }
+        }
+    }
     let zips: Vec<Option<Zip>> = packs
         .iter()
         .map(|p| {
@@ -767,38 +777,52 @@ fn build_overlay_uncached(
         // keeps a pack of tens of thousands of files in thousands of folders from being
         // scanned once per folder.
         for f in files
-            .range(prefix.clone()..)
+            .range(prefix.as_str()..)
             .map_while(|(f, _)| f.strip_prefix(&prefix))
         {
-            names.insert(f.split('/').next().unwrap_or("").to_owned());
+            let entry = f.split('/').next().unwrap_or("");
+            if !names.contains(entry) {
+                names.insert(entry.to_owned());
+            }
         }
+        let mut child = String::with_capacity(prefix.len() + 32);
         for name in names {
-            let child = format!("{prefix}{name}");
+            child.clear();
+            child.push_str(&prefix);
+            child.push_str(&name);
             // Vanilla's files in one file: it describes vanilla's root, not this mirror.
             if hidden.contains(&child) || child == horizon_core::prepared_files::FILE_NAME {
                 continue;
             }
             if let Some(bytes) = merged.get(&child) {
                 fs::write(out.join(&child), bytes)?;
-            } else if let Some((owner, (path, inner))) = files.get(&child) {
+                continue;
+            }
+            if let Some((owner, (path, inner))) = files.get(&child) {
                 let target = out.join(&child);
                 match path {
                     Some(p) => link(p, &target)?,
                     // Inflated and written after the walk, on every thread.
                     None => extract.push((*owner, inner.as_str(), target)),
                 }
-            } else if filters.is_empty()
-                && !touched.contains(&child)
-                && vanilla.join(&child).is_dir()
-                && junction(&vanilla.join(&child), &out.join(&child)).is_ok()
+                continue;
+            }
+            let is_touched = touched.contains(&child);
+            let vanilla_child = vanilla.join(&child);
+            let out_child = out.join(&child);
+            let is_dir = vanilla_child.is_dir();
+            if filters.is_empty()
+                && !is_touched
+                && is_dir
+                && junction(&vanilla_child, &out_child).is_ok()
             {
                 // Linked whole, like the unix symlink: no file in it is visited or copied.
-            } else if touched.contains(&child)
+            } else if is_touched
                 // Without a junction Windows cannot link a directory the way unix does (`link`
                 // above), so an untouched one has to be mirrored: skipping it hid textures/font
                 // and the title panorama from the overlay, and a font json that names those
                 // sheets then failed to load (#1688).
-                || (vanilla.join(&child).is_dir() && (cfg!(not(unix)) || !filters.is_empty()))
+                || (is_dir && (cfg!(not(unix)) || !filters.is_empty()))
             {
                 mirror(
                     &child,
@@ -816,10 +840,10 @@ fn build_overlay_uncached(
                 // Hidden by a pack's filter.
             } else {
                 #[cfg(not(unix))]
-                if vanilla.join(&child).is_file() {
-                    dependencies.file(&vanilla.join(&child));
+                if !is_dir && vanilla_child.is_file() {
+                    dependencies.file(&vanilla_child);
                 }
-                link(&vanilla.join(&child), &out.join(&child))?;
+                link(&vanilla_child, &out_child)?;
             }
         }
         Ok(())
@@ -877,6 +901,7 @@ enum Merge {
 /// The key of a stacked blockstate file: its definitions, bottom first, each
 /// as the pack wrote it.
 pub const BLOCKSTATE_LAYERS: &str = "horizon:layers";
+#[inline]
 fn merge_kind(name: &str) -> Option<Merge> {
     let (_, rest) = name.strip_prefix("assets/")?.split_once('/')?;
     if rest == "sounds.json" {
@@ -932,20 +957,33 @@ fn merge(kind: Merge, layers: &[Vec<u8>]) -> Option<Vec<u8>> {
         Merge::Sounds => {
             let mut events = Map::new();
             for (event, def) in parsed.into_iter().flatten() {
-                if !events.contains_key(&event)
-                    || crate::sound_events::json_bool(&def["replace"], false)
-                {
-                    let mut fresh = Map::new();
-                    if let Some(subtitle) = def.get("subtitle") {
-                        fresh.insert("subtitle".into(), subtitle.clone());
+                let entry = events.entry(event);
+                let replace = matches!(entry, serde_json::map::Entry::Vacant(_))
+                    || crate::sound_events::json_bool(&def["replace"], false);
+                let target = match entry {
+                    serde_json::map::Entry::Occupied(mut o) => {
+                        if replace {
+                            let mut fresh = Map::new();
+                            if let Some(subtitle) = def.get("subtitle") {
+                                fresh.insert("subtitle".into(), subtitle.clone());
+                            }
+                            fresh.insert("sounds".into(), Value::Array(Vec::new()));
+                            *o.get_mut() = Value::Object(fresh);
+                        }
+                        o.into_mut()
                     }
-                    fresh.insert("sounds".into(), Value::Array(Vec::new()));
-                    events.insert(event.clone(), Value::Object(fresh));
-                }
-                if let (Some(Value::Array(sounds)), Some(Value::Array(more))) = (
-                    events.get_mut(&event).and_then(|e| e.get_mut("sounds")),
-                    def.get("sounds"),
-                ) {
+                    serde_json::map::Entry::Vacant(v) => {
+                        let mut fresh = Map::new();
+                        if let Some(subtitle) = def.get("subtitle") {
+                            fresh.insert("subtitle".into(), subtitle.clone());
+                        }
+                        fresh.insert("sounds".into(), Value::Array(Vec::new()));
+                        v.insert(Value::Object(fresh))
+                    }
+                };
+                if let (Some(Value::Array(sounds)), Some(Value::Array(more))) =
+                    (target.get_mut("sounds"), def.get("sounds"))
+                {
                     sounds.extend(more.iter().cloned());
                 }
             }

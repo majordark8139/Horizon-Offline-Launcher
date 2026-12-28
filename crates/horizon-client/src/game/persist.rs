@@ -57,6 +57,7 @@ impl EntityMemory {
     /// field naming that entity (`entity_nbt::mob_to_nbt`'s `uuid_of`). `None`
     /// for one that has none yet, so no reference is written rather than a
     /// made-up UUID nothing would answer for.
+    #[inline]
     pub(super) fn uuid_of(&self, id: u32) -> Option<[i32; 4]> {
         self.uuids.get(&id).copied()
     }
@@ -69,6 +70,7 @@ impl EntityMemory {
 const FRESH_ADD: &str = "horizon:fresh_add";
 
 /// Queue `tag` with the chunk loads as a fresh add.
+#[inline]
 pub(super) fn mark_fresh(tag: &mut Tag) {
     if let Tag::Compound(c) = tag {
         c.insert(FRESH_ADD.into(), Tag::Byte(1));
@@ -82,6 +84,7 @@ pub(super) fn mark_fresh(tag: &mut Tag) {
 const SAME_LEVEL_MOVE: &str = "horizon:same_level_move";
 
 /// Queue `tag` with the chunk loads as an entity moving within its level.
+#[inline]
 pub(super) fn mark_moved(tag: &mut Tag) {
     if let Tag::Compound(c) = tag {
         c.insert(SAME_LEVEL_MOVE.into(), Tag::Byte(1));
@@ -89,6 +92,7 @@ pub(super) fn mark_moved(tag: &mut Tag) {
 }
 
 /// Whether `tag` was queued as a move within its level; the mark comes off.
+#[inline]
 fn take_moved(tag: &mut Tag) -> bool {
     match tag {
         Tag::Compound(c) => c.remove(&SAME_LEVEL_MOVE.into()).is_some(),
@@ -97,6 +101,7 @@ fn take_moved(tag: &mut Tag) -> bool {
 }
 
 /// Whether `tag` was queued as a fresh add; the mark comes off.
+#[inline]
 fn take_fresh(tag: &mut Tag) -> bool {
     match tag {
         Tag::Compound(c) => c.remove(&FRESH_ADD.into()).is_some(),
@@ -112,6 +117,11 @@ fn anon_key(kind: &str, p: Vec3) -> (String, [u64; 3]) {
 }
 /// The loaded compound underneath the fields Horizon models: what the entity was
 /// loaded with, with every key of `modelled` replacing its loaded value.
+#[inline]
+fn js_eq_ascii(k: &horizon_world::nbt::JavaString, s: &str) -> bool {
+    k.0.len() == s.len() && k.0.iter().zip(s.bytes()).all(|(&u, b)| u == u16::from(b))
+}
+
 pub(super) fn with_raw(modelled: Tag, raw: Option<&Tag>) -> Tag {
     let (Some(Tag::Compound(raw)), Tag::Compound(modelled)) = (raw, &modelled) else {
         return modelled;
@@ -119,10 +129,11 @@ pub(super) fn with_raw(modelled: Tag, raw: Option<&Tag>) -> Tag {
     let mut out = raw.clone();
     for (k, v) in modelled {
         // Defaults Horizon invents for fields it does not simulate give way to the save.
-        let invented = matches!(
-            k.to_string_lossy().as_str(),
-            "Fire" | "Air" | "Invulnerable" | "PortalCooldown" | "HasBeenShot"
-        );
+        let invented = js_eq_ascii(k, "Fire")
+            || js_eq_ascii(k, "Air")
+            || js_eq_ascii(k, "Invulnerable")
+            || js_eq_ascii(k, "PortalCooldown")
+            || js_eq_ascii(k, "HasBeenShot");
         if !(invented && out.contains_key(k)) {
             out.insert(k.clone(), v.clone());
         }
@@ -146,6 +157,9 @@ pub(super) fn write_attachments(
     tag: &mut Tag,
     maps: &HashMap<[i32; 4], horizon_world::attachments::Attachments>,
 ) {
+    if maps.is_empty() {
+        return;
+    }
     let uuid = entity_nbt::uuid(tag);
     if let Tag::Compound(root) = tag {
         if let Some(map) = uuid.and_then(|id| maps.get(&id))
@@ -174,10 +188,12 @@ fn painting_center(p: &horizon_client::entities::Painting) -> Vec3 {
         (lo[2] + hi[2]) / 2.0,
     )
 }
+#[inline]
 fn block_entity_pos(tag: &Tag) -> [i32; 3] {
     [tag.get("x"), tag.get("y"), tag.get("z")]
         .map(|v| horizon_client::save::number(v).unwrap_or(0) as i32)
 }
+#[inline]
 fn chunk_of(p: Vec3) -> (i32, i32) {
     ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4)
 }
@@ -216,13 +232,14 @@ impl Game<'_> {
                 .push(self.moving_piston_to_nbt(*p, piston));
         }
         // TheEndGatewayBlockEntity saves its Age (the server copy's).
-        for tag in &mut extras.block_entities {
-            let pos = [tag.get("x"), tag.get("y"), tag.get("z")]
-                .map(|v| horizon_client::save::number(v).unwrap_or(0) as i32);
-            if let Some(g) = self.be_anims.gateway_servers.get(&pos)
-                && let Some(age) = tag.get_mut("Age")
-            {
-                *age = horizon_world::nbt::Tag::Long(g.age);
+        if !self.be_anims.gateway_servers.is_empty() {
+            for tag in &mut extras.block_entities {
+                let pos = block_entity_pos(tag);
+                if let Some(g) = self.be_anims.gateway_servers.get(&pos)
+                    && let Some(age) = tag.get_mut("Age")
+                {
+                    *age = horizon_world::nbt::Tag::Long(g.age);
+                }
             }
         }
         if let Some(t) = self.world.inhabited.get(&(chunk.x, chunk.z)) {
@@ -238,17 +255,34 @@ impl Game<'_> {
     /// (`start_ticking_chunks`).
     pub(super) fn register_chunk_ticks(&mut self, key: (i32, i32)) {
         let pos = ChunkPos::new(key.0, key.1);
-        let saved = self.world.chunks.get(&key).and_then(|c| c.saved.clone());
+        let inhabited = self
+            .world
+            .chunks
+            .get(&key)
+            .and_then(|c| c.saved.as_deref())
+            .and_then(|s| match s.root.get(&"InhabitedTime".into()) {
+                Some(Tag::Long(t)) => Some(*t),
+                _ => None,
+            });
         // ChunkAccess.inhabitedTime as saved.
-        if let Some(Tag::Long(t)) = saved
-            .as_deref()
-            .and_then(|s| s.root.get(&"InhabitedTime".into()))
-        {
-            self.world.inhabited.insert(key, *t);
+        if let Some(t) = inhabited {
+            self.world.inhabited.insert(key, t);
         }
-        let (blocks, fluids) = saved.as_deref().map_or((Vec::new(), Vec::new()), |s| {
-            (s.block_ticks.clone(), s.fluid_ticks.clone())
-        });
+        // The saved list is consumed: move it out directly without cloning.
+        let (blocks, fluids) = if let Some(c) = self.world.chunks.get_mut(&key)
+            && c.saved
+                .as_deref()
+                .is_some_and(|s| !s.block_ticks.is_empty() || !s.fluid_ticks.is_empty())
+            && let Some(s) = Arc::make_mut(c).saved.as_mut()
+        {
+            let s = Arc::make_mut(s);
+            (
+                std::mem::take(&mut s.block_ticks),
+                std::mem::take(&mut s.fluid_ticks),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let loaded = !blocks.is_empty() || !fluids.is_empty();
         if self
             .block_ticks
@@ -262,23 +296,19 @@ impl Game<'_> {
         {
             self.tick_chunks.wait(key);
         }
-        // The saved list is consumed: later saves take the scheduler's ticks.
-        if loaded && let Some(c) = self.world.chunks.get_mut(&key) {
-            let c = Arc::make_mut(c);
-            if let Some(s) = c.saved.as_mut() {
-                let s = Arc::make_mut(s);
-                s.block_ticks.clear();
-                s.fluid_ticks.clear();
-            }
-        }
         // PistonMovingBlockEntity.loadAdditional: blocks saved mid-move carry
         // on moving; later saves take them from the level (#3310).
-        let pistons: Vec<_> = saved.as_deref().map_or_else(Vec::new, |s| {
-            s.block_entities
-                .iter()
-                .filter_map(|tag| self.moving_piston_from_nbt(tag))
-                .collect()
-        });
+        let pistons: Vec<_> = self
+            .world
+            .chunks
+            .get(&key)
+            .and_then(|c| c.saved.as_deref())
+            .map_or_else(Vec::new, |s| {
+                s.block_entities
+                    .iter()
+                    .filter_map(|tag| self.moving_piston_from_nbt(tag))
+                    .collect()
+            });
         if pistons.is_empty() {
             return;
         }
@@ -1421,25 +1451,27 @@ impl Game<'_> {
             keys.iter().map(|k| (*k, Vec::new())).collect();
         // Every kind in `entity_lists!` saves itself (`Entity::save_nbt`).
         self.save_every_entity(keys, &mut out);
-        if let Some(d) = &self.dragon
-            && keys.contains(&chunk_of(d.position))
-        {
-            let raw = anon_raw(&self.persist, "minecraft:ender_dragon", d.position);
-            let uuid = saved_uuid(&self.persist, d.id);
-            out.entry(chunk_of(d.position))
-                .or_default()
-                // The fields kept with it (`remember_tags`: Silent, Tags, a
-                // name...) once it has flown from where it was loaded.
-                .push(with_raw(
-                    d.to_nbt(uuid, raw.as_ref()),
-                    self.persist.raw.get(&d.id),
-                ));
+        if let Some(d) = &self.dragon {
+            let k = chunk_of(d.position);
+            if keys.contains(&k) {
+                let raw = anon_raw(&self.persist, "minecraft:ender_dragon", d.position);
+                let uuid = saved_uuid(&self.persist, d.id);
+                out.entry(k)
+                    .or_default()
+                    // The fields kept with it (`remember_tags`: Silent, Tags, a
+                    // name...) once it has flown from where it was loaded.
+                    .push(with_raw(
+                        d.to_nbt(uuid, raw.as_ref()),
+                        self.persist.raw.get(&d.id),
+                    ));
+            }
         }
         for c in &self.crystals {
-            if keys.contains(&chunk_of(c.position)) {
+            let k = chunk_of(c.position);
+            if keys.contains(&k) {
                 let raw = anon_raw(&self.persist, "minecraft:end_crystal", c.position);
                 let uuid = saved_uuid(&self.persist, c.id);
-                out.entry(chunk_of(c.position)).or_default().push(with_raw(
+                out.entry(k).or_default().push(with_raw(
                     c.to_nbt(uuid, raw.as_ref()),
                     self.persist.raw.get(&c.id),
                 ));
@@ -1447,7 +1479,8 @@ impl Game<'_> {
         }
         for s in &self.ominous_spawners {
             let at = Vec3::new(s.position[0], s.position[1], s.position[2]);
-            if keys.contains(&chunk_of(at)) {
+            let k = chunk_of(at);
+            if keys.contains(&k) {
                 let tag = entity_nbt::ominous_item_spawner_to_nbt(
                     &s.item,
                     at,
@@ -1455,7 +1488,7 @@ impl Game<'_> {
                     self.persist.uuids.get(&s.id).copied().unwrap_or(s.uuid),
                     s.raw.as_deref(),
                 );
-                out.entry(chunk_of(at)).or_default().push(tag);
+                out.entry(k).or_default().push(tag);
             }
         }
         for f in &self.item_frames {
@@ -1465,7 +1498,8 @@ impl Game<'_> {
                 (lo[1] + hi[1]) / 2.0,
                 (lo[2] + hi[2]) / 2.0,
             );
-            if keys.contains(&chunk_of(at)) {
+            let k = chunk_of(at);
+            if keys.contains(&k) {
                 let uuid = self
                     .persist
                     .uuids
@@ -1473,11 +1507,12 @@ impl Game<'_> {
                     .copied()
                     .unwrap_or_else(random_uuid);
                 let tag = entity_nbt::item_frame_to_nbt(f, uuid, self.persist.raw.get(&f.id));
-                out.entry(chunk_of(at)).or_default().push(tag);
+                out.entry(k).or_default().push(tag);
             }
         }
         for c in &self.cushions {
-            if keys.contains(&chunk_of(c.position)) {
+            let k = chunk_of(c.position);
+            if keys.contains(&k) {
                 let uuid = self
                     .persist
                     .uuids
@@ -1485,12 +1520,13 @@ impl Game<'_> {
                     .copied()
                     .unwrap_or_else(random_uuid);
                 let tag = entity_nbt::cushion_to_nbt(c, uuid, self.persist.raw.get(&c.id));
-                out.entry(chunk_of(c.position)).or_default().push(tag);
+                out.entry(k).or_default().push(tag);
             }
         }
         for p in &self.paintings {
             let at = painting_center(p);
-            if keys.contains(&chunk_of(at)) {
+            let k = chunk_of(at);
+            if keys.contains(&k) {
                 let uuid = self
                     .persist
                     .uuids
@@ -1498,25 +1534,27 @@ impl Game<'_> {
                     .copied()
                     .unwrap_or_else(random_uuid);
                 let tag = entity_nbt::painting_to_nbt(p, uuid, self.persist.raw.get(&p.id));
-                out.entry(chunk_of(at)).or_default().push(tag);
+                out.entry(k).or_default().push(tag);
             }
         }
         for f in &self.fangs.list {
             let at = Vec3::new(f.pos[0], f.pos[1], f.pos[2]);
-            if keys.contains(&chunk_of(at)) {
+            let k = chunk_of(at);
+            if keys.contains(&k) {
                 let uuid = self
                     .persist
                     .uuids
                     .get(&f.id)
                     .copied()
                     .unwrap_or_else(random_uuid);
-                out.entry(chunk_of(at))
+                out.entry(k)
                     .or_default()
                     .push(self.fangs_to_nbt(f, uuid));
             }
         }
         for o in &self.others {
-            if keys.contains(&chunk_of(o.position)) {
+            let k = chunk_of(o.position);
+            if keys.contains(&k) {
                 let uuid = self
                     .persist
                     .uuids
@@ -1524,7 +1562,7 @@ impl Game<'_> {
                     .copied()
                     .unwrap_or_else(random_uuid);
                 let tag = self.other_to_nbt(o, uuid);
-                out.entry(chunk_of(o.position)).or_default().push(tag);
+                out.entry(k).or_default().push(tag);
             }
         }
         for key in keys {
@@ -1614,24 +1652,28 @@ impl Game<'_> {
                 keep
             });
             // Riders leave with their root vehicle, a boat's with the boat.
-            let leaving: HashSet<u32> = (0..self.mobs.len())
-                .filter(|&i| {
-                    let r = self.mob_root(i);
-                    match self.mobs[r].extra.mount {
-                        Some(v) if removed.contains(&v) => true,
-                        Some(v) if self.boats.iter().any(|b| b.id == v) => false,
-                        _ => gone(self.mobs[r].position),
+            if !self.mobs.is_empty() {
+                let removed_set: horizon_core::fast_hash::FxHashSet<u32> =
+                    removed.iter().copied().collect();
+                let leaving: horizon_core::fast_hash::FxHashSet<u32> = (0..self.mobs.len())
+                    .filter(|&i| {
+                        let r = self.mob_root(i);
+                        match self.mobs[r].extra.mount {
+                            Some(v) if removed_set.contains(&v) => true,
+                            Some(v) if self.boats.iter().any(|b| b.id == v) => false,
+                            _ => gone(self.mobs[r].position),
+                        }
+                    })
+                    .map(|i| self.mobs[i].id)
+                    .collect();
+                self.mobs.retain(|m| {
+                    let keep = !leaving.contains(&m.id);
+                    if !keep {
+                        removed.push(m.id);
                     }
-                })
-                .map(|i| self.mobs[i].id)
-                .collect();
-            self.mobs.retain(|m| {
-                let keep = !leaving.contains(&m.id);
-                if !keep {
-                    removed.push(m.id);
-                }
-                keep
-            });
+                    keep
+                });
+            }
             self.dropped.retain(|e| {
                 let keep = !gone(e.position);
                 if !keep {
@@ -1693,6 +1735,9 @@ impl Game<'_> {
     /// tick, so a command in the same tick still sees them; nothing to do
     /// while no entity holds a score or a team.
     pub(super) fn score_destroyed_entities(&mut self) {
+        if self.persist.uuids.is_empty() {
+            return;
+        }
         let board = &self.score.board;
         let held: HashSet<[i32; 4]> = board
             .scores
@@ -1988,6 +2033,7 @@ impl Game<'_> {
     }
     /// The UUID kept for `id`, or a new one that is not remembered (what a
     /// saved vehicle or stand gets when it never had one).
+    #[inline]
     fn saved_uuid_or_random(&self, id: u32) -> [i32; 4] {
         self.persist
             .uuids
@@ -2017,6 +2063,7 @@ fn anon_raw(persist: &EntityMemory, kind: &str, at: Vec3) -> Option<Tag> {
         .map(|(_, raw)| raw.clone())
 }
 /// The UUID entity `id` was loaded with or given, else a new one for this save.
+#[inline]
 fn saved_uuid(persist: &EntityMemory, id: u32) -> [i32; 4] {
     persist.uuids.get(&id).copied().unwrap_or_else(random_uuid)
 }
@@ -2031,15 +2078,17 @@ fn strip_finalize(tag: &mut Tag) {
 /// loading (`Entity.saveWithoutId`).
 pub(super) fn add_passengers(tag: &mut Tag, riders: Vec<Tag>) {
     if let Tag::Compound(c) = tag {
-        let mut list = match c.get(&"Passengers".into()) {
-            Some(Tag::List(l)) => l.clone(),
-            _ => Vec::new(),
-        };
-        list.extend(riders);
-        if list.is_empty() {
-            c.remove(&"Passengers".into());
-        } else {
-            c.insert("Passengers".into(), Tag::List(list));
+        if riders.is_empty() {
+            if !matches!(c.get(&"Passengers".into()), Some(Tag::List(l)) if !l.is_empty()) {
+                c.remove(&"Passengers".into());
+            }
+            return;
+        }
+        match c.get_mut(&"Passengers".into()) {
+            Some(Tag::List(l)) => l.extend(riders),
+            _ => {
+                c.insert("Passengers".into(), Tag::List(riders));
+            }
         }
     }
 }

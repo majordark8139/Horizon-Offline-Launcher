@@ -23,6 +23,7 @@ enum Text {
 }
 impl Deref for Text {
     type Target = String;
+    #[inline]
     fn deref(&self) -> &String {
         match self {
             Self::Owned(s) => s,
@@ -82,21 +83,35 @@ impl SharedStrings {
 pub struct BlockProperties(Box<[(Text, Text)]>);
 
 impl BlockProperties {
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
+    #[inline]
     fn position<Q: Ord + ?Sized>(&self, key: &Q) -> Result<usize, usize>
     where
         String: Borrow<Q>,
     {
+        if self.0.len() <= 8 {
+            for (i, (k, _)) in self.0.iter().enumerate() {
+                match (**k).borrow().cmp(key) {
+                    Ordering::Equal => return Ok(i),
+                    Ordering::Greater => return Err(i),
+                    Ordering::Less => {}
+                }
+            }
+            return Err(self.0.len());
+        }
         self.0.binary_search_by(|(k, _)| (**k).borrow().cmp(key))
     }
+    #[inline]
     pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&String>
     where
         String: Borrow<Q>,
     {
         self.position(key).ok().map(|i| &*self.0[i].1)
     }
+    #[inline]
     pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut String>
     where
         String: Borrow<Q>,
@@ -104,6 +119,7 @@ impl BlockProperties {
         let i = self.position(key).ok()?;
         Some(self.0[i].1.to_mut())
     }
+    #[inline]
     pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
     where
         String: Borrow<Q>,
@@ -132,18 +148,23 @@ impl BlockProperties {
         self.0 = pairs.into_boxed_slice();
         Some(value.into_string())
     }
+    #[inline]
     pub fn len(&self) -> usize {
         self.0.len()
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    #[inline]
     pub fn iter(&self) -> Iter<'_> {
         Iter(self.0.iter())
     }
+    #[inline]
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &String> + ExactSizeIterator {
         self.0.iter().map(|(k, _)| &**k)
     }
+    #[inline]
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &String> + ExactSizeIterator {
         self.0.iter().map(|(_, v)| &**v)
     }
@@ -173,14 +194,17 @@ impl BlockProperties {
 pub struct Iter<'a>(std::slice::Iter<'a, (Text, Text)>);
 impl<'a> Iterator for Iter<'a> {
     type Item = (&'a String, &'a String);
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next().map(|(k, v)| (&**k, &**v))
     }
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.0.size_hint()
     }
 }
 impl DoubleEndedIterator for Iter<'_> {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.0.next_back().map(|(k, v)| (&**k, &**v))
     }

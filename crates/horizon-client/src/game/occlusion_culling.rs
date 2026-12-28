@@ -33,6 +33,7 @@ const OPACITY_GRID_SIZE: usize = 1_024;
 const MAX_OCCLUSION_RAY_STEPS: usize = 512;
 const CAMERA_SUBCELL_SCALE: f64 = 4.0;
 const QUERY_BOUNDS_SCALE: f64 = 4.0;
+const INV_QUERY_BOUNDS_SCALE: f64 = 1.0 / QUERY_BOUNDS_SCALE;
 const TIMING_SAMPLE_CAPACITY: usize = 256;
 const PROOF_VALIDATION_TIMING_SAMPLE_STRIDE: u64 = 16;
 
@@ -246,13 +247,15 @@ impl FrameProofValidationCache {
             return;
         }
 
+        let has_dirty = !world.dirty_sections.is_empty();
+        let has_pending = !pending_uploads.is_empty();
         for &(key, current) in &self.sections {
             counts.section_checks = counts.section_checks.saturating_add(1);
             if !current
                 || !renderer.is_some_and(|renderer| renderer.has_section(key))
-                || world.dirty_sections.contains(&key)
+                || (has_dirty && world.dirty_sections.contains(&key))
                 || streaming.is_meshing(key)
-                || pending_uploads.iter().any(|(pending, _)| *pending == key)
+                || (has_pending && pending_uploads.iter().any(|(pending, _)| *pending == key))
             {
                 invalid = true;
                 break;
@@ -316,9 +319,10 @@ impl FrameProofValidationCache {
             Err(index) => {
                 counts.section_checks = counts.section_checks.saturating_add(1);
                 let current = renderer.is_some_and(|renderer| renderer.has_section(key))
-                    && !world.dirty_sections.contains(&key)
+                    && (world.dirty_sections.is_empty() || !world.dirty_sections.contains(&key))
                     && !streaming.is_meshing(key)
-                    && !pending_uploads.iter().any(|(pending, _)| *pending == key);
+                    && (pending_uploads.is_empty()
+                        || !pending_uploads.iter().any(|(pending, _)| *pending == key));
                 self.sections.insert(index, (key, current));
                 current
             }
@@ -335,6 +339,7 @@ pub(super) struct CullKey {
 
 type QueryBoundsKey = ([u64; 3], [u64; 3]);
 
+#[inline]
 fn query_bounds_key(key: &CullKey) -> QueryBoundsKey {
     (key.min, key.max)
 }
@@ -347,6 +352,7 @@ struct SnapshotKey {
 }
 
 impl SnapshotKey {
+    #[inline]
     fn same_layout(self, other: Self) -> bool {
         self.chunks_revision == other.chunks_revision && self.bottom_y == other.bottom_y
     }
@@ -369,6 +375,7 @@ struct OcclusionSnapshot {
 }
 
 impl OcclusionSnapshot {
+    #[inline]
     fn chunk(&self, key: ChunkKey) -> Option<&Weak<Chunk>> {
         self.chunks
             .binary_search_by_key(&key, |(key, _)| *key)
@@ -378,6 +385,12 @@ impl OcclusionSnapshot {
 
     fn refresh_chunks(&mut self, world: &World, bounds: ChunkBounds) {
         self.chunks.clear();
+        let expected = ((i64::from(bounds.max_x) - i64::from(bounds.min_x) + 1)
+            * (i64::from(bounds.max_z) - i64::from(bounds.min_z) + 1))
+            .clamp(0, world.chunks.len() as i64) as usize;
+        if self.chunks.capacity() < expected {
+            self.chunks.reserve(expected - self.chunks.capacity());
+        }
         for x in bounds.min_x..=bounds.max_x {
             for z in bounds.min_z..=bounds.max_z {
                 if let Some(chunk) = world.chunks.get(&(x, z)) {
@@ -396,6 +409,7 @@ impl OcclusionSnapshot {
         })
     }
 
+    #[inline]
     fn opaque(&self, pos: [i32; 3], last_chunk: &mut LastChunk) -> bool {
         let key = (pos[0] >> 4, pos[2] >> 4);
         let Some(chunk) = last_chunk.get(self, key) else {
@@ -419,6 +433,7 @@ impl LastChunk {
         self.slots = Default::default();
     }
 
+    #[inline]
     fn get(&mut self, snapshot: &OcclusionSnapshot, key: ChunkKey) -> Option<&Arc<Chunk>> {
         // Any 2x2 neighborhood of adjacent chunks has distinct (x & 1, z & 1)
         // parities. Keep all four around so rays crossing a border do not churn
@@ -463,6 +478,7 @@ impl OpacityGrid {
         }
     }
 
+    #[inline]
     fn opaque(
         &mut self,
         snapshot: &OcclusionSnapshot,
@@ -488,6 +504,7 @@ impl OpacityGrid {
     }
 }
 
+#[inline]
 fn bounds_have_clear_ray(
     camera: [f64; 3],
     min: [f64; 3],
@@ -496,7 +513,11 @@ fn bounds_have_clear_ray(
     last_chunk: &mut LastChunk,
     opacity_grid: &mut OpacityGrid,
 ) -> bool {
-    let center = std::array::from_fn(|axis| min[axis] + (max[axis] - min[axis]) * 0.5);
+    let center = [
+        min[0] + (max[0] - min[0]) * 0.5,
+        min[1] + (max[1] - min[1]) * 0.5,
+        min[2] + (max[2] - min[2]) * 0.5,
+    ];
     ray_reaches_without_opaque(center, camera, snapshot, last_chunk, opacity_grid)
 }
 
@@ -509,17 +530,31 @@ fn ray_reaches_without_opaque(
     last_chunk: &mut LastChunk,
     opacity_grid: &mut OpacityGrid,
 ) -> bool {
-    if from.into_iter().chain(to).any(|value| !value.is_finite()) {
+    if !from[0].is_finite()
+        || !from[1].is_finite()
+        || !from[2].is_finite()
+        || !to[0].is_finite()
+        || !to[1].is_finite()
+        || !to[2].is_finite()
+    {
         return true;
     }
-    let [Some(x), Some(y), Some(z)] = from.map(snapshot_cell) else {
+    let (Some(fx), Some(fy), Some(fz)) = (
+        snapshot_cell(from[0]),
+        snapshot_cell(from[1]),
+        snapshot_cell(from[2]),
+    ) else {
         return true;
     };
-    let mut cell = [x, y, z];
-    let [Some(x), Some(y), Some(z)] = to.map(snapshot_cell) else {
+    let mut cell = [fx, fy, fz];
+    let (Some(tx), Some(ty), Some(tz)) = (
+        snapshot_cell(to[0]),
+        snapshot_cell(to[1]),
+        snapshot_cell(to[2]),
+    ) else {
         return true;
     };
-    let target = [x, y, z];
+    let target = [tx, ty, tz];
     if opacity_grid.opaque(snapshot, cell, last_chunk) {
         return false;
     }
@@ -530,19 +565,22 @@ fn ray_reaches_without_opaque(
         return false;
     }
 
-    let delta: [f64; 3] = std::array::from_fn(|axis| to[axis] - from[axis]);
+    let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let mut step = [0_i32; 3];
     let mut t_max = [f64::INFINITY; 3];
     let mut t_delta = [f64::INFINITY; 3];
     for axis in 0..3 {
-        if delta[axis] > 0.0 {
+        let d = delta[axis];
+        if d > 0.0 {
+            let inv = 1.0 / d;
             step[axis] = 1;
-            t_max[axis] = (f64::from(cell[axis]) + 1.0 - from[axis]) / delta[axis];
-            t_delta[axis] = 1.0 / delta[axis];
-        } else if delta[axis] < 0.0 {
+            t_max[axis] = (f64::from(cell[axis]) + 1.0 - from[axis]) * inv;
+            t_delta[axis] = inv;
+        } else if d < 0.0 {
+            let inv = -1.0 / d;
             step[axis] = -1;
-            t_max[axis] = (from[axis] - f64::from(cell[axis])) / -delta[axis];
-            t_delta[axis] = -1.0 / delta[axis];
+            t_max[axis] = (from[axis] - f64::from(cell[axis])) * inv;
+            t_delta[axis] = inv;
         }
     }
 
@@ -734,6 +772,7 @@ pub(super) struct AsyncOcclusionCuller {
     snapshot_epoch: u64,
     opaque_states: Option<Arc<[bool]>>,
     queries: RefCell<Vec<CullKey>>,
+    priority_scratch: Vec<(u64, CullKey)>,
     query_results: Vec<CachedQueryResult>,
     cache_updates: Vec<CachedQueryResult>,
     cache_merge: Vec<CachedQueryResult>,
@@ -745,6 +784,7 @@ pub(super) struct AsyncOcclusionCuller {
     query_cache_stamp: Option<SnapshotKey>,
     query_cache_camera_cell: Option<[i32; 3]>,
     camera: [f64; 3],
+    camera_bits: [u64; 3],
     previous_camera_key: Option<[u64; 3]>,
     camera_stationary: bool,
     stamp: SnapshotKey,
@@ -813,6 +853,8 @@ impl AsyncOcclusionCuller {
         let thread = std::thread::Builder::new()
             .name("world-occlusion-culling".into())
             .spawn(move || {
+                // Keep background entity occlusion behind the render and server threads.
+                horizon_threads::behind_server();
                 let mut scratch = PlaneWorkerScratch::default();
                 while let Ok(job) = plane_rx.recv() {
                     if result_tx
@@ -827,6 +869,7 @@ impl AsyncOcclusionCuller {
         let ray_thread = std::thread::Builder::new()
             .name("entity-ray-cull".into())
             .spawn(move || {
+                horizon_threads::behind_server();
                 let mut scratch = RayWorkerScratch::default();
                 while let Ok(mut job) = job_rx.recv() {
                     filter_rays(&mut job, &worker_generation, &mut scratch);
@@ -845,6 +888,7 @@ impl AsyncOcclusionCuller {
             snapshot_epoch: 0,
             opaque_states: None,
             queries: RefCell::new(Vec::new()),
+            priority_scratch: Vec::new(),
             query_results: Vec::new(),
             cache_updates: Vec::new(),
             cache_merge: Vec::new(),
@@ -858,6 +902,7 @@ impl AsyncOcclusionCuller {
             query_cache_stamp: None,
             query_cache_camera_cell: None,
             camera: [0.0; 3],
+            camera_bits: [0; 3],
             previous_camera_key: None,
             camera_stationary: true,
             stamp: SnapshotKey {
@@ -905,6 +950,7 @@ impl AsyncOcclusionCuller {
             stats.previous_chunks_revision = Some(self.stamp.chunks_revision);
         }
         let camera_key = self.camera.map(f64::to_bits);
+        self.camera_bits = camera_key;
         self.camera_stationary = self
             .previous_camera_key
             .is_none_or(|previous| previous == camera_key);
@@ -1034,21 +1080,43 @@ impl AsyncOcclusionCuller {
         self.query_bounds(min, max)
     }
 
+    #[inline]
     fn query_bounds(&self, min: [f64; 3], max: [f64; 3]) -> Option<CullKey> {
-        if (0..3)
-            .any(|axis| !min[axis].is_finite() || !max[axis].is_finite() || min[axis] > max[axis])
+        if !min[0].is_finite()
+            || !min[1].is_finite()
+            || !min[2].is_finite()
+            || !max[0].is_finite()
+            || !max[1].is_finite()
+            || !max[2].is_finite()
+            || min[0] > max[0]
+            || min[1] > max[1]
+            || min[2] > max[2]
         {
             return None;
         }
-        let min = min.map(|value| (value * QUERY_BOUNDS_SCALE).floor() / QUERY_BOUNDS_SCALE);
-        let max = max.map(|value| (value * QUERY_BOUNDS_SCALE).ceil() / QUERY_BOUNDS_SCALE);
-        if (0..3).any(|axis| !min[axis].is_finite() || !max[axis].is_finite()) {
+        let min = [
+            (min[0] * QUERY_BOUNDS_SCALE).floor() * INV_QUERY_BOUNDS_SCALE,
+            (min[1] * QUERY_BOUNDS_SCALE).floor() * INV_QUERY_BOUNDS_SCALE,
+            (min[2] * QUERY_BOUNDS_SCALE).floor() * INV_QUERY_BOUNDS_SCALE,
+        ];
+        let max = [
+            (max[0] * QUERY_BOUNDS_SCALE).ceil() * INV_QUERY_BOUNDS_SCALE,
+            (max[1] * QUERY_BOUNDS_SCALE).ceil() * INV_QUERY_BOUNDS_SCALE,
+            (max[2] * QUERY_BOUNDS_SCALE).ceil() * INV_QUERY_BOUNDS_SCALE,
+        ];
+        if !min[0].is_finite()
+            || !min[1].is_finite()
+            || !min[2].is_finite()
+            || !max[0].is_finite()
+            || !max[1].is_finite()
+            || !max[2].is_finite()
+        {
             return None;
         }
         Some(CullKey {
-            camera: self.camera.map(f64::to_bits),
-            min: min.map(f64::to_bits),
-            max: max.map(f64::to_bits),
+            camera: self.camera_bits,
+            min: [min[0].to_bits(), min[1].to_bits(), min[2].to_bits()],
+            max: [max[0].to_bits(), max[1].to_bits(), max[2].to_bits()],
         })
     }
 
@@ -1057,12 +1125,15 @@ impl AsyncOcclusionCuller {
         key: &CullKey,
         source: QuerySource,
     ) -> Option<(bool, Option<&OcclusionProof>)> {
-        let sample_lookup = {
-            let mut stats = self.stats.borrow_mut();
-            stats.result_lookup_calls = stats.result_lookup_calls.saturating_add(1);
-            self.measure_bounds_timing.get() && stats.result_lookup_calls.is_multiple_of(16)
+        let timing_start = if self.measure_bounds_timing.get() {
+            let calls = self.stats.borrow().result_lookup_calls.wrapping_add(1);
+            calls
+                .is_multiple_of(16)
+                .then(|| self.timing_start())
+                .flatten()
+        } else {
+            None
         };
-        let timing_start = sample_lookup.then(|| self.timing_start()).flatten();
         let entry = self
             .query_results
             .binary_search_by_key(&query_bounds_key(key), |entry| query_bounds_key(&entry.key))
@@ -1098,6 +1169,7 @@ impl AsyncOcclusionCuller {
             )
         });
         let mut stats = self.stats.borrow_mut();
+        stats.result_lookup_calls = stats.result_lookup_calls.saturating_add(1);
         match result.is_some() {
             true => stats.entity_cache_hits = stats.entity_cache_hits.saturating_add(1),
             false => stats.entity_cache_misses = stats.entity_cache_misses.saturating_add(1),
@@ -1133,7 +1205,7 @@ impl AsyncOcclusionCuller {
             None => {}
         }
         drop(stats);
-        if sample_lookup {
+        if timing_start.is_some() {
             self.record_timing(TimingPhase::ResultLookup, timing_start);
         }
         result
@@ -1412,14 +1484,21 @@ impl AsyncOcclusionCuller {
         if queries.is_empty() {
             return;
         }
-        // Sort by priority (with full key tie-breaker) in-place and coalesce duplicates
-        // in one pass before spending the worker's bounded lookup budget.
-        queries.sort_unstable_by(|a, b| {
-            query_priority(b)
-                .total_cmp(&query_priority(a))
-                .then_with(|| a.cmp(b))
-        });
-        queries.dedup();
+        // Coalesce duplicates first, then compute each unique query's priority
+        // once (O(N) instead of O(N log N) float divisions inside the sort).
+        if queries.len() > 1 {
+            queries.sort_unstable();
+            queries.dedup();
+            self.priority_scratch.clear();
+            self.priority_scratch.reserve(queries.len());
+            for &key in queries.iter() {
+                let prio = query_priority(&key) + 0.0;
+                self.priority_scratch.push((!prio.to_bits(), key));
+            }
+            self.priority_scratch.sort_unstable();
+            queries.clear();
+            queries.extend(self.priority_scratch.iter().map(|&(_, key)| key));
+        }
         let Some(bounds) = snapshot_bounds(self.camera, queries) else {
             queries.clear();
             return;
@@ -1660,17 +1739,19 @@ fn cache_miss_reason(
     CacheMissReason::KeyMismatch
 }
 
+#[inline]
 fn query_priority(key: &CullKey) -> f64 {
     let camera = key.camera.map(f64::from_bits);
     let min = key.min.map(f64::from_bits);
     let max = key.max.map(f64::from_bits);
-    let mut extent = 0.0_f64;
-    let mut distance_squared = 0.0_f64;
-    for axis in 0..3 {
-        let center = min[axis] + (max[axis] - min[axis]) * 0.5;
-        extent = extent.max(max[axis] - min[axis]);
-        distance_squared += (center - camera[axis]).powi(2);
-    }
+    let ex = max[0] - min[0];
+    let ey = max[1] - min[1];
+    let ez = max[2] - min[2];
+    let extent = 0.0_f64.max(ex).max(ey).max(ez);
+    let dx = (min[0] + ex * 0.5) - camera[0];
+    let dy = (min[1] + ey * 0.5) - camera[1];
+    let dz = (min[2] + ez * 0.5) - camera[2];
+    let distance_squared = dx * dx + dy * dy + dz * dz;
     if extent.is_finite() && distance_squared.is_finite() {
         extent * extent / distance_squared.max(0.01)
     } else {
@@ -1678,6 +1759,7 @@ fn query_priority(key: &CullKey) -> f64 {
     }
 }
 
+#[inline]
 fn camera_cell(camera: [f64; 3]) -> Option<[i32; 3]> {
     let [Some(x), Some(y), Some(z)] = camera.map(|value| {
         let cell = (value * CAMERA_SUBCELL_SCALE).floor();
@@ -1691,6 +1773,7 @@ fn camera_cell(camera: [f64; 3]) -> Option<[i32; 3]> {
 
 fn filter_rays(job: &mut CullJob, generation: &AtomicU64, scratch: &mut RayWorkerScratch) {
     let Some(first) = job.queries.first() else {
+        job.clear_visible.clear();
         job.rays_filtered = true;
         return;
     };
@@ -1745,104 +1828,115 @@ fn cull_job(
         hidden.reserve(job.queries.len() - hidden.capacity());
     }
     let mut visible = job.clear_visible;
-    visible.clear();
+    if !job.rays_filtered {
+        visible.clear();
+    }
     let mut deferred_entities = 0;
-    let mut cancelled = false;
-    for &key in &job.queries {
-        if generation.load(Ordering::Relaxed) != job.generation {
-            cancelled = true;
-            break;
-        }
-        scratch.covered.clear();
-        let min = key.min.map(f64::from_bits);
-        let max = key.max.map(f64::from_bits);
-        if !job.rays_filtered
-            && bounds_have_clear_ray(
-                camera,
-                min,
-                max,
-                &job.snapshot,
-                &mut scratch.last_chunk,
-                &mut scratch.opacity_grid,
-            )
-        {
-            visible.push(key);
-            continue;
-        }
-        if remaining == 0 {
-            deferred_entities += 1;
-            continue;
-        }
-        let remaining_before = remaining;
-        let is_hidden =
-            OcclusionCuller::occluded_with_budget(camera, &mut remaining, min, max, |pos| {
-                let opaque =
-                    scratch
-                        .opacity_grid
-                        .opaque(&job.snapshot, pos, &mut scratch.last_chunk);
-                if opaque {
-                    scratch.covered.push(pos);
-                }
-                opaque
-            });
-        if !is_hidden && remaining_before != 0 && remaining == 0 {
-            deferred_entities += 1;
-            continue;
-        }
-        if !is_hidden {
-            visible.push(key);
-            continue;
-        }
-        scratch.sections.clear();
-        let mut proof_chunks: Vec<(ChunkKey, Weak<Chunk>)> = Vec::new();
-        let mut last_section: Option<SectionKey> = None;
-        let mut last_chunk_key: Option<ChunkKey> = None;
-        let mut valid = true;
-        for &pos in &scratch.covered {
-            let chunk_key = (pos[0] >> 4, pos[2] >> 4);
-            let Some(y) = pos[1].checked_sub(job.stamp.bottom_y) else {
-                valid = false;
+    let mut cancelled = generation.load(Ordering::Relaxed) != job.generation;
+    if !cancelled {
+        for &key in &job.queries {
+            if generation.load(Ordering::Relaxed) != job.generation {
+                cancelled = true;
                 break;
-            };
-            let section = (chunk_key.0, y >> 4, chunk_key.1);
-            if last_section == Some(section) {
+            }
+            scratch.covered.clear();
+            let min = key.min.map(f64::from_bits);
+            let max = key.max.map(f64::from_bits);
+            if !job.rays_filtered
+                && bounds_have_clear_ray(
+                    camera,
+                    min,
+                    max,
+                    &job.snapshot,
+                    &mut scratch.last_chunk,
+                    &mut scratch.opacity_grid,
+                )
+            {
+                visible.push(key);
                 continue;
             }
-            last_section = Some(section);
-            scratch.sections.push(section);
-            if last_chunk_key == Some(chunk_key) {
+            if remaining == 0 {
+                deferred_entities += 1;
                 continue;
             }
-            last_chunk_key = Some(chunk_key);
-            if let Err(index) = proof_chunks.binary_search_by_key(&chunk_key, |(key, _)| *key) {
-                let Some(chunk) = job.snapshot.chunk(chunk_key) else {
+            let remaining_before = remaining;
+            let is_hidden =
+                OcclusionCuller::occluded_with_budget(camera, &mut remaining, min, max, |pos| {
+                    let opaque = scratch.opacity_grid.opaque(
+                        &job.snapshot,
+                        pos,
+                        &mut scratch.last_chunk,
+                    );
+                    if opaque {
+                        scratch.covered.push(pos);
+                    }
+                    opaque
+                });
+            if !is_hidden && remaining_before != 0 && remaining == 0 {
+                deferred_entities += 1;
+                continue;
+            }
+            if !is_hidden {
+                visible.push(key);
+                continue;
+            }
+            scratch.sections.clear();
+            let mut proof_chunks: Vec<(ChunkKey, Weak<Chunk>)> = Vec::new();
+            let mut last_section: Option<SectionKey> = None;
+            let mut last_chunk_key: Option<ChunkKey> = None;
+            let mut valid = true;
+            for &pos in &scratch.covered {
+                let chunk_key = (pos[0] >> 4, pos[2] >> 4);
+                let Some(y) = pos[1].checked_sub(job.stamp.bottom_y) else {
                     valid = false;
                     break;
                 };
-                if chunk.strong_count() == 0 {
-                    valid = false;
-                    break;
+                let section = (chunk_key.0, y >> 4, chunk_key.1);
+                if last_section == Some(section) {
+                    continue;
                 }
-                proof_chunks.insert(index, (chunk_key, chunk.clone()));
+                last_section = Some(section);
+                scratch.sections.push(section);
+                if last_chunk_key == Some(chunk_key) {
+                    continue;
+                }
+                last_chunk_key = Some(chunk_key);
+                if let Err(index) = proof_chunks.binary_search_by_key(&chunk_key, |(key, _)| *key) {
+                    let Some(chunk) = job.snapshot.chunk(chunk_key) else {
+                        valid = false;
+                        break;
+                    };
+                    if chunk.strong_count() == 0 {
+                        valid = false;
+                        break;
+                    }
+                    proof_chunks.insert(index, (chunk_key, chunk.clone()));
+                }
+            }
+            if valid {
+                if scratch.sections.len() > 1 {
+                    scratch.sections.sort_unstable();
+                    scratch.sections.dedup();
+                }
+                hidden.push((
+                    key,
+                    OcclusionProof {
+                        sections: scratch.sections.clone(),
+                        chunks: proof_chunks,
+                        validated_epoch: Cell::new(0),
+                    },
+                ));
+            } else {
+                visible.push(key);
             }
         }
-        if valid {
-            scratch.sections.sort_unstable();
-            scratch.sections.dedup();
-            hidden.push((
-                key,
-                OcclusionProof {
-                    sections: scratch.sections.clone(),
-                    chunks: proof_chunks,
-                    validated_epoch: Cell::new(0),
-                },
-            ));
-        } else {
-            visible.push(key);
-        }
     }
-    hidden.sort_unstable_by_key(|(key, _)| *key);
-    visible.sort_unstable();
+    if hidden.len() > 1 {
+        hidden.sort_unstable_by_key(|(key, _)| *key);
+    }
+    if visible.len() > 1 {
+        visible.sort_unstable();
+    }
     scratch.last_chunk.clear();
     let hidden_entities = hidden.len();
     let visible_entities = visible.len();
@@ -1862,6 +1956,7 @@ fn cull_job(
     }
 }
 
+#[inline]
 pub(super) fn opaque(facts: &StateFacts) -> bool {
     facts.render_shape == RenderShape::Model
         && facts.can_occlude
@@ -1875,12 +1970,14 @@ fn snapshot_bounds(camera: [f64; 3], queries: &[CullKey]) -> Option<ChunkBounds>
     let mut min_z = camera[2];
     let mut max_z = camera[2];
     for query in queries {
-        let min = query.min.map(f64::from_bits);
-        let max = query.max.map(f64::from_bits);
-        min_x = min_x.min(min[0]);
-        max_x = max_x.max(max[0]);
-        min_z = min_z.min(min[2]);
-        max_z = max_z.max(max[2]);
+        let min_qx = f64::from_bits(query.min[0]);
+        let max_qx = f64::from_bits(query.max[0]);
+        let min_qz = f64::from_bits(query.min[2]);
+        let max_qz = f64::from_bits(query.max[2]);
+        min_x = min_x.min(min_qx);
+        max_x = max_x.max(max_qx);
+        min_z = min_z.min(min_qz);
+        max_z = max_z.max(max_qz);
     }
     // Culler::occluded expands projected cells by EPSILON. One block of slack
     // also covers the camera's first cell when it lies exactly on a boundary.
@@ -1901,6 +1998,7 @@ fn snapshot_bounds(camera: [f64; 3], queries: &[CullKey]) -> Option<ChunkBounds>
     })
 }
 
+#[inline]
 fn snapshot_cell(value: f64) -> Option<i32> {
     let cell = value.floor();
     (cell.is_finite() && cell >= f64::from(i32::MIN) && cell <= f64::from(i32::MAX))
@@ -1970,10 +2068,11 @@ pub(super) struct SyncOccluder<'a> {
     pending_uploads: &'a [((i32, i32, i32), SectionMesh)],
     bottom_y: i32,
     chunk_slots: [Option<(ChunkKey, Option<&'a Chunk>)>; 4],
-    section_slots: [Option<(SectionKey, bool)>; 4],
+    section_slots: [Option<(SectionKey, bool)>; 8],
 }
 
 impl<'a> SyncOccluder<'a> {
+    #[inline]
     pub(super) fn new(
         world: &'a World,
         facts: &'a BlockFacts,
@@ -1989,12 +2088,15 @@ impl<'a> SyncOccluder<'a> {
             pending_uploads,
             bottom_y: world.bottom_y(),
             chunk_slots: [None; 4],
-            section_slots: [None; 4],
+            section_slots: [None; 8],
         }
     }
 
     #[inline]
     pub(super) fn ready(&mut self, pos: [i32; 3]) -> bool {
+        let Some(renderer) = self.renderer else {
+            return false;
+        };
         let chunk_key = (pos[0] >> 4, pos[2] >> 4);
         let chunk_index = (((chunk_key.0 as usize) & 1) << 1) | ((chunk_key.1 as usize) & 1);
         let chunk = match self.chunk_slots[chunk_index] {
@@ -2016,14 +2118,16 @@ impl<'a> SyncOccluder<'a> {
             return false;
         };
         let section = (chunk_key.0, y >> 4, chunk_key.1);
-        let section_index = (chunk_index ^ (section.1 as usize)) & 3;
+        let section_index = (chunk_index | (((section.1 as usize) & 1) << 2)) & 7;
         match self.section_slots[section_index] {
             Some((key, ready)) if key == section => ready,
             _ => {
-                let ready = self.renderer.is_some_and(|r| r.has_section(section))
-                    && !self.world.dirty_sections.contains(&section)
+                let ready = renderer.has_section(section)
+                    && (self.world.dirty_sections.is_empty()
+                        || !self.world.dirty_sections.contains(&section))
                     && !self.streaming.is_meshing(section)
-                    && !self.pending_uploads.iter().any(|(key, _)| *key == section);
+                    && (self.pending_uploads.is_empty()
+                        || !self.pending_uploads.iter().any(|(key, _)| *key == section));
                 self.section_slots[section_index] = Some((section, ready));
                 ready
             }

@@ -32,12 +32,15 @@ pub trait ProcessorRandom {
     fn long(&mut self) -> i64;
 }
 impl<R: RandomSource> ProcessorRandom for R {
+    #[inline]
     fn float(&mut self) -> f32 {
         self.next_float()
     }
+    #[inline]
     fn int(&mut self, bound: i32) -> i32 {
         self.next_int_bound(bound).unwrap_or(0)
     }
+    #[inline]
     fn long(&mut self) -> i64 {
         self.next_long()
     }
@@ -165,7 +168,11 @@ impl PosRule {
                 axis,
             } => {
                 let dist = match axis {
-                    None => (0..3).map(|i| (world[i] - reference[i]).abs()).sum::<i32>(),
+                    None => {
+                        (world[0] - reference[0]).abs()
+                            + (world[1] - reference[1]).abs()
+                            + (world[2] - reference[2]).abs()
+                    }
                     Some(a) => ((world[a] - reference[a]) as f32).abs() as i32,
                 };
                 random.next_float()
@@ -187,6 +194,7 @@ impl PosRule {
     }
 }
 /// Mth.clampedLerp(min_chance, max_chance, Mth.inverseLerp(dist, min_dist, max_dist)).
+#[inline]
 fn clamped_chance(
     min_chance: f32,
     max_chance: f32,
@@ -240,6 +248,7 @@ impl Modifier {
 }
 impl Modifier {
     /// RuleBlockEntityModifier.apply: the block entity the output gets.
+    #[inline]
     fn apply(&self, nbt: Option<&Compound>, random: &mut impl ProcessorRandom) -> Option<Compound> {
         match self {
             Self::Passthrough => nbt.cloned(),
@@ -568,6 +577,7 @@ impl CountCap {
         })
     }
     /// Whether a counted block stays, counting it if so.
+    #[inline]
     fn keeps(&self, counted: &mut u32, roll: impl FnOnce() -> f32) -> bool {
         let keep = *counted < self.min || (*counted < self.max && roll() <= self.chance);
         *counted += u32::from(keep);
@@ -882,6 +892,7 @@ impl Processor {
             _ => return Err(DecodeError::Field("structure processor type")),
         })
     }
+    #[inline]
     fn evaluates_entire_piece(&self) -> bool {
         matches!(self, Self::Capped { .. })
     }
@@ -968,6 +979,7 @@ impl<'a> PlaceSettings<'a> {
             counted: 0,
         }
     }
+    #[inline]
     pub fn with_processors(mut self, list: &'a ProcessorList) -> Self {
         self.processors.extend(list.0.iter());
         self
@@ -998,13 +1010,12 @@ fn with_properties_of(
     let default = registry.default_state(block)?;
     let mut state = registry.state(default)?.clone();
     for (key, value) in &registry.state(from)?.properties {
-        if let Some(own) = state.properties.get(key)
-            && own != value
-        {
-            let mut changed = state.clone();
-            changed.properties.insert(key.clone(), value.clone());
-            if registry.id(&changed).is_some() {
-                state = changed;
+        if state.properties.get(key).is_some_and(|own| own != value) {
+            let old = state.properties.insert(key.clone(), value.clone());
+            if registry.id(&state).is_none()
+                && let Some(old) = old
+            {
+                state.properties.insert(key.clone(), old);
             }
         }
     }
@@ -1012,6 +1023,7 @@ fn with_properties_of(
 }
 
 /// BlackstoneReplaceProcessor's block map.
+#[inline]
 fn blackstone(name: &str) -> Option<&'static str> {
     Some(match name.strip_prefix("minecraft:")? {
         "cobblestone" | "mossy_cobblestone" => "blackstone",
@@ -1112,8 +1124,9 @@ fn process_block<W: PlacementContext>(
             })
         }
         Processor::LavaSubmerged => {
-            let lava = name(world.block_state(info.pos)?) == "minecraft:lava";
-            if lava && !resources.transforms.full_block(info.state) {
+            if !resources.transforms.full_block(info.state)
+                && name(world.block_state(info.pos)?) == "minecraft:lava"
+            {
                 Some(BlockInfo {
                     state: registry.default_state("minecraft:lava").unwrap(),
                     ..info
@@ -1127,13 +1140,18 @@ fn process_block<W: PlacementContext>(
             let Some(target) = blackstone(name(info.state)) else {
                 return Ok(Some(info));
             };
-            let old = registry.state(info.state);
-            let properties: Vec<(&str, &str)> = ["facing", "half", "type"]
-                .into_iter()
-                .filter_map(|k| Some((k, old?.properties.get(k)?.as_str())))
-                .collect();
+            let mut properties = [("", ""); 3];
+            let mut n = 0;
+            if let Some(old) = registry.state(info.state) {
+                for k in ["facing", "half", "type"] {
+                    if let Some(v) = old.properties.get(k) {
+                        properties[n] = (k, v.as_str());
+                        n += 1;
+                    }
+                }
+            }
             Some(BlockInfo {
-                state: super::legacy::state(resources, target, &properties),
+                state: super::legacy::state(resources, target, &properties[..n]),
                 ..info
             })
         }
@@ -1307,7 +1325,7 @@ fn block_age(
     resources: &StructureResources,
 ) -> Option<BlockInfo> {
     let registry = resources.registry;
-    let state = registry.state(info.state)?.clone();
+    let state = registry.state(info.state)?;
     let default = |n: &str| registry.default_state(n).unwrap();
     let with_props = |n: &str| {
         let mut target = registry.state(default(n)).unwrap().clone();
@@ -1402,87 +1420,101 @@ fn process_infos<W: PlacementContext>(
         .processors
         .iter()
         .any(|p| p.evaluates_entire_piece());
-    let mut original = Vec::new();
-    let mut processed = Vec::new();
-    for info in template.palettes()[palette].blocks() {
-        let relative = StructureTemplate::transform(
-            info.pos,
-            settings.mirror,
-            settings.rotation,
-            settings.pivot,
-        );
-        let pos = std::array::from_fn(|i| relative[i] + position[i]);
-        if !whole && settings.bounding_box.is_some_and(|b| !b.is_inside(pos)) {
-            continue;
-        }
-        let mut current = Some(BlockInfo {
-            pos,
-            state: info.state,
-            nbt: info.nbt.clone(),
-        });
-        let processors = settings.processors.clone();
-        for processor in processors {
-            let Some(value) = current.take() else { break };
-            current = process_block(
-                processor, world, resources, position, reference, info.pos, value, settings,
-            )?;
-        }
-        if let Some(value) = current {
-            processed.push(value);
-            original.push(info.clone());
-        }
-    }
-    let processors = settings.processors.clone();
-    for processor in processors {
-        let Processor::Capped { delegate, limit } = processor else {
-            continue;
-        };
-        if limit.bounds()[1] == 0 || processed.is_empty() || original.len() != processed.len() {
-            continue;
-        }
-        let seed = world.world_seed()?;
-        let mut random = LegacyRandom::new(seed).fork_positional().at(BlockPos::new(
-            position[0],
-            position[1],
-            position[2],
-        ));
-        let max = limit
-            .sample(&mut random)
-            .unwrap_or(0)
-            .min(processed.len() as i32);
-        if max < 1 {
-            continue;
-        }
-        let mut indices: Vec<usize> = (0..processed.len()).collect();
-        for i in (2..=indices.len()).rev() {
-            let swap = random.next_int_bound(i as i32).unwrap_or(0) as usize;
-            indices.swap(i - 1, swap);
-        }
-        let mut replaced = 0;
-        for index in indices {
-            if replaced >= max {
-                break;
+    let processors = std::mem::take(&mut settings.processors);
+    let result = (|| -> Result<Vec<BlockInfo>, PlacementQueryError> {
+        let mut original_pos = Vec::new();
+        let mut processed = Vec::new();
+        for info in template.palettes()[palette].blocks() {
+            let relative = StructureTemplate::transform(
+                info.pos,
+                settings.mirror,
+                settings.rotation,
+                settings.pivot,
+            );
+            let pos = [
+                relative[0] + position[0],
+                relative[1] + position[1],
+                relative[2] + position[2],
+            ];
+            if !whole && settings.bounding_box.is_some_and(|b| !b.is_inside(pos)) {
+                continue;
             }
-            let before = processed[index].clone();
-            let altered = process_block(
-                delegate,
-                world,
-                resources,
-                position,
-                reference,
-                original[index].pos,
-                before.clone(),
-                settings,
-            )?;
-            if let Some(altered) = altered
-                && altered != before
-            {
-                replaced += 1;
-                processed[index] = altered;
+            let mut current = Some(BlockInfo {
+                pos,
+                state: info.state,
+                nbt: info.nbt.clone(),
+            });
+            for processor in &processors {
+                let Some(value) = current.take() else { break };
+                current = process_block(
+                    processor, world, resources, position, reference, info.pos, value, settings,
+                )?;
+            }
+            if let Some(value) = current {
+                processed.push(value);
+                if whole {
+                    original_pos.push(info.pos);
+                }
             }
         }
-    }
-    Ok(processed)
+        if whole {
+            for processor in &processors {
+                let Processor::Capped { delegate, limit } = processor else {
+                    continue;
+                };
+                if limit.bounds()[1] == 0
+                    || processed.is_empty()
+                    || original_pos.len() != processed.len()
+                {
+                    continue;
+                }
+                let seed = world.world_seed()?;
+                let mut random = LegacyRandom::new(seed).fork_positional().at(BlockPos::new(
+                    position[0],
+                    position[1],
+                    position[2],
+                ));
+                let max = limit
+                    .sample(&mut random)
+                    .unwrap_or(0)
+                    .min(processed.len() as i32);
+                if max < 1 {
+                    continue;
+                }
+                let mut indices: Vec<usize> = (0..processed.len()).collect();
+                for i in (2..=indices.len()).rev() {
+                    let swap = random.next_int_bound(i as i32).unwrap_or(0) as usize;
+                    indices.swap(i - 1, swap);
+                }
+                let mut replaced = 0;
+                for index in indices {
+                    if replaced >= max {
+                        break;
+                    }
+                    let before = processed[index].clone();
+                    let altered = process_block(
+                        delegate,
+                        world,
+                        resources,
+                        position,
+                        reference,
+                        original_pos[index],
+                        before.clone(),
+                        settings,
+                    )?;
+                    if let Some(altered) = altered
+                        && altered != before
+                    {
+                        replaced += 1;
+                        processed[index] = altered;
+                    }
+                }
+            }
+        }
+        Ok(processed)
+    })();
+    settings.processors = processors;
+    result
 }
 
 /// StructureTemplate.placeInWorld. Returns false for a template with no
@@ -1575,10 +1607,11 @@ pub fn place_in_world<W: FeatureWorld + PlacementContext>(
         }
     }
     let mut filled = true;
+    let mut remaining = Vec::new();
     while filled && !to_fill.is_empty() {
         filled = false;
-        let mut remaining = Vec::new();
-        for pos in std::mem::take(&mut to_fill) {
+        remaining.clear();
+        for &pos in &to_fill {
             let mut fluid = world.fluid_state(pos)?;
             for d in [[0, 1, 0], [0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]] {
                 if fluid.is_source() {
@@ -1600,7 +1633,7 @@ pub fn place_in_world<W: FeatureWorld + PlacementContext>(
                 _ => remaining.push(pos),
             }
         }
-        to_fill = remaining;
+        std::mem::swap(&mut to_fill, &mut remaining);
     }
     if !settings.known_shape && !placed.is_empty() {
         update_shape_at_edge(world, &placed, flags)?;
@@ -1663,7 +1696,7 @@ fn place_entities<W: PlacementContext>(
                 a
             }
         };
-        if let Some(Tag::List(rot)) = nbt.get(&"Rotation".into()).cloned()
+        if let Some(Tag::List(mut rot)) = nbt.get(&"Rotation".into()).cloned()
             && let Some(Tag::Float(bits)) = rot.first()
         {
             let yaw = wrap(f32::from_bits(*bits));
@@ -1678,7 +1711,6 @@ fn place_entities<W: PlacementContext>(
                 Mirror::LeftRight => 180.0 - yaw,
                 Mirror::None => yaw,
             };
-            let mut rot = rot.clone();
             rot[0] = Tag::Float((rotated + mirrored - yaw).to_bits());
             nbt.insert("Rotation".into(), Tag::List(rot));
         }
@@ -1694,6 +1726,7 @@ fn place_entities<W: PlacementContext>(
     Ok(())
 }
 /// A 3D data value (2 north, 3 south, 4 west, 5 east) mirrored then rotated.
+#[inline]
 fn turn_facing(f: i8, mirror: Mirror, rotation: Rotation) -> i8 {
     if !(2..=5).contains(&f) {
         return f;
@@ -1734,13 +1767,25 @@ fn update_shape_at_edge<W: PlacementContext>(
             max[i] = max[i].max(p[i]);
         }
     }
-    let size: [i32; 3] = std::array::from_fn(|i| max[i] - min[i] + 1);
+    let size = [
+        max[0] - min[0] + 1,
+        max[1] - min[1] + 1,
+        max[2] - min[2] + 1,
+    ];
     let index = |[x, y, z]: [i32; 3]| ((x * size[1] + y) * size[2] + z) as usize;
-    let mut bits = vec![false; size.iter().map(|v| *v as usize).product()];
+    let mut bits = vec![false; size[0] as usize * size[1] as usize * size[2] as usize];
     for p in placed {
-        bits[index(std::array::from_fn(|i| p[i] - min[i]))] = true;
+        bits[index([p[0] - min[0], p[1] - min[1], p[2] - min[2]])] = true;
     }
-    let full = |p: [i32; 3]| (0..3).all(|i| (0..size[i]).contains(&p[i])) && bits[index(p)];
+    let full = |p: [i32; 3]| {
+        p[0] >= 0
+            && p[0] < size[0]
+            && p[1] >= 0
+            && p[1] < size[1]
+            && p[2] >= 0
+            && p[2] < size[2]
+            && bits[index(p)]
+    };
     type Map = fn(i32, i32, i32) -> [i32; 3];
     let passes: [(Direction, Direction, i32, i32, i32, Map); 3] = [
         (

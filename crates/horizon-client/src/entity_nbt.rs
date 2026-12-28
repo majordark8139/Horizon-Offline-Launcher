@@ -33,26 +33,33 @@ pub fn conversion_tags(raw: Option<&Tag>) -> Option<Tag> {
     (!tags.is_empty()).then(|| Tag::compound([("Tags", Tag::List(tags.clone()))]))
 }
 
+#[inline]
 fn string(s: &str) -> Tag {
     Tag::String(s.into())
 }
 /// Entity type ID (`id`).
+#[inline]
 pub fn kind(tag: &Tag) -> Option<String> {
     horizon_client_core::identifier::normalize_id(&text(tag.get("id"))?)
 }
+#[inline]
 pub fn position(tag: &Tag) -> Option<Vec3> {
     read_doubles::<3>(tag.get("Pos")).map(|p| Vec3::new(p[0], p[1], p[2]))
 }
+#[inline]
 pub fn uuid(tag: &Tag) -> Option<[i32; 4]> {
     uuid_from_tag(tag.get("UUID"))
 }
+#[inline]
 pub fn motion(tag: &Tag) -> Vec3 {
     read_doubles::<3>(tag.get("Motion")).map_or(Vec3::ZERO, |m| Vec3::new(m[0], m[1], m[2]))
 }
+#[inline]
 pub fn rotation(tag: &Tag) -> [f32; 2] {
     read_doubles::<2>(tag.get("Rotation")).map_or([0.0; 2], |r| [r[0] as f32, r[1] as f32])
 }
 /// `NumericTag.byteValue`'s nonzero test for entity NBT, defaulting to false.
+#[inline]
 pub fn flag(tag: &Tag, key: &str) -> bool {
     // NBT floats floor before int narrowing; the final byte keeps the low bits.
     tag.get(key)
@@ -141,6 +148,7 @@ pub fn fill_common_defaults(tag: &mut Tag) {
 }
 
 /// The mobs that save `Age` and `AgeLocked`.
+#[inline]
 fn saves_age(s: crate::mobs::Species) -> bool {
     use crate::mobs::{Species, finalize::ageable, species::can_be_a_baby};
     s == Species::Tadpole || (ageable(s) && can_be_a_baby(s))
@@ -190,6 +198,7 @@ fn is_animal(id: &str) -> bool {
 /// The `NeutralMob`s whose anger is `Extra::anger`: they write and read
 /// `anger_end_time` and `angry_at`. The bee keeps its own anger, and a
 /// piglin's is a brain memory, not `NeutralMob`'s.
+#[inline]
 fn persistent_anger(s: crate::mobs::Species) -> bool {
     use crate::mobs::Species as S;
     matches!(
@@ -422,6 +431,7 @@ fn profile_from_nbt(tag: &Tag) -> Option<horizon_protocol::entity_data::Profile>
 /// `ConversionTracker.addAdditionalSaveData`: vanilla's conversion time, -1
 /// while the mob is not converting. `counter2` is that time plus one while it
 /// converts and 0 when it does not (see `mobs/undead.rs`).
+#[inline]
 fn conversion_time(m: &Mob) -> i32 {
     if m.extra.counter2 > 0 {
         m.extra.counter2 - 1
@@ -463,6 +473,7 @@ pub fn state_from_nbt(registry: &BlockRegistry, tag: &Tag) -> Option<BlockStateI
         .or_else(|| registry.default_state(&state.name))
 }
 /// `BlockState.isAir`: air, cave air and void air.
+#[inline]
 fn is_air(registry: &BlockRegistry, state: BlockStateId) -> bool {
     registry.state(state).is_some_and(|s| {
         matches!(
@@ -610,8 +621,8 @@ pub fn mob_to_nbt(
         map.remove(&"CustomNameVisible".into());
     }
     // A styled name from the save stays unless the name changed.
-    if custom_name(&tag) != m.custom_name
-        && let Some(name) = &m.custom_name
+    if let Some(name) = &m.custom_name
+        && custom_name(&tag).as_deref() != Some(name.as_str())
     {
         put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
     }
@@ -964,22 +975,18 @@ pub fn mob_to_nbt(
             ];
             // AttributeMap.pack writes the instances that exist: the ones the
             // entity was loaded with, or all three randomized by finalizeSpawn.
-            let attributes = match map.get(&"attributes".into()) {
-                Some(Tag::List(list)) => list
-                    .iter()
-                    .map(|a| {
-                        let id = text(a.get("id"));
-                        let value = modelled.iter().find(|(m, _)| Some(*m) == id.as_deref());
-                        match (a, value) {
-                            (Tag::Compound(c), Some((_, v))) => {
-                                let mut c = c.clone();
-                                c.insert("base".into(), Tag::Double(v.to_bits()));
-                                Tag::Compound(c)
-                            }
-                            _ => a.clone(),
+            let attributes = match map.remove(&"attributes".into()) {
+                Some(Tag::List(mut list)) => {
+                    for a in &mut list {
+                        if let Tag::Compound(c) = a
+                            && let Some(id) = text(c.get(&"id".into()))
+                            && let Some((_, v)) = modelled.iter().find(|(m, _)| *m == id.as_str())
+                        {
+                            c.insert("base".into(), Tag::Double(v.to_bits()));
                         }
-                    })
-                    .collect(),
+                    }
+                    list
+                }
                 _ => modelled
                     .iter()
                     .map(|(id, v)| {
@@ -990,8 +997,8 @@ pub fn mob_to_nbt(
             map.insert("attributes".into(), Tag::List(attributes));
         }
         "minecraft:pig" | "minecraft:strider" => {
-            let mut equipment = match map.get(&"equipment".into()) {
-                Some(Tag::Compound(c)) => c.clone(),
+            let mut equipment = match map.remove(&"equipment".into()) {
+                Some(Tag::Compound(c)) => c,
                 _ => Compound::new(),
             };
             if let Some(saddle) = m.saddle_item() {
@@ -1030,10 +1037,14 @@ pub fn mob_to_nbt(
             map.insert("VillagerData".into(), villager_data(m));
             // A loaded villager with VillagerData is finalized.
             map.insert("VillagerDataFinalized".into(), Tag::Byte(1));
-            let t = m.extra.trade.as_deref().cloned().unwrap_or_default();
-            map.insert("Xp".into(), Tag::Int(t.xp));
-            map.insert("LastRestock".into(), Tag::Long(t.last_restock));
-            map.insert("RestocksToday".into(), Tag::Int(t.restocks_today));
+            let (xp, last_restock, restocks_today) = m
+                .extra
+                .trade
+                .as_deref()
+                .map_or((0, 0, 0), |t| (t.xp, t.last_restock, t.restocks_today));
+            map.insert("Xp".into(), Tag::Int(xp));
+            map.insert("LastRestock".into(), Tag::Long(last_restock));
+            map.insert("RestocksToday".into(), Tag::Int(restocks_today));
             put_offers(map, m);
             put_memories(map, m);
             crate::mobs::villager::write_nbt(m, map);
@@ -1366,27 +1377,33 @@ pub fn mob_to_nbt(
     use crate::mobs::finalize::Attr;
     // Every other living entity's first tick makes the movement_speed instance
     // (LivingEntity.removeFrost reads it through getAttribute).
+    const SPEED_ONLY: &[Attr] = &[Attr::MovementSpeed];
+    const RABBIT_ATTRS: &[Attr] = &[Attr::MovementSpeed, Attr::AttackDamage];
     let made = if species == crate::mobs::Species::Rabbit {
-        vec![Attr::MovementSpeed, Attr::AttackDamage]
+        RABBIT_ATTRS
     } else {
-        vec![Attr::MovementSpeed]
+        SPEED_ONLY
     };
-    for attr in made {
+    for &attr in made {
         let base = crate::mobs::finalize::base_value(m, attr);
-        let mut list = match map.get(&"attributes".into()) {
-            Some(Tag::List(l)) => l.clone(),
-            _ => Vec::new(),
-        };
         let attr_id = format!("minecraft:{}", attr.name());
-        if !list
-            .iter()
-            .any(|t| text(t.get("id")).as_deref() == Some(attr_id.as_str()))
-        {
-            list.push(Tag::compound([
-                ("id", string(&attr_id)),
-                ("base", Tag::Double(base.to_bits())),
-            ]));
-            map.insert("attributes".into(), Tag::List(list));
+        let exists = matches!(
+            map.get(&"attributes".into()),
+            Some(Tag::List(l))
+                if l.iter().any(|t| text(t.get("id")).as_deref() == Some(attr_id.as_str()))
+        );
+        if exists {
+            continue;
+        }
+        let entry = Tag::compound([
+            ("id", string(&attr_id)),
+            ("base", Tag::Double(base.to_bits())),
+        ]);
+        match map.get_mut(&"attributes".into()) {
+            Some(Tag::List(l)) => l.push(entry),
+            _ => {
+                map.insert("attributes".into(), Tag::List(vec![entry]));
+            }
         }
     }
     // Mob.addAdditionalSaveData: the chances that are not the default.
@@ -1412,8 +1429,8 @@ pub fn mob_to_nbt(
     crate::mobs::riders::write_nbt(m, map);
     // LivingEntity equipment: what the mob holds now.
     if !crate::mobs::equine::is_equine(m.species()) {
-        let mut equipment = match map.get(&"equipment".into()) {
-            Some(Tag::Compound(c)) => c.clone(),
+        let mut equipment = match map.remove(&"equipment".into()) {
+            Some(Tag::Compound(c)) => c,
             _ => horizon_world::nbt::Compound::new(),
         };
         for (index, (slot, item)) in [
@@ -1535,8 +1552,8 @@ pub fn mob_to_nbt(
 /// finalizeSpawn set, over the saved list.
 fn put_attributes(map: &mut Compound, m: &Mob, a: &crate::mobs::finalize::Attributes) {
     use crate::mobs::finalize::{self, Attr, Op};
-    let mut list = match map.get(&"attributes".into()) {
-        Some(Tag::List(l)) => l.clone(),
+    let mut list = match map.remove(&"attributes".into()) {
+        Some(Tag::List(l)) => l,
         _ => Vec::new(),
     };
     for attr in Attr::ALL {
@@ -1584,8 +1601,11 @@ pub fn put_brain(map: &mut Compound, m: &Mob, dimension: &str) {
     if m.extra.memories.is_empty() {
         return;
     }
-    let mut memories = match map.get(&"Brain".into()).and_then(|b| b.get("memories")) {
-        Some(Tag::Compound(c)) => c.clone(),
+    let mut memories = match map.remove(&"Brain".into()) {
+        Some(Tag::Compound(mut brain)) => match brain.remove(&"memories".into()) {
+            Some(Tag::Compound(c)) => c,
+            _ => Compound::new(),
+        },
         _ => Compound::new(),
     };
     for &(name, value, ttl) in &m.extra.memories {
@@ -2508,6 +2528,7 @@ fn item_entity_to_nbt_saved(e: &ItemEntity, uuid: [i32; 4], raw: Option<&Tag>, i
 }
 /// `PrimedTnt.readAdditionalSaveData`: `explosion_power`, 4 by default and
 /// clamped to 0..128.
+#[inline]
 pub fn tnt_power(tag: &Tag) -> f32 {
     match tag.get("explosion_power") {
         Some(Tag::Float(bits)) => f32::from_bits(*bits).clamp(0.0, 128.0),
@@ -2555,6 +2576,7 @@ pub fn tnt_to_nbt(
     tag
 }
 /// `PrimedTnt.readAdditionalSaveData`: `EntityReference.read(input, "owner")`.
+#[inline]
 pub fn tnt_owner(tag: &Tag) -> Option<[i32; 4]> {
     uuid_from_tag(tag.get("owner"))
 }
@@ -2973,6 +2995,7 @@ pub fn throwable_kind(id: &str) -> Option<ProjectileKind> {
 
 /// Whether its chunk saves it: the kinds `arrow_to_nbt`, `fireball_to_nbt`
 /// and [`throwable_to_nbt`] write.
+#[inline]
 pub fn saved_with_chunk(p: &Projectile) -> bool {
     // No wildcard: a kind added to `ProjectileKind` must say here whether its
     // chunk saves it (`Entity.shouldBeSaved` is true for every projectile in
@@ -3155,11 +3178,13 @@ pub fn spit_or_bullet_to_nbt(
 
 /// `ShulkerBullet.readAdditionalSaveData`'s `Target`: the UUID of the entity
 /// the bullet homes on, which vanilla keeps even while that entity is away.
+#[inline]
 pub fn bullet_target(tag: &Tag) -> Option<[i32; 4]> {
     uuid_from_tag(tag.get("Target"))
 }
 
 /// `Projectile`'s `Owner`.
+#[inline]
 pub fn owner_uuid(tag: &Tag) -> Option<[i32; 4]> {
     uuid_from_tag(tag.get("Owner"))
 }
@@ -3405,6 +3430,7 @@ pub fn falling_block_from_nbt(tag: &Tag) -> Option<(Tag, Vec3, Vec3, i32, f64)> 
 }
 
 /// `NoGravity` and `DropItem` (true when absent) of a saved falling block.
+#[inline]
 pub fn falling_block_flags(tag: &Tag) -> (bool, bool) {
     (
         flag(tag, "NoGravity"),
@@ -3786,6 +3812,7 @@ pub fn vehicle_to_nbt(
     }
     .tag(raw)
 }
+#[inline]
 pub fn boat_from_nbt(tag: &Tag) -> Option<(Vec3, Vec3, f32)> {
     Some((position(tag)?, motion(tag), rotation(tag)[0]))
 }

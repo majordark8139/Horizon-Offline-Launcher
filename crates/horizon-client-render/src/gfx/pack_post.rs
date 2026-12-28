@@ -17,6 +17,8 @@
 
 use std::collections::HashMap;
 
+use crate::fast_hash::FxHashMap;
+
 use glam::{DMat4, DVec3};
 use horizon_shaders::{Format, Group, Kind, Post, SHADOW_COLORS};
 
@@ -152,6 +154,7 @@ enum SamplerKind {
 }
 
 impl SamplerKind {
+    #[inline]
     fn of(source: Source, filtering: bool) -> Self {
         match source {
             Source::Color(_) | Source::ShadowColor(_) | Source::Dummy if !filtering => {
@@ -182,6 +185,7 @@ impl SamplerKind {
         }
     }
 
+    #[inline]
     fn binding_type(self) -> wgpu::SamplerBindingType {
         match self {
             Self::Linear | Self::Repeat | Self::Atlas | Self::Buffer => {
@@ -196,8 +200,8 @@ impl SamplerKind {
 /// Points every sampler object of `module` at the slot `slot` gives its binding, so that
 /// samplers sharing a slot become one variable (two variables may not share a binding).
 fn share_samplers(module: &mut naga::Module, slot: &HashMap<u32, u32>) {
-    let mut first = HashMap::new();
-    let mut same = HashMap::new();
+    let mut first = FxHashMap::default();
+    let mut same = FxHashMap::default();
     for (h, g) in module.global_variables.iter_mut() {
         let Some(b) = g.binding.as_mut() else {
             continue;
@@ -258,6 +262,7 @@ struct Entities {
 
 impl Entities {
     /// Whether a gbuffers program draws some of them (else only the shadow pass does).
+    #[inline]
     fn drawn(&self) -> bool {
         self.passes.iter().any(Option::is_some)
     }
@@ -277,6 +282,7 @@ enum Image {
 }
 
 impl Image {
+    #[inline]
     fn buffer(self) -> Option<usize> {
         match self {
             Image::Color(b) => Some(b),
@@ -434,9 +440,9 @@ struct Pass {
     ids: bool,
     /// Bind groups by the sides read (bits 0–15), the buffers whose mip chain is current (bits
     /// 16–31) and the shadowcolor sides read (bits 32–33).
-    groups: HashMap<u64, wgpu::BindGroup>,
+    groups: FxHashMap<u64, wgpu::BindGroup>,
     /// The same for End portal draws, with `end_portal.png` bound as the atlas.
-    portal_groups: HashMap<u64, wgpu::BindGroup>,
+    portal_groups: FxHashMap<u64, wgpu::BindGroup>,
     /// (binding, target) of each image: for a buffer, the side its sampler reads.
     images: Vec<(u32, Image)>,
     /// Binds the pack's storage buffers in set 4.
@@ -471,6 +477,7 @@ impl Pass {
         }
     }
 
+    #[inline]
     fn render(&self) -> &wgpu::RenderPipeline {
         match &self.pipeline {
             Pipeline::Render(p) => p.get().expect("compiled with its pack"),
@@ -593,6 +600,7 @@ pub struct PackPost {
     setup_pending: bool,
     pub notes: Vec<String>,
     passes: Vec<Pass>,
+    has_final: bool,
     /// Shadow cache for temporal reprojection.
     shadow_cache: ShadowCache,
     /// What draws terrain (`gbuffers_terrain` or its fallback), between `prepare` and `deferred`;
@@ -658,13 +666,13 @@ pub struct PackPost {
     /// Buffers whose mip chain matches their first level, this frame.
     mips_valid: u16,
     /// The downsampling pipeline of each format with mipmaps.
-    down: HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    down: FxHashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     /// The per-draw uniforms of gbuffers programs.
     draws: DrawUniforms,
     /// Set 3 of flat terrain (`mc_Entity`'s table, then the sprites' places) and its bind group
     /// for each arena page, with the page buffer it was made for.
     block_ids: Option<(wgpu::BindGroupLayout, wgpu::Buffer, wgpu::Buffer)>,
-    page_groups: HashMap<u32, (wgpu::Buffer, wgpu::BindGroup)>,
+    page_groups: FxHashMap<u32, (wgpu::Buffer, wgpu::BindGroup)>,
     gui_size: [u32; 2],
     /// GPU time of each pass, while the renderer asks for it (`pack_timing.rs`).
     pub timing: Option<super::pack_timing::PassTiming>,
@@ -1100,6 +1108,7 @@ fn blend_state(b: horizon_shaders::Blend) -> wgpu::BlendState {
 }
 
 /// A buffer whose texels are floats (normalized or not), not integers.
+#[inline]
 fn holds_floats(format: wgpu::TextureFormat) -> bool {
     matches!(
         format.sample_type(None, None),
@@ -1126,6 +1135,7 @@ fn attachment_bytes(bytes: u32, format: wgpu::TextureFormat) -> u32 {
 /// The viewport of `scale.<program>` (scale, offset x, offset y) on buffers of `size`, in whole
 /// pixels, at least one and inside them. Buffer rows are GL's, so the offsets count from GL's
 /// bottom-left corner as they are.
+#[inline]
 fn viewport(size: [u32; 2], [scale, x, y]: [f32; 3]) -> [f32; 4] {
     let [w, h] = size.map(|n| n as f32);
     let (x, y) = ((x * w).floor().min(w - 1.0), (y * h).floor().min(h - 1.0));
@@ -1137,6 +1147,7 @@ fn viewport(size: [u32; 2], [scale, x, y]: [f32; 3]) -> [f32; 4] {
     ]
 }
 
+#[inline]
 fn attach(
     view: &wgpu::TextureView,
     ops: wgpu::Operations<wgpu::Color>,
@@ -1160,6 +1171,7 @@ pub(super) enum TerrainList {
 }
 
 impl TerrainList {
+    #[inline]
     fn translucent(self) -> bool {
         matches!(self, Self::Translucent | Self::ShadowTranslucent)
     }
@@ -1498,7 +1510,7 @@ fn bindings(
         },
     )];
     let mut samplers = Vec::new();
-    let (mut kinds, mut slots) = (HashMap::new(), HashMap::new());
+    let (mut kinds, mut slots) = (FxHashMap::default(), HashMap::new());
     let mut reads = 0u16;
     let mut shadow_reads = 0u16;
     let watershadow = interface.samplers.iter().any(|s| s.name == "watershadow");
@@ -2180,8 +2192,8 @@ fn build_pass(
         atlas: geometry.and_then(|g| g.atlas.clone()),
         material_maps: geometry.is_some_and(|g| g.material_maps),
         ids: geometry.is_some_and(|g| g.ids.is_some()),
-        groups: HashMap::new(),
-        portal_groups: HashMap::new(),
+        groups: FxHashMap::default(),
+        portal_groups: FxHashMap::default(),
         copies: (image_buffers(&images)
             | if p.group == Group::Translucent {
                 written
@@ -2320,8 +2332,8 @@ fn build_compute(
         atlas: None,
         material_maps: false,
         ids: false,
-        groups: HashMap::new(),
-        portal_groups: HashMap::new(),
+        groups: FxHashMap::default(),
+        portal_groups: FxHashMap::default(),
         buffers: !interface.buffers.is_empty(),
         images,
         compute: Vec::new(),
@@ -2351,6 +2363,7 @@ impl Refused {
     }
     /// Whether the build was cancelled (another pack or dimension asked for): not the pack's
     /// fault, so nothing to report to the player.
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.reason == Self::CANCELLED
     }
@@ -2894,6 +2907,7 @@ impl PackPost {
         // The screen gets colortex0 through `final`, or else through Horizon's copy, which reads
         // floats: an integer colortex0 (`RGBA32UI`...) with no `final` left to draw can't reach
         // it (#9165).
+        let has_final = passes.iter().any(|p| p.group == Group::Final);
         let shows = passes
             .iter()
             .any(|p| p.group == Group::Final && matches!(p.pipeline, Pipeline::Render(_)));
@@ -3227,7 +3241,7 @@ impl PackPost {
                 asked & !mipped
             ));
         }
-        let mut down = HashMap::new();
+        let mut down = FxHashMap::default();
         for b in (0..BUFFERS).filter(|b| mipped & 1 << b != 0) {
             down.entry(formats[b]).or_insert_with(|| {
                 helper(
@@ -3256,6 +3270,7 @@ impl PackPost {
             notes,
             setup_pending: true,
             passes,
+            has_final,
             terrain,
             terrain_cutout,
             water,
@@ -3289,7 +3304,7 @@ impl PackPost {
             down,
             draws,
             block_ids,
-            page_groups: HashMap::new(),
+            page_groups: FxHashMap::default(),
             gui_size: world.gui_size,
             timing: None,
             center_depth: None,
@@ -3572,10 +3587,11 @@ impl PackPost {
             | u64::from(current) << 16
             | u64::from(shadow_main & pass.shadow_reads) << 32;
         let group = pass.groups.entry(key).or_insert_with(|| {
-            let mut entries = vec![wgpu::BindGroupEntry {
+            let mut entries = Vec::with_capacity(1 + pass.samplers.len() * 2 + pass.images.len());
+            entries.push(wgpu::BindGroupEntry {
                 binding: 0,
                 resource: pass.ubo.as_entire_binding(),
-            }];
+            });
             for s in &pass.samplers {
                 let shadow_color = |i: usize, side: usize| {
                     shadow.and_then(|t| t.color[i].as_ref()).map(|c| &c[side])
@@ -3797,7 +3813,8 @@ impl PackPost {
             _ => (super::pack_shadow::load(), [load; SHADOW_COLORS]),
         };
         let shadow = self.shadow_targets.as_ref().filter(|_| pass.group.shadow());
-        let mut attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = Vec::new();
+        let mut attachments: smallvec::SmallVec<[Option<wgpu::RenderPassColorAttachment>; 8]> =
+            smallvec::SmallVec::new();
         for &(location, buffer) in &pass.writes {
             let l = location as usize;
             if attachments.len() <= l {
@@ -3845,6 +3862,7 @@ impl PackPost {
     }
 
     /// The pass that draws `list`, or the cutout part of the solid list.
+    #[inline]
     fn terrain_slot(&mut self, list: TerrainList, cutout: bool) -> &mut Option<Pass> {
         match list {
             TerrainList::Solid if cutout => &mut self.terrain_cutout,
@@ -3998,26 +4016,25 @@ impl PackPost {
             let Some(pass) = pass.as_mut().filter(|_| entities.late[program] == late) else {
                 continue;
             };
-            let mut draws = geometry
-                .draws
-                .iter()
-                .filter(|d| d.pack && d.program == program)
-                .peekable();
-            if draws.peek().is_none() {
+            let (mut any, mut any_portal) = (false, false);
+            for d in &geometry.draws {
+                if d.pack && d.program == program {
+                    any = true;
+                    if d.portal {
+                        any_portal = true;
+                        break;
+                    }
+                }
+            }
+            if !any {
                 continue;
             }
+            let draws = geometry
+                .draws
+                .iter()
+                .filter(|d| d.pack && d.program == program);
             let group = self.bind(device, queue, encoder, pass, size);
-            let portal_group = self.portal_group(
-                device,
-                queue,
-                encoder,
-                pass,
-                size,
-                geometry
-                    .draws
-                    .iter()
-                    .any(|d| d.pack && d.program == program && d.portal),
-            );
+            let portal_group = self.portal_group(device, queue, encoder, pass, size, any_portal);
             {
                 let mut rp = self.begin(encoder, pass);
                 rp.set_pipeline(pass.render());
@@ -4107,21 +4124,22 @@ impl PackPost {
             let Some(pass) = pass else {
                 continue;
             };
-            let mut draws = (geometry.draws.iter())
-                .filter(|d| d.shadow && d.program == program)
-                .peekable();
-            if draws.peek().is_none() {
+            let (mut any, mut any_portal) = (false, false);
+            for d in &geometry.draws {
+                if d.shadow && d.program == program {
+                    any = true;
+                    if d.portal {
+                        any_portal = true;
+                        break;
+                    }
+                }
+            }
+            if !any {
                 continue;
             }
+            let draws = (geometry.draws.iter()).filter(|d| d.shadow && d.program == program);
             let group = self.bind(device, queue, encoder, pass, size);
-            let portal_group = self.portal_group(
-                device,
-                queue,
-                encoder,
-                pass,
-                size,
-                (geometry.draws.iter()).any(|d| d.shadow && d.program == program && d.portal),
-            );
+            let portal_group = self.portal_group(device, queue, encoder, pass, size, any_portal);
             let mut on_portal = false;
             let mut rp = self.begin(encoder, pass);
             rp.set_pipeline(pass.render());
@@ -4197,12 +4215,14 @@ impl PackPost {
 
     /// Every stage a posable subject can use must have a compiled fallback.
     /// Special models, player and eye/tagged layers retain their CPU paths.
+    #[inline]
     pub fn skins_entities(&self) -> bool {
         self.entities
             .as_ref()
             .is_some_and(|e| e.passes[..3].iter().all(Option::is_some))
     }
 
+    #[inline]
     pub fn skin_target(&self) -> Option<&wgpu::Buffer> {
         self.entities.as_ref().map(|e| e.geometry.skin_target())
     }
@@ -4231,6 +4251,7 @@ impl PackPost {
     }
 
     /// Whether the pack draws entities or block entities itself.
+    #[inline]
     pub fn has_entities(&self) -> bool {
         self.entities.is_some()
     }
@@ -4330,6 +4351,7 @@ impl PackPost {
     }
 
     /// Whether the pack draws the first-person hand itself.
+    #[inline]
     pub fn has_hand(&self) -> bool {
         self.hand.is_some()
     }
@@ -4407,6 +4429,7 @@ impl PackPost {
     }
 
     /// Whether the pack draws the block outline itself.
+    #[inline]
     pub fn has_lines(&self) -> bool {
         self.lines.is_some()
     }
@@ -4417,6 +4440,7 @@ impl PackPost {
     }
 
     /// Whether the pack draws the clouds itself (or hides them).
+    #[inline]
     pub fn has_clouds(&self) -> bool {
         self.hides_clouds
     }
@@ -4540,6 +4564,7 @@ impl PackPost {
     }
 
     /// Whether the pack draws rain and snow itself.
+    #[inline]
     pub fn has_weather(&self) -> bool {
         self.weather.is_some()
     }
@@ -4558,11 +4583,13 @@ impl PackPost {
         let Some(mips) = &targets.mips[b] else { return };
         let side = &mips[usize::from(self.main & 1 << b != 0)];
         // Timed as one pass per buffer (its first level), so the pass timer shows the chains.
-        let label = format!("mipmaps colortex{b}");
+        let label = self.timing.is_some().then(|| format!("mipmaps colortex{b}"));
         let mut first = true;
         for (attachment, group) in &side.levels {
             let timestamp_writes = if std::mem::take(&mut first) {
-                self.timing.as_mut().and_then(|t| t.writes(&label))
+                self.timing
+                    .as_mut()
+                    .and_then(|t| t.writes(label.as_deref()?))
             } else {
                 None
             };
@@ -4590,9 +4617,10 @@ impl PackPost {
             return None;
         }
         let shadow = &self.uniforms.shadow;
+        let light = pack_uniforms::shadow_light(frame, shadow);
         Some(ShadowView {
-            cull: pack_uniforms::shadow_culling(frame, shadow),
-            light: pack_uniforms::shadow_light(frame, shadow),
+            cull: pack_uniforms::shadow_culling_at(light, frame.camera, shadow),
+            light,
             distance: (shadow.render_mul > 0.0).then_some(shadow.distance * shadow.render_mul),
             unculled: match self.shadow_culling {
                 horizon_shaders::ShadowCulling::On => None,
@@ -4608,6 +4636,7 @@ impl PackPost {
     /// Whether the buffers `pass` writes have different sizes at the current render size: then
     /// it is skipped, as one whose `size.buffer` sizes never meet is when the pack loads. Only
     /// a pass writing buffers sized relative to the render size and in pixels can.
+    #[inline]
     fn sizes_differ(&self, pass: &Pass) -> bool {
         let Some(targets) = &self.targets else {
             return false;
@@ -4618,11 +4647,13 @@ impl PackPost {
     }
 
     /// Whether the pack draws terrain itself, or has nothing draw it.
+    #[inline]
     pub fn has_terrain(&self) -> bool {
         self.terrain.is_some() || self.terrain_cutout.is_some() || self.terrain_undrawn
     }
 
     /// Whether the pack's shadow pass draws terrain (`shadow_view`).
+    #[inline]
     pub fn has_shadow(&self) -> bool {
         self.shadow_targets.is_some()
             && (self.shadow_terrain.is_some() || self.shadow_water.is_some())
@@ -4631,21 +4662,25 @@ impl PackPost {
     /// Whether the pack draws the sky (disc, sunset, stars, void) itself.
     /// What the world's background is when the pack draws the sky: colortex0's clear colour
     /// (`None`: the fog colour, its default).
+    #[inline]
     pub fn sky_clear(&self) -> Option<[f32; 4]> {
         self.sky_clear.filter(|_| self.has_sky())
     }
 
     /// Whether the pack has a sky program, drawing or not: vanilla's sky is then not drawn.
+    #[inline]
     pub fn has_sky(&self) -> bool {
         self.hides_sky
     }
 
     /// Whether the pack has the sun and moon's program, drawing or not.
+    #[inline]
     pub fn has_celestial(&self) -> bool {
         self.hides_celestial
     }
 
     /// Whether the pack draws translucent terrain itself.
+    #[inline]
     pub fn has_water(&self) -> bool {
         self.water.is_some() || self.water_undrawn
     }
@@ -4954,7 +4989,8 @@ impl PackPost {
             }
             let group = self.bind(device, queue, encoder, pass, size);
             let t = self.shadow_targets.as_ref().expect("shadow pass");
-            let mut attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = Vec::new();
+            let mut attachments: smallvec::SmallVec<[Option<wgpu::RenderPassColorAttachment>; 8]> =
+                smallvec::SmallVec::new();
             for &(location, buffer) in &pass.writes {
                 let l = location as usize;
                 if attachments.len() <= l {
@@ -5026,7 +5062,9 @@ impl PackPost {
             hf.hash(&mut hasher);
         }
         for color in &shadow.colors {
-            format!("{:?}", color.format).hash(&mut hasher);
+            color.format.channels.hash(&mut hasher);
+            color.format.bits.hash(&mut hasher);
+            std::mem::discriminant(&color.format.kind).hash(&mut hasher);
             color.clear.hash(&mut hasher);
             if let Some(cc) = color.clear_color {
                 for c in cc {
@@ -5111,7 +5149,7 @@ impl PackPost {
         self.resize(device, size);
         // A resolution scale leaves the picture smaller (or larger) than the window: the pack's
         // `final` draws it at the picture's size, and one copy takes it to the window (#9291).
-        let final_view = if size != window && self.passes.iter().any(|p| p.group == Group::Final) {
+        let final_view = if size != window && self.has_final {
             if self.final_target.as_ref().is_none_or(|t| t.size != size) {
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("Shader pack final"),
@@ -5277,7 +5315,8 @@ impl PackPost {
             .filter(|&b| self.clears[b].is_some() && self.doubled & 1 << b != 0)
             .filter(|&b| view(self.main, b, true).is_some())
             .map(|b| (b, true));
-        let mut by_size: Vec<([u32; 2], Vec<(usize, bool)>)> = Vec::new();
+        let mut by_size: smallvec::SmallVec<[([u32; 2], smallvec::SmallVec<[(usize, bool); 8]>); 4]> =
+            smallvec::SmallVec::new();
         for (b, alt) in self
             .other_clears
             .iter()
@@ -5295,11 +5334,11 @@ impl PackPost {
                         <= limits.max_color_attachment_bytes_per_sample
             }) {
                 Some((_, l)) => l.push((b, alt)),
-                None => by_size.push((at, vec![(b, alt)])),
+                None => by_size.push((at, smallvec::smallvec![(b, alt)])),
             }
         }
         for (_, chunk) in &by_size {
-            let attachments: Vec<_> = chunk
+            let attachments: smallvec::SmallVec<[_; 8]> = chunk
                 .iter()
                 .map(|&(b, alt)| attach(view(self.main, b, alt).expect("used buffer"), clear_op(b)))
                 .collect();
@@ -5344,11 +5383,12 @@ impl PackPost {
             } else {
                 overwrite
             };
-            let mut attachments = vec![if holds_floats(self.formats[0]) {
-                attach(view(self.main, 0, false).expect("colortex0"), world_ops)
-            } else {
-                None
-            }];
+            let mut attachments: smallvec::SmallVec<[Option<wgpu::RenderPassColorAttachment>; 8]> =
+                smallvec::smallvec![if holds_floats(self.formats[0]) {
+                    attach(view(self.main, 0, false).expect("colortex0"), world_ops)
+                } else {
+                    None
+                }];
             for &b in &self.blit_clears {
                 attachments.push(attach(
                     view(self.main, b, false).expect("used buffer"),
@@ -5456,7 +5496,8 @@ impl PackPost {
                     .as_ref()
                     .map(|t| &t[usize::from(self.main & 1 << i == 0)])
             };
-            let mut attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = Vec::new();
+            let mut attachments: smallvec::SmallVec<[Option<wgpu::RenderPassColorAttachment>; 8]> =
+                smallvec::SmallVec::new();
             // Vertex coverage and fragment discard can leave alternate pixels untouched.
             // The unused sink can still skip loading its old contents.
             let ops = if !pass.sink || pass.viewport.is_some() {

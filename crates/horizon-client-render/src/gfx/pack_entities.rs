@@ -192,14 +192,17 @@ pub fn cloud_inputs() -> horizon_shaders::GbuffersInputs {
 /// `entityColor` for a run whose first quad carries overlay code `overlay`: the hurt red or a
 /// white flash, its alpha how much of that colour shows over the entity (vanilla mixes the
 /// overlay texel's colour in by one minus the texel's alpha).
+#[inline]
 pub fn entity_color(overlay: u32) -> [f32; 4] {
-    let [r, g, b, a] = crate::overlay::HURT_TEXEL.map(|v| f32::from(v) / 255.0);
     let white = |u: u32| {
         let a = f32::from(crate::overlay::white_alpha(u)) / 255.0;
         [1.0, 1.0, 1.0, 1.0 - a]
     };
     match overlay {
-        1 | 8 => [r, g, b, 1.0 - a],
+        1 | 8 => {
+            let [r, g, b, a] = crate::overlay::HURT_TEXEL.map(|v| f32::from(v) / 255.0);
+            [r, g, b, 1.0 - a]
+        }
         5 => white(15),
         16..32 => white(overlay - crate::overlay::WHITE),
         _ => [0.0; 4],
@@ -237,6 +240,7 @@ pub struct Casters {
 
 impl Casters {
     /// Whether the shadow pass draws `span`'s run, of kind `program`.
+    #[inline]
     pub fn cast(&self, span: &EntitySpan, program: usize) -> bool {
         match program {
             ENTITY => self.entities && (!self.only_player || span.player),
@@ -267,6 +271,11 @@ pub(super) struct PackEntities {
     pub indices: wgpu::Buffer,
     quads: u32,
     scratch: Vec<Vertex>,
+    copied: Vec<(u32, u32, u32)>,
+    other: Vec<Vertex>,
+    portal_faces: Vec<Vertex>,
+    beam_faces: Vec<Vertex>,
+    without_fluids: Vec<Vertex>,
     uniforms: Vec<u8>,
     pub draws: Vec<Draw>,
 }
@@ -310,6 +319,11 @@ impl PackEntities {
             indices: quad_indices(device, 1024),
             quads: 1024,
             scratch: Vec::new(),
+            copied: Vec::new(),
+            other: Vec::new(),
+            portal_faces: Vec::new(),
+            beam_faces: Vec::new(),
+            without_fluids: Vec::new(),
             uniforms: Vec::new(),
             draws: Vec::new(),
         }
@@ -398,6 +412,7 @@ impl PackEntities {
     }
 
     /// The dynamic offset of draw slot `slot`.
+    #[inline]
     pub fn offset(&self, slot: u32) -> u32 {
         (u64::from(slot) * self.stride) as u32
     }
@@ -429,7 +444,7 @@ impl PackEntities {
         std::mem::swap(&mut self.vertices, &mut self.previous);
         std::mem::swap(&mut self.motion, &mut self.previous_motion);
         self.motion.clear();
-        let mut copied = Vec::new();
+        self.copied.clear();
         let posed = skin.map_or(0, |s| s.vertices);
         if let Some(skin) = skin {
             for (span, range, overlay) in skin_runs(skin) {
@@ -439,7 +454,10 @@ impl PackEntities {
                 if !pack && !casts {
                     continue;
                 }
-                self.push_draw(
+                Self::push_draw(
+                    &mut self.uniforms,
+                    &mut self.draws,
+                    self.stride,
                     span,
                     range.start,
                     range.len() as u32,
@@ -453,8 +471,7 @@ impl PackEntities {
         }
         let first = spans.first().map_or(entities.len(), |s| s.start as usize);
         extend_without_portals(rest, &entities[..first.min(entities.len())]);
-        let (mut other, mut portal_faces, mut beam_faces) = (Vec::new(), Vec::new(), Vec::new());
-        let mut without_fluids = Vec::new();
+        let stage_none = cached_stages().none;
         for (span, range) in runs(entities.len(), spans) {
             let run_start = range.start as u32;
             let whole = &entities[range];
@@ -465,17 +482,17 @@ impl PackEntities {
                 .chunks(4)
                 .any(|q| super::is_native_terrain(q[0].layer))
             {
-                without_fluids.clear();
+                self.without_fluids.clear();
                 for quad in whole.chunks(4) {
                     if super::is_native_terrain(quad[0].layer) {
                         if !span.hidden {
                             rest.extend_from_slice(quad);
                         }
                     } else {
-                        without_fluids.extend_from_slice(quad);
+                        self.without_fluids.extend_from_slice(quad);
                     }
                 }
-                &without_fluids
+                &self.without_fluids
             } else {
                 whole
             };
@@ -483,25 +500,26 @@ impl PackEntities {
             // gateway: its cube and its beam): each goes to its own program.
             // Beacon beams come in a run of their own, at stage NONE (game.rs: no stage of 5.4
             // is theirs), for gbuffers_beaconbeam.
-            let split = (program_of(&span) == Some(BLOCK) || span.stage == render_stage("NONE"))
+            let span_program = program_of(&span);
+            let split = (span_program == Some(BLOCK) || span.stage == stage_none)
                 && whole
                     .chunks(4)
                     .any(|q| matches!(q[0].layer & 0xffff, 6 | 9 | 10));
             let parts: [(&[Vertex], Part); 3] = if split {
-                other.clear();
-                portal_faces.clear();
-                beam_faces.clear();
+                self.other.clear();
+                self.portal_faces.clear();
+                self.beam_faces.clear();
                 for quad in whole.chunks(4) {
                     match quad[0].layer & 0xffff {
-                        9 | 10 => portal_faces.extend_from_slice(quad),
-                        6 => beam_faces.extend_from_slice(quad),
-                        _ => other.extend_from_slice(quad),
+                        9 | 10 => self.portal_faces.extend_from_slice(quad),
+                        6 => self.beam_faces.extend_from_slice(quad),
+                        _ => self.other.extend_from_slice(quad),
                     }
                 }
                 [
-                    (&other, Part::Plain),
-                    (&portal_faces, Part::Portal),
-                    (&beam_faces, Part::Beam),
+                    (&self.other, Part::Plain),
+                    (&self.portal_faces, Part::Portal),
+                    (&self.beam_faces, Part::Beam),
                 ]
             } else {
                 [(whole, Part::Plain), (&[], Part::Plain), (&[], Part::Plain)]
@@ -513,7 +531,7 @@ impl PackEntities {
                 let program = match part {
                     Part::Portal => Some(BLOCK),
                     Part::Beam => Some(BEAM),
-                    Part::Plain => program_of(&span).filter(|&p| {
+                    Part::Plain => span_program.filter(|&p| {
                         plain(run)
                             || (p == DESTROY && run.iter().all(|v| matches!(v.layer, 11 | 12)))
                     }),
@@ -535,7 +553,7 @@ impl PackEntities {
                 }
                 // A run copied whole: its vertices keep their order, for `at_velocity`.
                 if !split {
-                    copied.push((run_start, posed + start, run.len() as u32));
+                    self.copied.push((run_start, posed + start, run.len() as u32));
                 }
                 if program == DESTROY {
                     project_cracks(&mut self.scratch[start as usize..], crack.0, crack.1);
@@ -546,7 +564,10 @@ impl PackEntities {
                 let vertices = self.scratch.len() as u32 - start;
                 let overlay = self.scratch[start as usize].layer & 0xffff;
                 let portal = part == Part::Portal;
-                self.push_draw(
+                Self::push_draw(
+                    &mut self.uniforms,
+                    &mut self.draws,
+                    self.stride,
                     span,
                     posed + start,
                     vertices,
@@ -563,8 +584,13 @@ impl PackEntities {
         }
         let total = posed + self.scratch.len() as u32;
         let posed_marks = if skin.is_some() { motion.1 } else { &[] };
-        self.motion
-            .collect(motion.0, posed_marks, entities.len() as u32, posed, &copied);
+        self.motion.collect(
+            motion.0,
+            posed_marks,
+            entities.len() as u32,
+            posed,
+            &self.copied,
+        );
         self.index_scratch.clear();
         self.index_scratch.resize(total as usize, NO_PREVIOUS);
         self.motion
@@ -617,7 +643,9 @@ impl PackEntities {
 
     #[allow(clippy::too_many_arguments)]
     fn push_draw(
-        &mut self,
+        uniforms: &mut Vec<u8>,
+        draws: &mut Vec<Draw>,
+        stride: u64,
         span: EntitySpan,
         start: u32,
         vertices: u32,
@@ -631,7 +659,9 @@ impl PackEntities {
             BLOCK => (0, span.id),
             _ => (span.id, 0),
         };
-        let mut bytes = [0u8; SLOT as usize];
+        let base = uniforms.len();
+        uniforms.resize(base + stride as usize, 0);
+        let bytes = &mut uniforms[base..base + SLOT as usize];
         bytes[0..4].copy_from_slice(&(span.stage as i32).to_le_bytes());
         bytes[4..8].copy_from_slice(&entity_id.to_le_bytes());
         bytes[8..12].copy_from_slice(&block_id.to_le_bytes());
@@ -639,16 +669,13 @@ impl PackEntities {
         for (i, c) in entity_color(overlay & 0xffff).iter().enumerate() {
             bytes[16 + 4 * i..20 + 4 * i].copy_from_slice(&c.to_le_bytes());
         }
-        self.uniforms.extend_from_slice(&bytes);
-        self.uniforms
-            .resize(self.uniforms.len() + (self.stride - SLOT) as usize, 0);
-        self.draws.push(Draw {
+        draws.push(Draw {
             base: start,
             quads: vertices / 4,
             program,
             pack,
             shadow: casts,
-            slot: self.draws.len() as u32,
+            slot: draws.len() as u32,
             portal,
         });
     }
@@ -656,9 +683,11 @@ impl PackEntities {
 
 /// Two triangles for each of `quads` quads, from vertex 0.
 pub(super) fn quad_indices(device: &wgpu::Device, quads: u32) -> wgpu::Buffer {
-    let indices: Vec<u32> = (0..quads)
-        .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i))
-        .collect();
+    let mut indices = Vec::with_capacity(quads as usize * 6);
+    for q in 0..quads {
+        let b = q * 4;
+        indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+    }
     wgpu::util::DeviceExt::create_buffer_init(
         device,
         &wgpu::util::BufferInitDescriptor {
@@ -672,6 +701,7 @@ pub(super) fn quad_indices(device: &wgpu::Device, quads: u32) -> wgpu::Buffer {
 /// Whether a run holds only geometry a gbuffers program can draw from the shared atlas: no
 /// celestial body, cloud, beam, End portal, crack or energy swirl (overlay codes Horizon's entity
 /// shader draws in its own way; entity.wgsl).
+#[inline]
 fn plain(run: &[Vertex]) -> bool {
     run.iter()
         .step_by(4)
@@ -746,6 +776,13 @@ fn beam_segments(run: &[Vertex], out: &mut Vec<Vertex>) {
 /// were its own frame (misplaced where the pack renders at another size), so a portal the pack
 /// does not draw (its programs not there, or not yet) is better left out.
 fn extend_without_portals(rest: &mut Vec<Vertex>, run: &[Vertex]) {
+    if !run
+        .chunks(4)
+        .any(|quad| quad.iter().all(|v| matches!(v.layer & 0xffff, 6 | 9 | 10)))
+    {
+        rest.extend_from_slice(run);
+        return;
+    }
     for quad in run.chunks(4) {
         if !quad.iter().all(|v| matches!(v.layer & 0xffff, 6 | 9 | 10)) {
             rest.extend_from_slice(quad);
@@ -760,7 +797,7 @@ fn extend_without_portals(rest: &mut Vec<Vertex>, run: &[Vertex]) {
 fn as_portal_texture(run: &mut [Vertex]) {
     const CORNERS: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
     for (i, v) in run.iter_mut().enumerate() {
-        v.uv = CORNERS[i % 4];
+        v.uv = CORNERS[i & 3];
         v.layer = 0;
         v.color = 0xFFFF_FFFF;
         v.light = 0x0000_f0f0;
@@ -793,7 +830,7 @@ const NO_PREVIOUS: u32 = u32::MAX;
 #[derive(Default)]
 struct Motion {
     /// Entity id (`Frame::entity_motion`) → (first index in `indices`, posed count, CPU count).
-    entities: std::collections::HashMap<u64, (u32, u32, u32)>,
+    entities: crate::fast_hash::FxHashMap<u64, (u32, u32, u32)>,
     indices: Vec<u32>,
 }
 
@@ -815,13 +852,7 @@ impl Motion {
         posed_total: u32,
         copied: &[(u32, u32, u32)],
     ) {
-        let at = |e: u32| {
-            let i = copied.partition_point(|c| c.0 <= e);
-            match i.checked_sub(1).map(|i| copied[i]) {
-                Some((first, index, n)) if e < first + n => index + (e - first),
-                _ => NO_PREVIOUS,
-            }
-        };
+        self.entities.reserve(marks.len());
         for (i, &(cpu, id)) in marks.iter().enumerate() {
             if id == 0 {
                 continue;
@@ -834,8 +865,36 @@ impl Motion {
                 .unwrap_or(posed_total)
                 .clamp(posed, posed_total);
             let first = self.indices.len() as u32;
+            self.indices
+                .reserve((posed_end - posed + cpu_end - cpu) as usize);
             self.indices.extend(posed..posed_end);
-            self.indices.extend((cpu..cpu_end).map(at));
+            let mut ci = copied.partition_point(|c| c.0 <= cpu);
+            if ci > 0 {
+                ci -= 1;
+            }
+            let mut e = cpu;
+            while e < cpu_end {
+                while ci < copied.len() && copied[ci].0 + copied[ci].2 <= e {
+                    ci += 1;
+                }
+                if let Some(&(c_first, index, n)) = copied.get(ci) {
+                    if e < c_first {
+                        let gap_end = c_first.min(cpu_end);
+                        self.indices
+                            .resize(self.indices.len() + (gap_end - e) as usize, NO_PREVIOUS);
+                        e = gap_end;
+                    } else {
+                        let seg_end = (c_first + n).min(cpu_end);
+                        let base = index + (e - c_first);
+                        self.indices.extend(base..base + (seg_end - e));
+                        e = seg_end;
+                    }
+                } else {
+                    self.indices
+                        .resize(self.indices.len() + (cpu_end - e) as usize, NO_PREVIOUS);
+                    break;
+                }
+            }
             self.entities
                 .insert(id, (first, posed_end - posed, cpu_end - cpu));
         }
@@ -866,18 +925,40 @@ impl Motion {
     }
 }
 
+struct Stages {
+    entities: u32,
+    block_entities: u32,
+    particles: u32,
+    destroy: u32,
+    none: u32,
+}
+
+#[inline]
+fn cached_stages() -> &'static Stages {
+    static STAGES: std::sync::LazyLock<Stages> = std::sync::LazyLock::new(|| Stages {
+        entities: render_stage("ENTITIES"),
+        block_entities: render_stage("BLOCK_ENTITIES"),
+        particles: render_stage("PARTICLES"),
+        destroy: render_stage("DESTROY"),
+        none: render_stage("NONE"),
+    });
+    &STAGES
+}
+
+#[inline]
 pub fn program_of(span: &EntitySpan) -> Option<usize> {
-    Some(if span.stage == render_stage("ENTITIES") {
+    let st = cached_stages();
+    Some(if span.stage == st.entities {
         if span.translucent {
             TRANSLUCENT
         } else {
             ENTITY
         }
-    } else if span.stage == render_stage("BLOCK_ENTITIES") {
+    } else if span.stage == st.block_entities {
         BLOCK
-    } else if span.stage == render_stage("PARTICLES") {
+    } else if span.stage == st.particles {
         PARTICLE
-    } else if span.stage == render_stage("DESTROY") {
+    } else if span.stage == st.destroy {
         DESTROY
     } else {
         return None;
@@ -885,6 +966,7 @@ pub fn program_of(span: &EntitySpan) -> Option<usize> {
 }
 
 /// Each span with its vertex range: from its start to the next span's (or the end).
+#[inline]
 pub fn runs(
     len: usize,
     spans: &[EntitySpan],
@@ -1128,7 +1210,7 @@ mod crack_projection_tests {
 
 /// Intersects shader identities with overlay runs, without reading posed vertices back.
 fn skin_runs(skin: &super::entity_skin::SkinFrame) -> Vec<(EntitySpan, Range<u32>, u32)> {
-    let mut out: Vec<(EntitySpan, Range<u32>, u32)> = Vec::new();
+    let mut out: Vec<(EntitySpan, Range<u32>, u32)> = Vec::with_capacity(skin.jobs.len());
     let mut span_index = 0;
     for job in &skin.jobs {
         let mut at = job.dst;

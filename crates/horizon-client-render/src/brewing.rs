@@ -147,6 +147,7 @@ impl PotionIngredient {
             potions,
         }
     }
+    #[inline]
     pub fn test(&self, stack: &ItemStack) -> bool {
         self.items.contains(&*stack.item)
             && self
@@ -262,14 +263,17 @@ impl Brewing {
             inputs,
         }
     }
+    #[inline]
     pub fn find(&self, input: &ItemStack, reagent: &ItemStack) -> Option<&BrewingRecipe> {
         self.recipes
             .iter()
             .find(|r| r.input.test(input) && r.reagent.test(reagent))
     }
+    #[inline]
     pub fn is_reagent(&self, stack: &ItemStack) -> bool {
         self.reagents.contains(&*stack.item)
     }
+    #[inline]
     pub fn is_bottle(&self, stack: &ItemStack) -> bool {
         self.inputs.contains(&*stack.item)
     }
@@ -327,7 +331,7 @@ impl BrewingStand {
         let brewable = self.brewable(brewing);
         if self.brew_time > 0 {
             self.brew_time -= 1;
-            let same = self.items[3].as_ref().map(|s| s.item.clone()) == self.ingredient;
+            let same = self.items[3].as_ref().map(|s| &s.item) == self.ingredient.as_ref();
             if self.brew_time == 0 && brewable {
                 self.brew(brewing, items, &mut out);
             } else if !brewable || !same {
@@ -351,6 +355,7 @@ impl BrewingStand {
         }
         out
     }
+    #[inline]
     pub fn idle(&self) -> bool {
         let bottles = [
             self.items[0].is_some(),
@@ -363,26 +368,25 @@ impl BrewingStand {
             && self.last_bottles == Some(bottles)
     }
     fn brew(&mut self, brewing: &Brewing, items: &Items, out: &mut BrewTick) {
-        let Some(ingredient) = self.items[3].clone() else {
+        let (bottles, rest) = self.items.split_at_mut(3);
+        let Some(ingredient) = rest[0].as_mut() else {
             return;
         };
-        for slot in 0..3 {
-            if let Some(input) = &self.items[slot]
-                && let Some(r) = brewing.find(input, &ingredient)
+        for bottle in bottles {
+            if let Some(input) = bottle.as_ref()
+                && let Some(r) = brewing.find(input, ingredient)
             {
-                self.items[slot] = Some(r.output.clone());
+                *bottle = Some(r.output.clone());
             }
         }
         let remainder = items
             .get(&ingredient.item)
-            .and_then(|i| i.remainder.clone());
-        if let Some(i) = self.items[3].as_mut() {
-            i.count -= 1;
-            if i.count == 0 {
-                self.items[3] = remainder.map(|r| ItemStack::new(&r, 1));
-            } else if let Some(r) = remainder {
-                out.drops.push(ItemStack::new(&r, 1));
-            }
+            .and_then(|i| i.remainder.as_deref());
+        ingredient.count -= 1;
+        if ingredient.count == 0 {
+            rest[0] = remainder.map(|r| ItemStack::new(r, 1));
+        } else if let Some(r) = remainder {
+            out.drops.push(ItemStack::new(r, 1));
         }
         out.brewed = true;
     }

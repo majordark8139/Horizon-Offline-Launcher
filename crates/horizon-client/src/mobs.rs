@@ -127,6 +127,7 @@ pub struct Polygon {
     pub cull_back: bool,
 }
 impl Polygon {
+    #[inline]
     fn vertex_normal(&self, pose: ModelNormals) -> [i8; 4] {
         let n = pose.matrix * glam::Vec3::from_array(self.normal);
         let n = if pose.trusted {
@@ -154,6 +155,7 @@ struct ModelNormals {
 impl ModelNormals {
     // shortcut: infer the root normal pose from its geometry matrix; pass an explicit
     // root normal stack when root-transform rounding is ported as well.
+    #[inline]
     fn new(base: glam::Mat4) -> Self {
         let m = glam::Mat3::from_mat4(base);
         let lengths = glam::Vec3::new(m.x_axis.length(), m.y_axis.length(), m.z_axis.length());
@@ -168,10 +170,17 @@ impl ModelNormals {
             trusted: uniform,
         }
     }
+    #[inline]
     fn rotation(x: f32, y: f32, z: f32) -> glam::Mat3 {
+        if x == 0.0 && y == 0.0 && z == 0.0 {
+            return glam::Mat3::IDENTITY;
+        }
         // JOML derives cosine from the rounded sine, then retains quaternion length.
         // Assuming an exactly unit quaternion changes a packed normal by one byte.
         let sin_cos = |angle: f32| {
+            if angle == 0.0 {
+                return (0.0f32, 1.0f32);
+            }
             let angle = angle * 0.5;
             let sin = f64::from(angle).sin() as f32;
             let cos = (1.0 - sin * sin).sqrt();
@@ -214,29 +223,39 @@ impl ModelNormals {
             zz - yy - xx + ww,
         ])
     }
+    #[inline]
     fn part(mut self, pose: [f32; 9]) -> Self {
-        self.matrix *= Self::rotation(pose[3], pose[4], pose[5]);
-        let scale = glam::Vec3::new(pose[6], pose[7], pose[8]);
-        if scale.x.abs() == scale.y.abs() && scale.x.abs() == scale.z.abs() {
-            if scale.min_element() < 0.0 {
-                self.matrix *= glam::Mat3::from_diagonal(scale.signum());
+        if pose[3] != 0.0 || pose[4] != 0.0 || pose[5] != 0.0 {
+            self.matrix *= Self::rotation(pose[3], pose[4], pose[5]);
+        }
+        let (sx, sy, sz) = (pose[6], pose[7], pose[8]);
+        if sx != 1.0 || sy != 1.0 || sz != 1.0 {
+            let scale = glam::Vec3::new(sx, sy, sz);
+            if sx.abs() == sy.abs() && sx.abs() == sz.abs() {
+                if scale.min_element() < 0.0 {
+                    self.matrix *= glam::Mat3::from_diagonal(scale.signum());
+                }
+            } else {
+                self.matrix *= glam::Mat3::from_diagonal(scale.recip());
+                self.trusted = false;
             }
-        } else {
-            self.matrix *= glam::Mat3::from_diagonal(scale.recip());
-            self.trusted = false;
         }
         self
     }
+    #[inline]
     fn part_rotated(mut self, pose: [f32; 9], rotation: glam::Mat3) -> Self {
         self.matrix *= rotation;
-        let scale = glam::Vec3::new(pose[6], pose[7], pose[8]);
-        if scale.x.abs() == scale.y.abs() && scale.x.abs() == scale.z.abs() {
-            if scale.min_element() < 0.0 {
-                self.matrix *= glam::Mat3::from_diagonal(scale.signum());
+        let (sx, sy, sz) = (pose[6], pose[7], pose[8]);
+        if sx != 1.0 || sy != 1.0 || sz != 1.0 {
+            let scale = glam::Vec3::new(sx, sy, sz);
+            if sx.abs() == sy.abs() && sx.abs() == sz.abs() {
+                if scale.min_element() < 0.0 {
+                    self.matrix *= glam::Mat3::from_diagonal(scale.signum());
+                }
+            } else {
+                self.matrix *= glam::Mat3::from_diagonal(scale.recip());
+                self.trusted = false;
             }
-        } else {
-            self.matrix *= glam::Mat3::from_diagonal(scale.recip());
-            self.trusted = false;
         }
         self
     }
@@ -261,51 +280,46 @@ impl Part {
         }
     }
     fn parse(name: &str, v: &Value) -> Self {
-        let pose: Vec<f32> = v["pose"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
-            .collect();
         let mut p = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        for (i, x) in pose.iter().enumerate().take(9) {
-            p[i] = *x;
+        if let Some(pose) = v["pose"].as_array() {
+            for (dst, x) in p.iter_mut().zip(pose) {
+                *dst = x.as_f64().unwrap_or(0.0) as f32;
+            }
         }
+        let normals = v["normals"].as_array();
         let polygons: Vec<Polygon> = v["polygons"]
             .as_array()
             .into_iter()
             .flatten()
             .enumerate()
             .filter_map(|(index, poly)| {
-                let verts: Vec<[f32; 5]> = poly
-                    .as_array()?
-                    .iter()
-                    .map(|vx| {
-                        let a: Vec<f32> = vx
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
-                            .collect();
-                        [a[0], a[1], a[2], a[3], a[4]]
-                    })
-                    .collect();
-                (verts.len() == 4).then(|| Polygon {
-                    normal: v["normals"][index].as_array().map_or_else(
+                let arr = poly.as_array()?;
+                if arr.len() != 4 {
+                    return None;
+                }
+                let mut verts = [[0.0f32; 5]; 4];
+                for (dst, vx) in verts.iter_mut().zip(arr) {
+                    let a = vx.as_array()?;
+                    for i in 0..5 {
+                        dst[i] = a[i].as_f64().unwrap_or(0.0) as f32;
+                    }
+                }
+                let normal = normals
+                    .and_then(|ns| ns.get(index))
+                    .and_then(Value::as_array)
+                    .map_or_else(
                         || {
                             // shortcut: collapsed legacy faces have no recoverable normal; re-prepare resources.
-                            let p = verts
-                                .iter()
-                                .map(|v| glam::Vec3::new(v[0], v[1], v[2]))
-                                .collect::<Vec<_>>();
-                            (p[1] - p[0])
-                                .cross(p[2] - p[0])
-                                .normalize_or_zero()
-                                .to_array()
+                            let p0 = glam::Vec3::new(verts[0][0], verts[0][1], verts[0][2]);
+                            let p1 = glam::Vec3::new(verts[1][0], verts[1][1], verts[1][2]);
+                            let p2 = glam::Vec3::new(verts[2][0], verts[2][1], verts[2][2]);
+                            (p1 - p0).cross(p2 - p0).normalize_or_zero().to_array()
                         },
                         |n| std::array::from_fn(|i| n[i].as_f64().unwrap_or(0.0) as f32),
-                    ),
-                    vertices: [verts[0], verts[1], verts[2], verts[3]],
+                    );
+                Some(Polygon {
+                    normal,
+                    vertices: verts,
                     cull_back: false,
                 })
             })
@@ -557,6 +571,20 @@ impl MobTypes {
                 .collect(),
         );
         let mut out = HashMap::new();
+        let mut models_by_prefix: crate::fast_hash::FxHashMap<&str, Vec<(&String, &Value)>> =
+            crate::fast_hash::FxHashMap::default();
+        if let Some(all) = models
+            .as_ref()
+            .and_then(|models| models.value().as_object())
+        {
+            for (k, v) in all {
+                if let Some(rest) = k.strip_prefix("minecraft:")
+                    && let Some((prefix, _)) = rest.split_once('#')
+                {
+                    models_by_prefix.entry(prefix).or_default().push((k, v));
+                }
+            }
+        }
         // A content mod's living type (its row names a vanilla `template`) is
         // its template's mob under its own id: the template's model, sounds
         // and behaviour, with the attributes its row has.
@@ -572,6 +600,7 @@ impl MobTypes {
         let vanilla = species::ALL
             .iter()
             .map(|def| (format!("minecraft:{}", def.name), def));
+        let empty_tags: Arc<[String]> = Arc::from(Vec::new());
         for (id, def) in vanilla.chain(mod_types) {
             let t = &types[&id];
             if t.is_null() {
@@ -585,29 +614,49 @@ impl MobTypes {
                 continue;
             }
             let defaults = exact.get(&id).cloned().unwrap_or_default();
-            let attr = |k: &str| defaults.get(&format!("minecraft:{k}")).copied();
+            let attr = |k: &str| defaults.get(k).copied();
             let mut layers = crate::fast_hash::FxHashMap::default();
-            if let Some(all) = models
-                .as_ref()
-                .and_then(|models| models.value().as_object())
-            {
+            if !models_by_prefix.is_empty() {
                 for prefix in def.layer_prefixes() {
-                    let start = format!("minecraft:{prefix}#");
-                    for (k, v) in all.iter().filter(|(k, _)| k.starts_with(&start)) {
-                        let mut part = Part::parse("root", v);
-                        if culls_back_faces(k) {
-                            part.set_cull_back();
+                    if let Some(entries) = models_by_prefix.get(prefix) {
+                        for &(k, v) in entries {
+                            let mut part = Part::parse("root", v);
+                            if culls_back_faces(k) {
+                                part.set_cull_back();
+                            }
+                            layers.insert(
+                                k.trim_start_matches("minecraft:").to_owned(),
+                                Arc::new(part),
+                            );
                         }
-                        layers.insert(
-                            k.trim_start_matches("minecraft:").to_owned(),
-                            Arc::new(part),
-                        );
                     }
                 }
             }
             let category = t["category"].as_str().unwrap_or("creature").to_owned();
-            let speed = attr("movement_speed").unwrap_or(0.25);
+            let speed = attr("minecraft:movement_speed").unwrap_or(0.25);
+            let max_health = attr("minecraft:max_health").unwrap_or(10.0) as f32;
+            let flying_speed = attr("minecraft:flying_speed").unwrap_or(0.4);
+            let attack_damage = attr("minecraft:attack_damage").unwrap_or(0.0) as f32;
+            let attack_knockback = attr("minecraft:attack_knockback").unwrap_or(0.0);
+            let follow_range = attr("minecraft:follow_range").unwrap_or(16.0);
+            let step_height = attr("minecraft:step_height").unwrap_or(0.6);
+            let armor = attr("minecraft:armor").unwrap_or(0.0) as f32;
+            let armor_toughness = attr("minecraft:armor_toughness").unwrap_or(0.0) as f32;
+            let knockback_resistance = attr("minecraft:knockback_resistance").unwrap_or(0.0);
+            let jump_strength = attr("minecraft:jump_strength").unwrap_or(0.42);
+            let gravity = attr("minecraft:gravity").unwrap_or(0.08);
+            let safe_fall_distance = attr("minecraft:safe_fall_distance").unwrap_or(3.0);
+            let fall_damage_multiplier = attr("minecraft:fall_damage_multiplier").unwrap_or(1.0);
+            let water_efficiency = attr("minecraft:water_movement_efficiency").unwrap_or(0.0);
             let flags = def.flags(t["fire_immune"].as_bool().unwrap_or(false));
+            let food = match def.food_tag() {
+                Some(f_tag) => tag(f_tag),
+                None => empty_tags.clone(),
+            };
+            let tempt = match def.tempt_tag() {
+                Some(t_tag) => tag(t_tag),
+                None => food.clone(),
+            };
             out.insert(
                 id.clone(),
                 MobType {
@@ -616,22 +665,22 @@ impl MobTypes {
                     width: t["width"].as_f64().unwrap_or(0.6),
                     height: t["height"].as_f64().unwrap_or(1.8),
                     eye_height: t["eye_height"].as_f64().unwrap_or(1.6),
-                    max_health: attr("max_health").unwrap_or(10.0) as f32,
+                    max_health,
                     speed,
-                    flying_speed: attr("flying_speed").unwrap_or(0.4),
-                    attack_damage: attr("attack_damage").unwrap_or(0.0) as f32,
-                    attack_knockback: attr("attack_knockback").unwrap_or(0.0),
-                    follow_range: attr("follow_range").unwrap_or(16.0),
-                    step_height: attr("step_height").unwrap_or(0.6),
-                    armor: attr("armor").unwrap_or(0.0) as f32,
-                    armor_toughness: attr("armor_toughness").unwrap_or(0.0) as f32,
-                    knockback_resistance: attr("knockback_resistance").unwrap_or(0.0),
-                    jump_strength: attr("jump_strength").unwrap_or(0.42),
-                    attributes: Arc::new(defaults.clone()),
-                    gravity: attr("gravity").unwrap_or(0.08),
-                    safe_fall_distance: attr("safe_fall_distance").unwrap_or(3.0),
-                    fall_damage_multiplier: attr("fall_damage_multiplier").unwrap_or(1.0),
-                    water_efficiency: attr("water_movement_efficiency").unwrap_or(0.0),
+                    flying_speed,
+                    attack_damage,
+                    attack_knockback,
+                    follow_range,
+                    step_height,
+                    armor,
+                    armor_toughness,
+                    knockback_resistance,
+                    jump_strength,
+                    attributes: Arc::new(defaults),
+                    gravity,
+                    safe_fall_distance,
+                    fall_damage_multiplier,
+                    water_efficiency,
                     water_slowdown: def.water_slowdown(),
                     air_speed: def.air_speed(),
                     baby_scale: def.baby_scale(),
@@ -658,15 +707,8 @@ impl MobTypes {
                     anim: def.anim,
                     sounds: def.sounds,
                     step_sound: def.step_sound,
-                    food: def
-                        .food_tag()
-                        .map(tag)
-                        .unwrap_or_else(|| Arc::from(Vec::new())),
-                    tempt: def
-                        .tempt_tag()
-                        .or(def.food_tag())
-                        .map(tag)
-                        .unwrap_or_else(|| Arc::from(Vec::new())),
+                    food,
+                    tempt,
                     category,
                     id,
                 },
@@ -1408,11 +1450,12 @@ pub struct BoxReach {
     height: f64,
 }
 impl BoxReach {
+    #[inline]
     pub fn of(mobs: &[Mob]) -> Self {
         mobs.iter().fold(Self::default(), |r, m| {
             let (width, height, _) = m.dims();
             Self {
-                half_width: r.half_width.max(width / 2.0),
+                half_width: r.half_width.max(width * 0.5),
                 height: r.height.max(height),
             }
         })
@@ -2508,6 +2551,7 @@ pub struct Seen {
 impl Seen {
     /// Whether `canBeCollidedWith` can ever hold for this kind: the slots
     /// [`MobWorld::others_solid`] lists.
+    #[inline]
     pub fn may_block_mobs(&self) -> bool {
         matches!(self.species, Species::Shulker | Species::HappyGhast)
     }
@@ -2516,6 +2560,7 @@ impl Seen {
     /// (`Shulker`), or an adult happy ghast held still, or carrying someone
     /// when the mover is a happy ghast too (`HappyGhast`). Every other mob
     /// keeps `Entity`'s false.
+    #[inline]
     pub fn blocks_mob(&self, mover: Species) -> bool {
         match self.species {
             Species::Shulker => self.alive,
@@ -2528,8 +2573,9 @@ impl Seen {
         }
     }
     /// `LivingEntity.hasEffect`, by id without namespace.
+    #[inline]
     pub fn has_effect(&self, effect: &str) -> bool {
-        self.effects.contains(&effect)
+        !self.effects.is_empty() && self.effects.contains(&effect)
     }
 }
 impl Mob {
@@ -2557,6 +2603,17 @@ impl Mob {
     pub fn equipment_stacks(&self) -> [Option<crate::items::ItemStack>; 8] {
         use crate::items::ItemStack;
         let e = &self.extra;
+        if e.main_hand.is_none()
+            && e.off_hand.is_none()
+            && e.feet.is_none()
+            && e.legs.is_none()
+            && e.chest.is_none()
+            && e.head.is_none()
+            && e.body.is_none()
+            && !e.saddled
+        {
+            return Default::default();
+        }
         let wolf = self.species() == Species::Wolf;
         let slots = [
             (0usize, &e.main_hand, e.main_hand_stack()),
@@ -2593,8 +2650,9 @@ impl Mob {
             }));
         }
         if e.saddled {
-            out[7] = Some(e.saddle_stack.clone().unwrap_or(ItemStack {
-                item: Arc::from("minecraft:saddle"),
+            static SADDLE: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+            out[7] = Some(e.saddle_stack.clone().unwrap_or_else(|| ItemStack {
+                item: SADDLE.get_or_init(|| Arc::from("minecraft:saddle")).clone(),
                 count: 1,
                 damage: 0,
                 extra: None,
@@ -2612,6 +2670,7 @@ impl Mob {
     }
     /// Entity.isOnFire: fire-immune mobs never count as burning, even on the
     /// tick a sun or fire check set their timer before `base_tick` clears it.
+    #[inline]
     pub fn is_on_fire(&self) -> bool {
         !self.kind.flags.fire_immune && self.fire_ticks > 0
     }
@@ -2639,6 +2698,7 @@ impl Mob {
         self.fire_ticks = self.fire_ticks.min(0);
     }
     /// `Entity.isFullyFrozen`.
+    #[inline]
     pub fn is_fully_frozen(&self) -> bool {
         self.ticks_frozen >= crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE
     }
@@ -2649,19 +2709,32 @@ impl Mob {
     #[inline]
     pub fn seen(&self, player: Option<[i32; 4]>) -> Seen {
         let m = self;
-        let villager = m.species() == Species::Villager;
+        let species = m.species();
+        let villager = species == Species::Villager;
+        let bounds = m.bounds();
+        let hitbox = match m.extra.seat.filter(|s| m.extra.mount == Some(s.0)) {
+            Some((_, offset, _)) => {
+                let (lo, hi) = (bounds.min_position(), bounds.max_position());
+                let y = (m.position.y + offset).max(lo.y);
+                Aabb::new(Vec3::new(lo.x, y, lo.z), hi)
+            }
+            None => bounds,
+        };
+        let baby = m.is_baby();
+        let passenger = m.extra.mount.is_some();
+        let carrying = m.rider.is_some() || m.extra.rider.is_some();
         Seen {
             in_water: self.fluids.in_water,
             playing_dead: axolotl::is_playing_dead(self),
             last_damage: self.last_damage.map(|(d, _)| d),
             id: m.id,
-            species: m.species(),
+            species,
             position: m.position,
-            bounds: m.bounds(),
-            hitbox: m.hitbox(),
+            bounds,
+            hitbox,
             eye_y: m.eye_y(),
             alive: m.alive(),
-            baby: m.is_baby(),
+            baby,
             // A villager is "in love" when it is willing to breed (`canBreed`).
             in_love: if villager {
                 villager::can_breed(m)
@@ -2690,7 +2763,7 @@ impl Mob {
             hurt_by: m.ai.last_hurt_by.map(|w| (w, m.ai.last_hurt_by_time)),
             active_raid: raider::has_active_raid(m),
             opened_chest: m.extra.opened_chest,
-            passenger: m.extra.mount.is_some(),
+            passenger,
             vehicle: m.extra.mount,
             player_rep: match (villager, player) {
                 (true, Some(uuid)) => villager::ext(m).map_or(0, |e| e.gossips.reputation(uuid)),
@@ -2698,7 +2771,7 @@ impl Mob {
             },
             pushable: m.pushable(),
             sleeping: villager::sleeping(m)
-                || (m.species() == Species::Fox && fox::flag(m, fox::SLEEPING)),
+                || (species == Species::Fox && fox::flag(m, fox::SLEEPING)),
             cold_strider: strider::suffocating(m),
             category: m.category(),
             potential_job: villager_brain::potential_job_site(m),
@@ -2713,24 +2786,28 @@ impl Mob {
             ],
             sitting: m.extra.sitting,
             silent: m.silent,
-            lying: m.species() == Species::Cat && (m.extra.flag || m.extra.relax_one),
-            ridden: m.rider.is_some() || m.extra.rider.is_some() || m.extra.mount.is_some(),
+            lying: species == Species::Cat && (m.extra.flag || m.extra.relax_one),
+            ridden: carrying || passenger,
             is_vehicle: equine::is_vehicle(m),
-            still: m.species() == Species::HappyGhast && happy_ghast::on_still_timeout(m),
-            carrying: m.rider.is_some() || m.extra.rider.is_some(),
+            still: species == Species::HappyGhast && happy_ghast::on_still_timeout(m),
+            carrying,
             knockback_resistance: m.attrs.knockback_resistance,
-            effects: m
-                .extra
-                .effects
-                .iter()
-                .map(|e| e.0.trim_start_matches("minecraft:"))
-                .collect(),
-            hunted_recently: m.species() == Species::Piglin && m.extra.ints[0] > 0,
-            hurt_recently: m.species() == Species::Piglin && m.extra.piglin.hurt,
-            huntable: m.species() == Species::Hoglin && !m.is_baby() && !m.extra.cannot_be_hunted,
+            effects: if m.extra.effects.is_empty() {
+                Vec::new()
+            } else {
+                m.extra
+                    .effects
+                    .iter()
+                    .map(|e| e.0.trim_start_matches("minecraft:"))
+                    .collect()
+            },
+            hunted_recently: species == Species::Piglin && m.extra.ints[0] > 0,
+            hurt_recently: species == Species::Piglin && m.extra.piglin.hurt,
+            huntable: species == Species::Hoglin && !baby && !m.extra.cannot_be_hunted,
         }
     }
     /// `EntityType.getCategory`'s name.
+    #[inline]
     pub fn category(&self) -> &'static str {
         match self.kind.category.as_str() {
             "monster" => "monster",
@@ -2757,6 +2834,9 @@ pub fn mob_can_use_portal(m: &Mob) -> bool {
     m.alive() && m.species() != Species::Wither && creaking::can_use_portal(m)
 }
 pub fn take_mob_pushes(events: &mut Vec<MobEvent>, from: usize, pending: &mut PendingPushes) {
+    if from >= events.len() {
+        return;
+    }
     // One pass: a crowd's tick holds a push per neighbour, and removing each
     // in place would shift the rest every time.
     let mut kept = from;
@@ -2768,7 +2848,9 @@ pub fn take_mob_pushes(events: &mut Vec<MobEvent>, from: usize, pending: &mut Pe
         {
             pending.push(id, Vec3::new(velocity[0], velocity[1], velocity[2]));
         } else {
-            events.swap(kept, i);
+            if kept != i {
+                events.swap(kept, i);
+            }
             kept += 1;
         }
     }
@@ -2789,6 +2871,9 @@ impl PendingPushes {
             self.list.push((id, v));
             return;
         }
+        if self.by_mob.is_empty() {
+            self.by_mob.reserve(Self::LIST_MAX);
+        }
         // Older pushes first, so each mob's stay in order.
         for (id, v) in self.list.drain(..) {
             self.by_mob.entry(id).or_default().push(v);
@@ -2799,8 +2884,9 @@ impl PendingPushes {
 /// `ServerLevel.sendBlockUpdated`: for each write that changed a block's collision
 /// shape, a mob whose path runs near it re-paths (`PathNavigation.shouldRecomputePath`).
 /// The writes whose shape changed are found once per tick ([`collision_changes`]).
+#[inline]
 pub fn blocks_changed(m: &mut Mob, changed: &[[i32; 3]]) {
-    if m.ai.nav.is_done() {
+    if changed.is_empty() || m.ai.nav.is_done() {
         return;
     }
     for &at in changed {
@@ -2813,9 +2899,15 @@ pub fn blocks_changed(m: &mut Mob, changed: &[[i32; 3]]) {
 /// The writes of `writes` that changed the block's collision shape, in order:
 /// `sendBlockUpdated` compares the two shapes once per write, not per mob.
 pub fn collision_changes(w: &MobWorld, writes: &[((i32, i32, i32), u32, u32)]) -> Vec<[i32; 3]> {
+    if writes.is_empty() {
+        return Vec::new();
+    }
     writes
         .iter()
         .filter_map(|&((x, y, z), old, new)| {
+            if old == new {
+                return None;
+            }
             let at = [x, y, z];
             let shape =
                 |state| w.collision_bounds_of(horizon_world::registry::BlockStateId(state), at);
@@ -2824,7 +2916,11 @@ pub fn collision_changes(w: &MobWorld, writes: &[((i32, i32, i32), u32, u32)]) -
         .collect()
 }
 /// Adds the pending pushes aimed at `m` to its velocity, in push order.
+#[inline]
 pub fn apply_mob_pushes(m: &mut Mob, pending: &mut PendingPushes) {
+    if pending.list.is_empty() && pending.by_mob.is_empty() {
+        return;
+    }
     // Entity.push(x, y, z) sets needsSync.
     let mut add = |v: Vec3| {
         m.velocity = Vec3::new(m.velocity.x + v.x, m.velocity.y + v.y, m.velocity.z + v.z);
@@ -3018,6 +3114,7 @@ pub struct Vehicle {
 impl PlayerView {
     /// Worn stacks in `EquipmentSlot.VALUES` order. A player has no body or
     /// saddle slot.
+    #[inline]
     fn worn_slots(&self) -> [(&'static str, Option<&str>); 6] {
         [
             ("mainhand", self.main_hand.as_deref()),
@@ -3033,6 +3130,7 @@ impl PlayerView {
     /// then each worn stack's `minecraft:mob_visibility` when its equippable
     /// slot matches and `targeting` is in `targetingEntityTypes`. Clamped to
     /// 0..=10 (`Mth.clamp`). `targeting` is null when nobody is looking.
+    #[inline]
     pub fn visibility_percent(
         &self,
         targeting: Option<&str>,
@@ -3061,8 +3159,9 @@ impl PlayerView {
         }
     }
     /// `LivingEntity.hasEffect`, by id without namespace.
+    #[inline]
     pub fn has_effect(&self, effect: &str) -> bool {
-        self.effects.contains(&effect)
+        !self.effects.is_empty() && self.effects.contains(&effect)
     }
 }
 #[derive(Clone)]
@@ -3165,10 +3264,17 @@ pub struct Teams<'a> {
     pub mobs: HashMap<u32, &'a crate::scoreboard::Team>,
 }
 impl<'a> Teams<'a> {
+    #[inline]
     pub fn of(&self, who: Who) -> Option<&'a crate::scoreboard::Team> {
         match who {
             Who::Player => self.player,
-            Who::Mob(id) => self.mobs.get(&id).copied(),
+            Who::Mob(id) => {
+                if self.mobs.is_empty() {
+                    None
+                } else {
+                    self.mobs.get(&id).copied()
+                }
+            }
         }
     }
 }
@@ -3305,6 +3411,7 @@ impl Mob {
     }
     /// `Mob.canPickUpLoot`, with the overrides: an allay that holds
     /// something off its pickup cooldown, a sulfur cube with no block.
+    #[inline]
     pub fn can_pick_up_loot(&self) -> bool {
         match self.species() {
             Species::Allay => self.extra.main_hand.is_some() && self.extra.ints[3] <= 0,
@@ -3328,6 +3435,7 @@ impl Mob {
     }
     /// `Mob.getAttackBoundingBox(range)`: its box, widened to its vehicle's
     /// (`vehicle`, when it rides) on x and z, grown by `range` on x and z.
+    #[inline]
     pub fn attack_box(&self, range: f64, vehicle: Option<Aabb>) -> Aabb {
         let b = self.bounds();
         let (mut lo, mut hi) = (b.min_position(), b.max_position());
@@ -3340,18 +3448,21 @@ impl Mob {
     }
     /// `positionRider` seated it on vehicle `id`: its own vehicle attachment
     /// and the vehicle's box, good while it rides that vehicle.
+    #[inline]
     pub fn seated(&mut self, id: u32, offset: f64, vehicle: Aabb) {
         self.extra.seat = Some((id, offset, vehicle));
     }
+    #[inline]
     pub fn bounds(&self) -> Aabb {
         self.bounds_at(self.position)
     }
     /// `Entity.makeBoundingBox(position)`.
+    #[inline]
     pub fn bounds_at(&self, position: Vec3) -> Aabb {
         // `width()` and `height()` in one `dims()`: every box asked for (each
         // collision, push and cart test) read the whole size twice.
         let (width, height, _) = self.dims();
-        let w = f64::from(width as f32) / 2.0;
+        let w = f64::from(width as f32) * 0.5;
         Aabb::new(
             Vec3::new(position.x - w, position.y, position.z - w),
             Vec3::new(
@@ -3376,12 +3487,14 @@ impl Mob {
     pub fn alive(&self) -> bool {
         self.health > 0.0
     }
+    #[inline]
     pub fn hostile(&self) -> bool {
         self.kind.category == "monster"
     }
     /// `instanceof Enemy`. The zombie horse, camel husk and zombie nautilus are in
     /// the monster category but extend `Animal`/`AbstractNautilus`, which do
     /// not implement `Enemy`.
+    #[inline]
     pub fn is_enemy(&self) -> bool {
         self.hostile()
             && !matches!(
@@ -3394,6 +3507,7 @@ impl Mob {
         self.kind.species
     }
     /// Entity.getMaxAirSupply and the aquatic species' overrides.
+    #[inline]
     pub fn max_air_supply(&self) -> i32 {
         match self.species() {
             Species::Axolotl => axolotl::MAX_AIR,
@@ -3403,6 +3517,7 @@ impl Mob {
     }
     /// `Mob.getMainArm`: the left arm when the mob is left-handed, a player's
     /// `mainHand` option for a player mob.
+    #[inline]
     pub fn main_arm_left(&self) -> bool {
         self.extra.main_hand_left || self.extra.left_handed
     }
@@ -3887,6 +4002,7 @@ impl Mob {
         self.knockback_by(power, xd, zd, source, Some(damage));
     }
     /// `getAttributeValue(KNOCKBACK_RESISTANCE)`: the mob's own, and what its gear adds.
+    #[inline]
     pub fn knockback_resistance(&self) -> f64 {
         self.gear_knockback_resistance
             .unwrap_or(self.attrs.knockback_resistance)
@@ -3941,6 +4057,7 @@ impl Mob {
         );
     }
     /// One game tick. Returns false once the mob should be removed.
+    #[inline]
     pub fn tick(
         &mut self,
         w: &MobWorld,
@@ -3954,6 +4071,7 @@ impl Mob {
         ai::tick(self, w, level_random, events)
     }
     /// The section the mob is in, noted when it changes (`EntitySection` lists).
+    #[inline]
     fn track_section(&mut self) {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let section = [
@@ -3966,21 +4084,23 @@ impl Mob {
             self.extra.section_seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    #[inline]
     pub fn distance_to(&self, p: [f64; 3]) -> f64 {
-        let d = [
-            p[0] - self.position.x,
-            p[1] - self.position.y,
-            p[2] - self.position.z,
-        ];
-        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        let dx = p[0] - self.position.x;
+        let dy = p[1] - self.position.y;
+        let dz = p[2] - self.position.z;
+        (dx * dx + dy * dy + dz * dz).sqrt()
     }
+    #[inline]
     pub fn distance_sqr(&self, p: Vec3) -> f64 {
-        (p.x - self.position.x).powi(2)
-            + (p.y - self.position.y).powi(2)
-            + (p.z - self.position.z).powi(2)
+        let dx = p.x - self.position.x;
+        let dy = p.y - self.position.y;
+        let dz = p.z - self.position.z;
+        dx * dx + dy * dy + dz * dz
     }
     /// Movement speed attribute bonus (baby zombies, sprinting modifiers).
     /// MOVEMENT_SPEED including effects (speed +20%/level, slowness -15%/level).
+    #[inline]
     pub fn movement_speed(&self) -> f64 {
         let mut v = strider::movement_speed(
             self,
@@ -3990,25 +4110,30 @@ impl Mob {
         if self.extra.sprinting {
             v *= 1.0 + f64::from(0.3f32);
         }
-        for (e, _, amp) in &self.extra.effects {
-            match *e {
-                "minecraft:speed" => v *= 1.0 + 0.2 * f64::from(amp + 1),
-                "minecraft:slowness" => v *= (1.0 - 0.15 * f64::from(amp + 1)).max(0.0),
-                _ => {}
+        if !self.extra.effects.is_empty() {
+            for (e, _, amp) in &self.extra.effects {
+                match *e {
+                    "minecraft:speed" => v *= 1.0 + 0.2 * f64::from(amp + 1),
+                    "minecraft:slowness" => v *= (1.0 - 0.15 * f64::from(amp + 1)).max(0.0),
+                    _ => {}
+                }
             }
         }
         v
     }
+    #[inline]
     pub fn has_effect(&self, effect: &str) -> bool {
-        self.extra.effects.iter().any(|e| e.0 == effect)
+        !self.extra.effects.is_empty() && self.extra.effects.iter().any(|e| e.0 == effect)
     }
     /// `LivingEntity.isCurrentlyGlowing`: the Glowing effect or the `Glowing` tag (on a
     /// server's client, `glowing` holds shared flag 6 instead).
+    #[inline]
     pub fn is_currently_glowing(&self) -> bool {
         self.glowing || self.has_effect("minecraft:glowing")
     }
     /// `Entity.isInvisible`: the shared flag 0x20 a server sends (`invisible`),
     /// or the Invisibility effect on a mob this game ticks itself.
+    #[inline]
     pub fn is_invisible(&self) -> bool {
         self.invisible || self.has_effect("minecraft:invisibility")
     }
@@ -4232,8 +4357,8 @@ impl Mob {
     /// a silverfish, `immune_to_oozing` keeps oozing off a slime, and
     /// `ignores_poison_and_regen` (which is `#minecraft:undead`) keeps poison and
     /// regeneration off a zombie, a skeleton, a phantom, a wither and the rest.
-    pub fn can_be_affected(&self, effect: &'static str) -> bool {
-        let effect = horizon_client_core::potions::namespaced(effect);
+    #[inline]
+    fn can_be_affected_namespaced(&self, effect: &'static str) -> bool {
         let refused = match self.species() {
             Species::Spider | Species::CaveSpider | Species::Nautilus | Species::ZombieNautilus => {
                 effect == "minecraft:poison"
@@ -4249,12 +4374,19 @@ impl Mob {
         }
         !(self.kind.flags.undead && matches!(effect, "minecraft:poison" | "minecraft:regeneration"))
     }
+    #[inline]
+    pub fn can_be_affected(&self, effect: &'static str) -> bool {
+        self.can_be_affected_namespaced(horizon_client_core::potions::namespaced(effect))
+    }
     pub fn add_effect(&mut self, effect: &'static str, ticks: i32, amplifier: i32) {
+        if self.species() == Species::Wither {
+            return;
+        }
         let effect = horizon_client_core::potions::namespaced(effect);
         // LivingEntity.addEffect: an effect the mob refuses is never added, so it
         // never joins the list the client draws or an effect tick reads.
         // WitherBoss.addEffect returns false for every effect.
-        if self.species() == Species::Wither || !self.can_be_affected(effect) {
+        if !self.can_be_affected_namespaced(effect) {
             return;
         }
         // AbsorptionMobEffect.onEffectStarted, which addEffect runs for every
@@ -4277,13 +4409,15 @@ impl Mob {
             self.extra.effects.push((effect, ticks, amplifier));
         }
     }
+    #[inline]
     pub fn speed_bonus(&self) -> f64 {
         ai::speed_bonus(self)
     }
+    #[inline]
     pub fn center(&self) -> [f64; 3] {
         [
             self.position.x,
-            self.position.y + f64::from(self.height()) / 2.0,
+            self.position.y + f64::from(self.height()) * 0.5,
             self.position.z,
         ]
     }

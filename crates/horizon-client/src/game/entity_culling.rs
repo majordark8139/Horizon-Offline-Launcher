@@ -14,32 +14,47 @@ const MAX_ENTITY_SECTION_COVERAGE: i64 = 50;
 /// in the layout whose section 0 starts at `bottom_y`. `None` when the bounds
 /// are not finite, hold block coordinates outside `i32`, or span more sections
 /// than `MAX_ENTITY_SECTION_COVERAGE`: those go to the per-entity path.
+#[inline]
 fn entity_section_span(bounds: Aabb, bottom_y: i32) -> Option<([i32; 3], [i32; 3])> {
     // A half-block border keeps models near section edges checked against
     // every section their geometry could touch.
     let lo = bounds.min_position();
     let hi = bounds.max_position();
-    let min_block = [lo.x - 0.5, lo.y - 0.5, lo.z - 0.5];
-    let max_block = [hi.x + 0.5, hi.y + 0.5, hi.z + 0.5];
-    if min_block
-        .into_iter()
-        .chain(max_block)
-        .any(|v| !v.is_finite() || v < f64::from(i32::MIN) || v > f64::from(i32::MAX))
+    let min_x = lo.x - 0.5;
+    let min_y = lo.y - 0.5;
+    let min_z = lo.z - 0.5;
+    let max_x = hi.x + 0.5;
+    let max_y = hi.y + 0.5;
+    let max_z = hi.z + 0.5;
+    const LO_BOUND: f64 = i32::MIN as f64;
+    const HI_BOUND: f64 = i32::MAX as f64;
+    // Negated range check rejects NaN, +/-inf, and out-of-range coordinates in one pass.
+    if !(min_x >= LO_BOUND
+        && min_x <= HI_BOUND
+        && min_y >= LO_BOUND
+        && min_y <= HI_BOUND
+        && min_z >= LO_BOUND
+        && min_z <= HI_BOUND
+        && max_x >= LO_BOUND
+        && max_x <= HI_BOUND
+        && max_y >= LO_BOUND
+        && max_y <= HI_BOUND
+        && max_z >= LO_BOUND
+        && max_z <= HI_BOUND)
     {
         return None;
     }
-    let min_block = min_block.map(|v| v.floor() as i32);
-    let max_block = max_block.map(|v| v.floor() as i32);
-    let min_y = min_block[1].checked_sub(bottom_y)?;
-    let max_y = max_block[1].checked_sub(bottom_y)?;
-    let min = [min_block[0] >> 4, min_y >> 4, min_block[2] >> 4];
-    let max = [max_block[0] >> 4, max_y >> 4, max_block[2] >> 4];
-    let sections = (0..3).try_fold(1_i64, |count, axis| {
-        count.checked_mul(i64::from(max[axis]) - i64::from(min[axis]) + 1)
-    });
+    let min_by = (min_y.floor() as i32).checked_sub(bottom_y)?;
+    let max_by = (max_y.floor() as i32).checked_sub(bottom_y)?;
+    let min = [min_x.floor() as i32 >> 4, min_by >> 4, min_z.floor() as i32 >> 4];
+    let max = [max_x.floor() as i32 >> 4, max_by >> 4, max_z.floor() as i32 >> 4];
+    let dx = i64::from(max[0]) - i64::from(min[0]) + 1;
+    let dy = i64::from(max[1]) - i64::from(min[1]) + 1;
+    let dz = i64::from(max[2]) - i64::from(min[2]) + 1;
     // Very large render envelopes (for example, beams) are cheaper and safer to
     // leave to the existing per-entity path.
-    sections
+    dx.checked_mul(dy)
+        .and_then(|count| count.checked_mul(dz))
         .is_some_and(|count| count <= MAX_ENTITY_SECTION_COVERAGE)
         .then_some((min, max))
 }
@@ -53,10 +68,12 @@ pub(super) enum EntityCullDecision {
 }
 
 impl EntityCullDecision {
+    #[inline]
     pub(super) const fn hides_entity(self) -> bool {
         matches!(self, Self::Hidden)
     }
 
+    #[inline]
     pub(super) const fn checks_vertices(self) -> bool {
         matches!(self, Self::CheckVertices)
     }
@@ -74,7 +91,11 @@ impl Game<'_> {
         };
     }
 
+    #[inline]
     pub(super) fn cull_entity_vertices(&self, vertices: &mut Vec<Vertex>, start: usize) -> bool {
+        if self.settings.horizon.entity_culling == EntityCullingMode::Off {
+            return false;
+        }
         let hidden = self.occlusion_hidden(Some(vertices), start, None);
         if hidden && !(self.pack_shadow_casters.0 && self.hide_spans_from(start, vertices.len())) {
             if self.settings.horizon.entity_culling == EntityCullingMode::Asynchronous
@@ -87,7 +108,11 @@ impl Game<'_> {
         hidden
     }
 
+    #[inline]
     pub(super) fn cull_entity_camera_bounds(&self, lo: glam::Vec3, hi: glam::Vec3) -> bool {
+        if self.settings.horizon.entity_culling == EntityCullingMode::Off {
+            return false;
+        }
         if self.occlusion_hidden_camera_bounds(lo, hi) {
             if self.settings.horizon.entity_culling == EntityCullingMode::Asynchronous
                 && let Some(culler) = &self.async_occlusion_culler
@@ -150,16 +175,24 @@ impl Game<'_> {
     }
 
     /// Pre-model visibility hook for dynamic block-entity geometry.
+    #[inline]
     pub(super) fn block_entity_occluded(&self, bounds: Aabb) -> bool {
         self.occlusion_hidden(None, 0, Some(bounds))
     }
 
     /// Cull from the shared entity AABB before generating its model vertices.
+    #[inline]
     pub(super) fn entity_cull_decision<T: RenderEntityBounds>(
         &self,
         entity: &T,
         alpha: f64,
     ) -> EntityCullDecision {
+        if self.settings.horizon.entity_culling == EntityCullingMode::Off
+            || self.pack_shadow_casters.0
+            || entity.render_glowing(self)
+        {
+            return EntityCullDecision::Bypass;
+        }
         self.entity_cull_decision_in_bounds(entity, entity.render_bounds(alpha))
     }
 
@@ -170,7 +203,8 @@ impl Game<'_> {
         entity: &T,
         render_bounds: Aabb,
     ) -> EntityCullDecision {
-        if self.settings.horizon.entity_culling == EntityCullingMode::Off
+        let mode = self.settings.horizon.entity_culling;
+        if mode == EntityCullingMode::Off
             || self.pack_shadow_casters.0
             || entity.render_glowing(self)
         {
@@ -187,7 +221,7 @@ impl Game<'_> {
             }
             return EntityCullDecision::Hidden;
         }
-        match self.settings.horizon.entity_culling {
+        match mode {
             EntityCullingMode::Off => EntityCullDecision::Bypass,
             EntityCullingMode::Synchronous => {
                 if self.entity_hidden_sync(None, 0, Some(bounds)) {
@@ -236,6 +270,7 @@ impl Game<'_> {
 
     /// Reject entities whose padded render bounds lie entirely in sections the
     /// terrain visibility graph cannot reach. Unknown graph cells fail open.
+    #[inline]
     fn terrain_sections_occlude(&self, bounds: Aabb) -> bool {
         if !self.entity_section_visibility_valid
             || (self.sync_occlusion_culler.is_none() && self.async_occlusion_culler.is_none())
@@ -251,16 +286,19 @@ impl Game<'_> {
         let Some((min, max)) = entity_section_span(bounds, self.world.bottom_y()) else {
             return false;
         };
-
+        if min == max {
+            return matches!(
+                renderer.section_occlusion_visible((min[0], min[1], min[2]), camera_section),
+                Some(false)
+            );
+        }
         for x in min[0]..=max[0] {
             for y in min[1]..=max[1] {
                 for z in min[2]..=max[2] {
-                    let Some(visible) =
-                        renderer.section_occlusion_visible((x, y, z), camera_section)
-                    else {
-                        return false;
-                    };
-                    if visible {
+                    if !matches!(
+                        renderer.section_occlusion_visible((x, y, z), camera_section),
+                        Some(false)
+                    ) {
                         return false;
                     }
                 }
@@ -270,6 +308,7 @@ impl Game<'_> {
     }
 
     /// Refine an AABB-visible result with the exact bounds of the rendered mesh.
+    #[inline]
     pub(super) fn finish_entity_occlusion<T: RenderEntityBounds>(
         &self,
         decision: EntityCullDecision,
@@ -358,6 +397,7 @@ impl Game<'_> {
     /// at 20 or more. The render distance is the client setting, capped by
     /// the server's view distance when connected
     /// (Options.getEffectiveRenderDistance).
+    #[inline]
     pub(super) fn view_scale(&self) -> f64 {
         let distance = match &self.remote {
             Some(r) => self.settings.render_distance.min(r.view_distance),
@@ -371,12 +411,14 @@ impl Game<'_> {
 /// entityDistanceScaling`. Every entity's draw distance is scaled by it, so
 /// a small mob is drawn nearer than a big one and a longer render distance
 /// draws both further away.
+#[inline]
 pub(super) fn entity_view_scale(render_distance: i32, entity_distance: f32) -> f64 {
-    (f64::from(render_distance) / 8.0).clamp(1.0, 2.5) * f64::from(entity_distance)
+    (f64::from(render_distance) * 0.125).clamp(1.0, 2.5) * f64::from(entity_distance)
 }
 
 /// Entity.shouldRenderAtSqrDistance's default range: 64 times the bounding
 /// box's mean edge, scaled by the view scale.
+#[inline]
 pub(super) fn default_range(size: glam::DVec3, view_scale: f64) -> f64 {
     let edge = (size.x + size.y + size.z) / 3.0;
     let edge = if edge.is_nan() { 1.0 } else { edge };
@@ -391,6 +433,7 @@ struct CullGrow {
 }
 
 impl CullGrow {
+    #[inline]
     fn of(species: Species, height: f64, dragon_head: bool) -> Self {
         let mut grow = Self::default();
         if dragon_head {
@@ -399,20 +442,21 @@ impl CullGrow {
         match species {
             Species::Illusioner => grow.side += 3.0,
             Species::Sniffer => grow.all += 0.6,
-            Species::HappyGhast => grow.down += height / 2.0,
+            Species::HappyGhast => grow.down += height * 0.5,
             _ => {}
         }
         grow
     }
 }
 
+#[inline]
 fn grown_box(
     pos: glam::DVec3,
     width: f64,
     height: f64,
     grow: CullGrow,
 ) -> (glam::DVec3, glam::DVec3) {
-    let side = width / 2.0 + grow.side + grow.all;
+    let side = width * 0.5 + grow.side + grow.all;
     (
         pos - glam::DVec3::new(side, grow.all + grow.down, side),
         pos + glam::DVec3::new(side, height + grow.all, side),
@@ -421,6 +465,7 @@ fn grown_box(
 
 /// `LivingEntityRenderer.getBoundingBoxForCulling` for the mob's interpolated
 /// position, including renderer-specific growth for mirrors, riders and heads.
+#[inline]
 pub(super) fn cull_box(mob: &horizon_client::mobs::Mob, alpha: f64) -> (glam::DVec3, glam::DVec3) {
     let (width, height, _) = mob.dims();
     let grow = CullGrow::of(
@@ -440,6 +485,7 @@ impl Game<'_> {
     /// EntityRenderer.shouldRender: the entity within `range` blocks of the
     /// camera, measured from its current `position`, and its culling box
     /// (`lo`..`hi`, interpolated, in world space) grown by 0.5 in the view.
+    #[inline]
     pub(super) fn entity_in_view(
         &self,
         camera: glam::DVec3,
@@ -451,16 +497,19 @@ impl Game<'_> {
         if (position - camera).length_squared() >= range * range {
             return false;
         }
-        self.view_frustum.as_ref().is_none_or(|view| {
-            view.intersects(
-                (lo - camera - glam::DVec3::splat(0.5)).as_vec3(),
-                (hi - camera + glam::DVec3::splat(0.5)).as_vec3(),
-            )
-        })
+        let Some(view) = &self.view_frustum else {
+            return true;
+        };
+        let pad = glam::DVec3::splat(0.5);
+        view.intersects(
+            (lo - camera - pad).as_vec3(),
+            (hi - camera + pad).as_vec3(),
+        )
     }
 }
 
 /// An entity's position as a `DVec3`.
+#[inline]
 pub(super) fn at(p: horizon_core::geometry::Vec3) -> glam::DVec3 {
     glam::DVec3::new(p.x, p.y, p.z)
 }
@@ -469,6 +518,7 @@ impl Game<'_> {
     /// `entity_in_view` for an entity whose box stands on its position,
     /// `width` wide and `height` tall, interpolated by `alpha` and grown by
     /// `grow` (a renderer's getBoundingBoxForCulling).
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn standing_entity_in_view(
         &self,
@@ -481,11 +531,21 @@ impl Game<'_> {
         range: f64,
         grow: f64,
     ) -> bool {
+        if (position - camera).length_squared() >= range * range {
+            return false;
+        }
+        let Some(view) = &self.view_frustum else {
+            return true;
+        };
         let p = previous.lerp(position, alpha);
-        let half = glam::DVec3::new(width / 2.0 + grow, grow, width / 2.0 + grow);
-        let lo = p - half;
-        let hi = p + glam::DVec3::new(half.x, height + grow, half.z);
-        self.entity_in_view(camera, position, range, lo, hi)
+        let half_w = width * 0.5 + grow;
+        let pad = glam::DVec3::splat(0.5);
+        let lo = p - glam::DVec3::new(half_w, grow, half_w);
+        let hi = p + glam::DVec3::new(half_w, height + grow, half_w);
+        view.intersects(
+            (lo - camera - pad).as_vec3(),
+            (hi - camera + pad).as_vec3(),
+        )
     }
 }
 

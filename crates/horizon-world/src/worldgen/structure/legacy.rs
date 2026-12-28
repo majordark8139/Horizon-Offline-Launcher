@@ -394,6 +394,7 @@ impl PieceFrame {
             keep: &[],
         }
     }
+    #[inline]
     pub fn world_x(&self, x: i32, z: i32) -> i32 {
         match self.orientation {
             Some(Direction::North | Direction::South) => self.bounding_box.min[0] + x,
@@ -402,6 +403,7 @@ impl PieceFrame {
             _ => x,
         }
     }
+    #[inline]
     pub fn world_y(&self, y: i32) -> i32 {
         if self.orientation.is_none() {
             y
@@ -409,6 +411,7 @@ impl PieceFrame {
             y + self.bounding_box.min[1]
         }
     }
+    #[inline]
     pub fn world_z(&self, x: i32, z: i32) -> i32 {
         match self.orientation {
             Some(Direction::North) => self.bounding_box.max[2] - z,
@@ -417,10 +420,12 @@ impl PieceFrame {
             _ => z,
         }
     }
+    #[inline]
     pub fn world_pos(&self, x: i32, y: i32, z: i32) -> [i32; 3] {
         [self.world_x(x, z), self.world_y(y), self.world_z(x, z)]
     }
     /// StructurePiece.placeBlock (canBeReplaced is always true here).
+    #[inline]
     pub fn place(
         &self,
         c: &mut PieceContext<'_>,
@@ -700,6 +705,7 @@ impl PieceFrame {
         Ok(true)
     }
 }
+#[inline]
 pub fn direction_name(d: Direction) -> &'static str {
     match d {
         Direction::Down => "down",
@@ -710,6 +716,7 @@ pub fn direction_name(d: Direction) -> &'static str {
         Direction::East => "east",
     }
 }
+#[inline]
 pub fn offset(pos: [i32; 3], d: Direction, n: i32) -> [i32; 3] {
     let s = d.normal();
     [pos[0] + s[0] * n, pos[1] + s[1] * n, pos[2] + s[2] * n]
@@ -739,10 +746,12 @@ pub fn create_chest(
 /// `StructurePiece.reorient` for chests: the facing a chest takes from the
 /// blocks around it.
 fn reorient(c: &mut PieceContext<'_>, pos: [i32; 3], state: BlockStateId) -> Result<BlockStateId> {
-    let mut states = [BlockStateId(0); 4];
-    for (index, d) in HORIZONTAL.iter().enumerate() {
-        states[index] = c.world.block(offset(pos, *d, 1))?;
-    }
+    let states = [
+        c.world.block(offset(pos, HORIZONTAL[0], 1))?,
+        c.world.block(offset(pos, HORIZONTAL[1], 1))?,
+        c.world.block(offset(pos, HORIZONTAL[2], 1))?,
+        c.world.block(offset(pos, HORIZONTAL[3], 1))?,
+    ];
     let facing = match c.property(state, "facing") {
         Some("south") => Direction::South,
         Some("east") => Direction::East,
@@ -802,6 +811,7 @@ fn reorient_facing(
     }
     Some(lock)
 }
+#[inline]
 pub fn opposite(d: Direction) -> Direction {
     match d {
         Direction::Down => Direction::Up,
@@ -812,6 +822,7 @@ pub fn opposite(d: Direction) -> Direction {
         Direction::East => Direction::West,
     }
 }
+#[inline]
 pub fn clockwise(d: Direction) -> Direction {
     match d {
         Direction::North => Direction::East,
@@ -821,6 +832,7 @@ pub fn clockwise(d: Direction) -> Direction {
         other => other,
     }
 }
+#[inline]
 pub fn counter_clockwise(d: Direction) -> Direction {
     match d {
         Direction::North => Direction::West,
@@ -846,7 +858,11 @@ pub fn spawn_nbt(id: &str, pos: [i32; 3], finalize: bool, persistent: bool) -> C
     ];
     nbt.insert(
         "Pos".into(),
-        Tag::List(p.iter().map(|v| Tag::Double(v.to_bits())).collect()),
+        Tag::List(vec![
+            Tag::Double(p[0].to_bits()),
+            Tag::Double(p[1].to_bits()),
+            Tag::Double(p[2].to_bits()),
+        ]),
     );
     nbt.insert(
         "Rotation".into(),
@@ -965,7 +981,7 @@ impl TemplatePiece {
         let mut markers = Vec::new();
         let mut jigsaws = Vec::new();
         for info in filter_blocks(resources, &self.template, position, &settings) {
-            let name = c.name(info.state).to_owned();
+            let name = c.name(info.state);
             let Some(nbt) = &info.nbt else { continue };
             let text = |key: &str| match nbt.get(&JavaString::from(key)) {
                 Some(Tag::String(s)) => s.to_string_lossy(),
@@ -1025,7 +1041,11 @@ fn filter_blocks(
                 settings.rotation,
                 settings.pivot,
             );
-            let pos: [i32; 3] = std::array::from_fn(|i| relative[i] + position[i]);
+            let pos = [
+                relative[0] + position[0],
+                relative[1] + position[1],
+                relative[2] + position[2],
+            ];
             settings
                 .bounding_box
                 .is_none_or(|bb| bb.is_inside(pos))

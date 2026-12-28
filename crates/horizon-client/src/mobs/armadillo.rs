@@ -27,6 +27,7 @@ const ROLL_UP: usize = 1;
 const PEEK: usize = 2;
 
 /// `ArmadilloState.animationDuration`.
+#[inline]
 fn animation_duration(state: u8) -> i32 {
     match state {
         ROLLING => 10,
@@ -95,15 +96,13 @@ impl BabyFollowAdult {
             Vec3::new(p.x - FOLLOW_MAX, p.y - FOLLOW_MAX, p.z - FOLLOW_MAX),
             Vec3::new(p.x + FOLLOW_MAX, p.y + FOLLOW_MAX, p.z + FOLLOW_MAX),
         );
-        let ids: Vec<(u32, f64)> =
-            cx.w.others_near(area)
-                .filter(|s| s.alive && !s.baby && s.species == species)
-                .map(|s| (s.id, m.distance_sqr(s.position)))
-                .collect();
         let mut best: Option<(u32, f64)> = None;
-        for (id, d) in ids {
-            if best.is_none_or(|b| d < b.1) && m.sees(cx.w, Who::Mob(id)) {
-                best = Some((id, d));
+        for s in cx.w.others_near(area) {
+            if s.alive && !s.baby && s.species == species {
+                let d = m.distance_sqr(s.position);
+                if best.is_none_or(|b| d < b.1) && m.sees(cx.w, Who::Mob(s.id)) {
+                    best = Some((s.id, d));
+                }
             }
         }
         best.map(|b| b.0)
@@ -157,16 +156,19 @@ impl Goal for BabyFollowAdult {
 }
 
 /// `Armadillo.isScared`.
+#[inline]
 pub fn scared(m: &Mob) -> bool {
     m.extra.armadillo.state != IDLE
 }
 /// `Armadillo.mobInteract` on a client: a rolled-up armadillo returns FAIL
 /// before `Animal.mobInteract`, so its food does not consume the click. A
 /// brush still goes on to `brushOffScute`.
+#[inline]
 pub fn client_rejects_food(m: &Mob, item: &str) -> bool {
     scared(m) && item != "minecraft:brush"
 }
 /// `ArmadilloState.shouldHideInShell`: the model shows its shell.
+#[inline]
 pub fn hiding_in_shell(m: &Mob) -> bool {
     let a = &m.extra.armadillo;
     match a.state {
@@ -177,10 +179,12 @@ pub fn hiding_in_shell(m: &Mob) -> bool {
     }
 }
 /// `Armadillo.getState`, as it is synched.
+#[inline]
 pub fn state(m: &Mob) -> u8 {
     m.extra.armadillo.state
 }
 /// `Armadillo.switchToState` and `onSyncedDataUpdated(ARMADILLO_STATE)`.
+#[inline]
 pub fn set_state(m: &mut Mob, state: u8) {
     let a = &mut m.extra.armadillo;
     if a.state != state {
@@ -190,6 +194,7 @@ pub fn set_state(m: &mut Mob, state: u8) {
 }
 /// `ArmadilloState`'s name (`StringRepresentable`, which its `CODEC` writes):
 /// what `Armadillo.addAdditionalSaveData` stores under `state`.
+#[inline]
 pub fn state_name(state: u8) -> &'static str {
     match state {
         ROLLING => "rolling",
@@ -200,6 +205,7 @@ pub fn state_name(state: u8) -> &'static str {
 }
 /// `ArmadilloState.CODEC` read back: a name that is no state, and no name at
 /// all, are `IDLE` (`read("state", CODEC).orElse(IDLE)`).
+#[inline]
 pub fn state_by_name(name: Option<&str>) -> u8 {
     match name {
         Some("rolling") => ROLLING,
@@ -209,6 +215,7 @@ pub fn state_by_name(name: Option<&str>) -> u8 {
     }
 }
 /// `Armadillo.canStayRolledUp`.
+#[inline]
 fn can_stay_rolled_up(m: &Mob) -> bool {
     !m.ai.panicking
         && !m.fluids.in_water
@@ -258,6 +265,7 @@ fn roll_out(m: &mut Mob, events: &mut Vec<MobEvent>) {
 
 /// `Armadillo.hurtServer`: a ball takes half of the damage past the first
 /// point (below it a negative amount, which `LivingEntity.hurtServer` makes 0).
+#[inline]
 pub fn reduce_damage(m: &Mob, amount: f32) -> f32 {
     if scared(m) {
         (amount - 1.0) / 2.0
@@ -283,6 +291,7 @@ pub fn after_hurt(m: &mut Mob, source: &Damage) {
     m.outbox.append(&mut events);
 }
 /// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES`.
+#[inline]
 pub fn environmental(kind: DamageKind) -> bool {
     matches!(
         kind,
@@ -308,6 +317,7 @@ pub fn sounds(m: &Mob) -> [&'static str; 3] {
 }
 
 /// `EntityTypeTags.UNDEAD`.
+#[inline]
 fn undead(s: Species) -> bool {
     matches!(
         s,
@@ -387,6 +397,7 @@ pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
     let a = &mut m.extra.armadillo;
     a.panic_activity = a.danger > 0 && !m.ai.panicking;
 }
+#[inline]
 fn liquid(m: &Mob) -> bool {
     m.fluids.in_water || m.fluids.in_lava
 }
@@ -532,6 +543,7 @@ impl Goal for ArmadilloPanic {
 /// ball does not walk (`ArmadilloAi$1`, its `MoveToTargetSink`).
 #[derive(Clone, Debug)]
 struct Idle<G>(G);
+#[inline]
 fn idle(m: &Mob) -> bool {
     !scared(m) && !m.extra.armadillo.panic_activity
 }

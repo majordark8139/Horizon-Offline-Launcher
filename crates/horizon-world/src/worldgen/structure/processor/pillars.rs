@@ -28,7 +28,7 @@ use crate::{
         structure::{BlockInfo, StructureResources},
     },
 };
-use horizon_core::geometry::Direction;
+use horizon_core::{fast_hash::FxHashSet, geometry::Direction};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -63,16 +63,16 @@ pub struct Blocks {
     solid: BoundBlockProperty,
     occlusion: BoundOcclusionFaces,
     replaceable_by_trees: Arc<BTreeSet<BlockStateId>>,
-    unbreakable: BTreeSet<BlockStateId>,
+    unbreakable: FxHashSet<BlockStateId>,
     /// Cobweb and bamboo sapling, which never block motion.
-    no_motion: BTreeSet<BlockStateId>,
-    structure_void: BTreeSet<BlockStateId>,
+    no_motion: FxHashSet<BlockStateId>,
+    structure_void: FxHashSet<BlockStateId>,
     /// Water and lava blocks (LiquidBlock), at every level.
-    liquid_blocks: BTreeSet<BlockStateId>,
+    liquid_blocks: FxHashSet<BlockStateId>,
 }
 impl Blocks {
     fn decode(bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
-        let block_set = |names: &[&str]| -> BTreeSet<BlockStateId> {
+        let block_set = |names: &[&str]| -> FxHashSet<BlockStateId> {
             names
                 .iter()
                 .flat_map(|n| bindings.blocks.get(*n).into_iter().flat_map(|s| s.iter()))
@@ -97,14 +97,17 @@ impl Blocks {
             liquid_blocks: block_set(&["minecraft:water", "minecraft:lava"]),
         })
     }
+    #[inline]
     fn air(&self, state: BlockStateId) -> bool {
         self.air.contains(&state)
     }
     /// `!getFluidState().isEmpty()`.
+    #[inline]
     fn fluid(&self, state: BlockStateId) -> bool {
         self.fluid_kind(state) != FluidKind::Empty
     }
     /// `getFluidState().getType()`: flowing and still fluids are two.
+    #[inline]
     fn fluid_kind(&self, state: BlockStateId) -> FluidKind {
         self.fluids
             .get(state)
@@ -112,20 +115,24 @@ impl Blocks {
     }
     /// What a pillar goes through: blocks that cannot occlude, and when
     /// forced every block that can be broken.
+    #[inline]
     fn passable(&self, state: BlockStateId, forced: bool) -> bool {
         (forced && !self.unbreakable.contains(&state)) || !self.can_occlude.contains(state)
     }
     /// GeneralUtils.isReplaceableByStructures.
+    #[inline]
     fn replaceable(&self, state: BlockStateId) -> bool {
         self.air(state) || self.fluid(state) || self.replaceable_by_trees.contains(&state)
     }
     /// GeneralUtils.isFullCube: the occlusion shape is the full block.
+    #[inline]
     fn full_cube(&self, state: BlockStateId) -> bool {
         Direction::ALL
             .into_iter()
             .all(|d| self.occlusion.is_full(state, d).unwrap_or(false))
     }
     /// BlockState.blocksMotion.
+    #[inline]
     fn blocks_motion(&self, state: BlockStateId) -> bool {
         !self.no_motion.contains(&state) && self.solid.contains(state)
     }
@@ -143,6 +150,7 @@ fn read<W: PlacementContext>(
 
 /// Whether `pos` is outside the chunk being generated (WorldGenRegion's
 /// centre): the placement's bounding box, by column.
+#[inline]
 pub(super) fn outside_chunk(settings: &PlaceSettings<'_>, pos: [i32; 3]) -> bool {
     settings.bounding_box.is_some_and(|b| {
         pos[0] < b.min[0] || pos[0] > b.max[0] || pos[2] < b.min[2] || pos[2] > b.max[2]
@@ -165,26 +173,45 @@ fn first_land_y<W: PlacementContext>(
 }
 
 /// Vec3i.closerThan: the squared distance under `length` squared.
+#[inline]
 fn closer_than(a: [i32; 3], b: [i32; 3], length: i32) -> bool {
-    let d: i64 = (0..3).map(|i| i64::from(a[i] - b[i]).pow(2)).sum();
+    let dx = i64::from(a[0] - b[0]);
+    let dy = i64::from(a[1] - b[1]);
+    let dz = i64::from(a[2] - b[2]);
+    let d = dx * dx + dy * dy + dz * dz;
     (d as f64) < f64::from(length) * f64::from(length)
 }
 
 /// Direction's serialized names, in Direction.values() order.
+#[allow(dead_code)]
 const DIRECTION_NAMES: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
 
+#[inline]
 fn direction(name: &str) -> Result<Direction, DecodeError> {
-    let i = DIRECTION_NAMES
-        .iter()
-        .position(|n| *n == name)
-        .ok_or(DecodeError::Field("direction"))?;
-    Ok(Direction::ALL[i])
+    match name {
+        "down" => Ok(Direction::Down),
+        "up" => Ok(Direction::Up),
+        "north" => Ok(Direction::North),
+        "south" => Ok(Direction::South),
+        "west" => Ok(Direction::West),
+        "east" => Ok(Direction::East),
+        _ => Err(DecodeError::Field("direction")),
+    }
 }
 
+#[inline]
 fn direction_name(d: Direction) -> &'static str {
-    DIRECTION_NAMES[Direction::ALL.iter().position(|x| *x == d).unwrap_or(0)]
+    match d {
+        Direction::Down => "down",
+        Direction::Up => "up",
+        Direction::North => "north",
+        Direction::South => "south",
+        Direction::West => "west",
+        Direction::East => "east",
+    }
 }
 
+#[inline]
 fn add(pos: [i32; 3], d: Direction) -> [i32; 3] {
     let n = d.normal();
     [pos[0] + n[0], pos[1] + n[1], pos[2] + n[2]]

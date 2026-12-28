@@ -13,6 +13,7 @@ pub enum BiomeSet {
     Tag { name: String, members: Vec<String> },
 }
 impl BiomeSet {
+    #[inline]
     pub fn members(&self) -> &[String] {
         match self {
             Self::Direct(values) => values,
@@ -136,13 +137,13 @@ impl BiomeSourceCatalog {
             },
             "minecraft:the_end" => {
                 for name in [
-                    "the_end",
-                    "end_highlands",
-                    "end_midlands",
-                    "small_end_islands",
-                    "end_barrens",
+                    "minecraft:the_end",
+                    "minecraft:end_highlands",
+                    "minecraft:end_midlands",
+                    "minecraft:small_end_islands",
+                    "minecraft:end_barrens",
                 ] {
-                    if !self.biomes.contains(&format!("minecraft:{name}")) {
+                    if !self.biomes.contains(name) {
                         return Err(DecodeError::Field("missing End biome"));
                     }
                 }

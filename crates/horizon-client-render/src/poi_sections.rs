@@ -56,11 +56,29 @@ impl<T: Copy> PoiSections<T> {
         let pois: SectionPois<T> = if section.blocks.maybe_has(|v| kind(v).is_some()) {
             let mut states = [0u32; 4096];
             section.unpack(&mut states);
-            states
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &state)| kind(state).map(|poi| (i as u16, poi)))
-                .collect()
+            let mut found = Vec::new();
+            let mut last_state = states[0];
+            let mut last_poi = kind(last_state);
+            if let Some(poi) = last_poi {
+                found.push((0u16, poi));
+            }
+            for (i, &state) in states.iter().enumerate().skip(1) {
+                let poi = if state == last_state {
+                    last_poi
+                } else {
+                    last_state = state;
+                    last_poi = kind(state);
+                    last_poi
+                };
+                if let Some(poi) = poi {
+                    found.push((i as u16, poi));
+                }
+            }
+            if found.is_empty() {
+                Arc::from([])
+            } else {
+                Arc::from(found)
+            }
         } else {
             Arc::from([])
         };
@@ -89,6 +107,7 @@ pub enum Poi {
 }
 impl Poi {
     /// `PoiType.maxTickets`.
+    #[inline]
     pub fn max_tickets(self) -> usize {
         match self {
             Poi::Meeting => 32,
@@ -96,6 +115,7 @@ impl Poi {
         }
     }
     /// `PoiType.validRange`.
+    #[inline]
     pub fn valid_range(self) -> i32 {
         match self {
             Poi::Meeting => 6,

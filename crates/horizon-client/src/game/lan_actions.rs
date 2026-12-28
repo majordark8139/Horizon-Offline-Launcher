@@ -5666,7 +5666,7 @@ impl Game<'_> {
     /// (`handleTakeItemEntity`).
     fn guest_arrows(&mut self, host: &mut LanHost, gi: usize) {
         use horizon_client::arrows::Touch;
-        let (conn, id, at, creative, unable, dims, player, name) = {
+        let (conn, id, at, creative, unable, dims) = {
             let g = &host.hub.guests[gi];
             (
                 g.conn,
@@ -5675,8 +5675,6 @@ impl Game<'_> {
                 g.creative(),
                 g.spectator() || g.dead || g.health <= 0.0,
                 g.dimensions(),
-                g.uuid,
-                g.name.clone(),
             )
         };
         if unable || self.creatures.projectiles.is_empty() {
@@ -5719,6 +5717,13 @@ impl Game<'_> {
             !taken
         });
         self.creatures.projectiles = projectiles;
+        if picked.is_empty() {
+            return;
+        }
+        let (player, name) = {
+            let g = &host.hub.guests[gi];
+            (g.uuid, g.name.clone())
+        };
         for shot in picked {
             if let Some(arrow) = shot.arrow.as_ref() {
                 self.native_player_pickup_arrow(player, &name, shot.id, &arrow.pickup_item.item);
@@ -5734,15 +5739,16 @@ impl Game<'_> {
     fn guest_orbs(&mut self, host: &mut LanHost, gi: usize) {
         let g = &host.hub.guests[gi];
         let height = f64::from(g.dimensions().height);
-        let (conn, id, at, player, name) =
-            (g.conn, g.entity_id, g.position, g.uuid, g.name.clone());
+        let (conn, id, at, player) = (g.conn, g.entity_id, g.position, g.uuid);
         let unable = g.spectator() || g.dead || g.health <= 0.0;
         let play = host.play.entry(conn).or_default();
         if play.xp_delay > 0 {
             play.xp_delay -= 1;
-            self.native_player_exp_cooldown_change(player, &name, play.xp_delay);
+            let delay = play.xp_delay;
+            let name = host.hub.guests[gi].name.clone();
+            self.native_player_exp_cooldown_change(player, &name, delay);
         }
-        if unable || play.xp_delay > 0 {
+        if unable || play.xp_delay > 0 || self.orbs.is_empty() {
             return;
         }
         let (min, max) = (
@@ -5808,6 +5814,7 @@ impl Game<'_> {
             self.orbs[index].count -= 1;
         }
         host.play.entry(conn).or_default().xp_delay = 2;
+        let name = host.hub.guests[gi].name.clone();
         self.native_player_exp_cooldown_change(player, &name, 2);
         host.hub.take_item(orb.id as i32, id, 1, at);
         // ClientPacketListener.handleTakeItemEntity's sound, at the orb.

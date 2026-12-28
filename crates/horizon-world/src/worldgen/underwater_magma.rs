@@ -96,11 +96,23 @@ impl UnderwaterMagmaFeature {
             return Ok(false);
         };
         let center = [origin[0], y, origin[2]];
-        let a: [i32; 3] = std::array::from_fn(|i| center[i].wrapping_sub(self.radius));
-        let b: [i32; 3] = std::array::from_fn(|i| center[i].wrapping_add(self.radius));
-        let min: [i32; 3] = std::array::from_fn(|i| a[i].min(b[i]));
-        let sizes: [i32; 3] =
-            std::array::from_fn(|i| a[i].max(b[i]).wrapping_sub(min[i]).wrapping_add(1));
+        let r = self.radius;
+        let a = [
+            center[0].wrapping_sub(r),
+            center[1].wrapping_sub(r),
+            center[2].wrapping_sub(r),
+        ];
+        let b = [
+            center[0].wrapping_add(r),
+            center[1].wrapping_add(r),
+            center[2].wrapping_add(r),
+        ];
+        let min = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+        let sizes = [
+            a[0].max(b[0]).wrapping_sub(min[0]).wrapping_add(1),
+            a[1].max(b[1]).wrapping_sub(min[1]).wrapping_add(1),
+            a[2].max(b[2]).wrapping_sub(min[2]).wrapping_add(1),
+        ];
         let count = sizes[0].wrapping_mul(sizes[1]).wrapping_mul(sizes[2]);
         let mut index: i32 = 0;
         let mut any = false;
@@ -153,7 +165,11 @@ impl UnderwaterMagmaFeature {
         p: [i32; 3],
     ) -> Result<bool, UnderwaterMagmaError<W::Error>> {
         let state = world.block(p).map_err(UnderwaterMagmaError::World)?;
-        if self.water.contains(&state) || self.air.contains(&state) {
+        if self.water.contains(&state)
+            || state == self.air[0]
+            || state == self.air[1]
+            || state == self.air[2]
+        {
             return Ok(false);
         }
         if !self.occluded(world, [p[0], p[1].wrapping_sub(1), p[2]], Direction::Up)? {
@@ -166,13 +182,18 @@ impl UnderwaterMagmaFeature {
             Direction::West,
         ] {
             let step = direction.normal();
-            let at = std::array::from_fn(|i| p[i].wrapping_add(step[i]));
+            let at = [
+                p[0].wrapping_add(step[0]),
+                p[1].wrapping_add(step[1]),
+                p[2].wrapping_add(step[2]),
+            ];
             if !self.occluded(world, at, direction.opposite())? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
+    #[inline]
     fn occluded<W: FeatureWorld>(
         &self,
         world: &mut W,

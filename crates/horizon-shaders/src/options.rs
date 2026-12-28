@@ -222,13 +222,15 @@ pub fn options(pack: &Pack) -> BTreeMap<String, PackOption> {
         for line in text.lines() {
             let trimmed = line.trim();
             let opened = guard_name(trimmed);
-            for directive in ["#ifdef", "#ifndef"] {
-                if let Some(name) = trimmed.strip_prefix(directive).map(str::trim) {
-                    tested.insert(name.split_whitespace().next().unwrap_or("").to_owned());
+            if trimmed.starts_with('#') {
+                for directive in ["#ifdef", "#ifndef"] {
+                    if let Some(name) = trimmed.strip_prefix(directive).map(str::trim) {
+                        tested.insert(name.split_whitespace().next().unwrap_or("").to_owned());
+                    }
                 }
-            }
-            if trimmed.starts_with("#if") || trimmed.starts_with("#elif") {
-                tested.extend(defined_names(trimmed));
+                if trimmed.starts_with("#if") || trimmed.starts_with("#elif") {
+                    tested.extend(defined_names(trimmed));
+                }
             }
             let Some(d) = declaration(line) else {
                 if opened.is_some() || !(trimmed.is_empty() || trimmed.starts_with("//")) {
@@ -247,13 +249,18 @@ pub fn options(pack: &Pack) -> BTreeMap<String, PackOption> {
                 (Some((value, _)), Some(values)) if !d.commented && !values.is_empty() => {
                     // A `const bool` is often the pack's own setting rather than the player's:
                     // it shows where a screen names it, not with `*`.
-                    out.entry(d.name.to_owned()).or_insert_with(|| PackOption {
-                        name: d.name.to_owned(),
-                        default: value.to_owned(),
-                        values: values.iter().map(|v| (*v).to_owned()).collect(),
-                        switch: d.boolean,
-                        tested: !d.boolean,
-                    });
+                    if !out.contains_key(d.name) {
+                        out.insert(
+                            d.name.to_owned(),
+                            PackOption {
+                                name: d.name.to_owned(),
+                                default: value.to_owned(),
+                                values: values.iter().map(|v| (*v).to_owned()).collect(),
+                                switch: d.boolean,
+                                tested: !d.boolean,
+                            },
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -377,7 +384,7 @@ fn option_texts(pack: &Pack) -> Vec<String> {
         .filter_map(|p| Some((p, pack.read_text(p)?)))
         .collect();
     // Files of other names count when a source includes them (`#include "shaders.settings"`).
-    let included: BTreeSet<&str> = texts
+    let included: horizon_core::fast_hash::FxHashSet<&str> = texts
         .iter()
         .flat_map(|(_, t)| t.lines())
         .filter_map(|l| l.trim().strip_prefix("#include"))

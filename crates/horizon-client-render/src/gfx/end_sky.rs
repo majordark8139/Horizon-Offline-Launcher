@@ -12,6 +12,7 @@ pub(super) struct EndSky {
 impl EndSky {
     /// Called only when the End sky is enabled. Rebuild on atlas UV changes;
     /// resource reload and device recreation also replace the owning renderer.
+    #[inline]
     pub(super) fn prepare(&mut self, device: &wgpu::Device, uv: Option<[f32; 4]>) {
         let Some(uv) = uv else {
             self.mesh = None;
@@ -30,6 +31,7 @@ impl EndSky {
     }
 
     /// The celestial pipeline, atlas bind group and quad indices are already bound.
+    #[inline]
     pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let Some((_, buffer)) = &self.mesh {
             pass.set_vertex_buffer(0, buffer.slice(..));
@@ -52,30 +54,32 @@ fn vertices(uv: [f32; 4]) -> Vec<Vertex> {
         glam::Mat4::from_rotation_z(-FRAC_PI_2),
     ];
     let step = 200.0 / 16.0;
+    let uv00 = [uv[0], uv[1]];
+    let uv01 = [uv[0], uv[3]];
+    let uv11 = [uv[2], uv[3]];
+    let uv10 = [uv[2], uv[1]];
     for pose in faces {
         for a in 0..16 {
+            let x0 = -100.0 + step * a as f32;
+            let x1 = x0 + step;
             for b in 0..16 {
-                let (x0, z0) = (-100.0 + step * a as f32, -100.0 + step * b as f32);
-                let (x1, z1) = (x0 + step, z0 + step);
-                let corners = [
-                    (x0, z0, [uv[0], uv[1]]),
-                    (x0, z1, [uv[0], uv[3]]),
-                    (x1, z1, [uv[2], uv[3]]),
-                    (x1, z0, [uv[2], uv[1]]),
-                ];
-                for (x, z, uv) in corners {
-                    let p = pose.transform_point3(glam::Vec3::new(x, -100.0, z));
-                    out.push(Vertex {
-                        normal: [0; 4],
-                        pos: p.to_array(),
-                        uv,
-                        layer: 2,
-                        color: 0xFF28_2828,
-                        light: 0,
-
-                        glint_uv: [0.0, 0.0],
-                    });
-                }
+                let z0 = -100.0 + step * b as f32;
+                let z1 = z0 + step;
+                let v = |x: f32, z: f32, uv: [f32; 2]| Vertex {
+                    normal: [0; 4],
+                    pos: pose.transform_point3(glam::Vec3::new(x, -100.0, z)).to_array(),
+                    uv,
+                    layer: 2,
+                    color: 0xFF28_2828,
+                    light: 0,
+                    glint_uv: [0.0, 0.0],
+                };
+                out.extend_from_slice(&[
+                    v(x0, z0, uv00),
+                    v(x0, z1, uv01),
+                    v(x1, z1, uv11),
+                    v(x1, z0, uv10),
+                ]);
             }
         }
     }

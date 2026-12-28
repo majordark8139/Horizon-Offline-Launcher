@@ -87,9 +87,12 @@ impl EndPodiumFeature {
     ) -> Result<bool, EndPodiumError<W::Error>> {
         let a = offset(origin, [-4, -1, -4]);
         let b = offset(origin, [4, 32, 4]);
-        let min: [i32; 3] = std::array::from_fn(|i| a[i].min(b[i]));
-        let sizes: [i32; 3] =
-            std::array::from_fn(|i| a[i].max(b[i]).wrapping_sub(min[i]).wrapping_add(1));
+        let min = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+        let sizes = [
+            a[0].max(b[0]).wrapping_sub(min[0]).wrapping_add(1),
+            a[1].max(b[1]).wrapping_sub(min[1]).wrapping_add(1),
+            a[2].max(b[2]).wrapping_sub(min[2]).wrapping_add(1),
+        ];
         let count = sizes[0].wrapping_mul(sizes[1]).wrapping_mul(sizes[2]);
         let mut index: i32 = 0;
         let mut remaining = 1_048_576;
@@ -105,7 +108,11 @@ impl EndPodiumFeature {
                 min[2].wrapping_add(quotient / sizes[1]),
             ];
             index = index.wrapping_add(1);
-            let d: [f64; 3] = std::array::from_fn(|i| f64::from(p[i]) - f64::from(origin[i]));
+            let d = [
+                f64::from(p[0]) - f64::from(origin[0]),
+                f64::from(p[1]) - f64::from(origin[1]),
+                f64::from(p[2]) - f64::from(origin[2]),
+            ];
             let distance = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             let inner = distance < 2.5 * 2.5;
             if !inner && distance >= 3.5 * 3.5 {
@@ -169,6 +176,11 @@ impl EndPodiumFeature {
         Ok(())
     }
 }
+#[inline]
 fn offset(p: [i32; 3], d: [i32; 3]) -> [i32; 3] {
-    std::array::from_fn(|i| p[i].wrapping_add(d[i]))
+    [
+        p[0].wrapping_add(d[0]),
+        p[1].wrapping_add(d[1]),
+        p[2].wrapping_add(d[2]),
+    ]
 }

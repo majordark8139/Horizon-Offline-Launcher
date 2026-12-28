@@ -68,24 +68,11 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
     let high = test.high.xyz;
     var out: Box;
     out.test = t;
-    // The box's screen rectangle, from the corners in front of the camera.
-    var lo = vec2(1e30);
-    var hi = vec2(-1e30);
-    var behind = false;
-    for (var c = 0u; c < 8u; c++) {
-        let p = globals.view_proj * vec4(corner(origin, low, high, c), 1.0);
-        behind = behind || p.w <= 0.0;
-        let q = p.xy / max(p.w, 1e-6);
-        lo = min(lo, q);
-        hi = max(hi, q);
-    }
-    let size = max(min(hi, vec2(1.0)) - max(lo, vec2(-1.0)), vec2(0.0));
     // A box within a block of the camera may cross the near plane, which
-    // clips its front faces away, and a box over a large part of the screen
-    // is nearly always in sight and costly to test: both count as seen,
-    // through a small triangle in the top left corner at the nearest depth.
+    // clips its front faces away: mark it seen immediately without projecting
+    // its eight corners.
     let near = all(origin < vec3(1.0) - low) && all(origin > vec3(-1.0) - high);
-    if near || (!behind && size.x * size.y > params.big * 4.0) {
+    if near {
         var p = vec2(-1.0, 1.0);
         if v == 1u {
             p.y -= 0.05;
@@ -95,7 +82,53 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
         out.position = select(vec4(0.0, 0.0, 0.0, 1.0), vec4(p, 1.0, 1.0), v < 3u);
         return out;
     }
-    out.position = globals.view_proj * vec4(corner(origin, low, high, CORNERS[v]), 1.0);
+    // Project the base corner once and reuse the three scaled basis vectors for
+    // the remaining seven corners and the output vertex.
+    let ext = high - low;
+    let p000 = globals.view_proj * vec4(origin + low, 1.0);
+    let dx = globals.view_proj[0] * ext.x;
+    let dy = globals.view_proj[1] * ext.y;
+    let dz = globals.view_proj[2] * ext.z;
+    let p100 = p000 + dx;
+    let p010 = p000 + dy;
+    let p110 = p100 + dy;
+    let p001 = p000 + dz;
+    let p101 = p100 + dz;
+    let p011 = p010 + dz;
+    let p111 = p110 + dz;
+    let behind = p000.w <= 0.0 || p100.w <= 0.0 || p010.w <= 0.0 || p110.w <= 0.0
+        || p001.w <= 0.0 || p101.w <= 0.0 || p011.w <= 0.0 || p111.w <= 0.0;
+    if !behind {
+        let q0 = p000.xy / p000.w;
+        let q1 = p100.xy / p100.w;
+        let q2 = p010.xy / p010.w;
+        let q3 = p110.xy / p110.w;
+        let q4 = p001.xy / p001.w;
+        let q5 = p101.xy / p101.w;
+        let q6 = p011.xy / p011.w;
+        let q7 = p111.xy / p111.w;
+        let lo = min(min(min(q0, q1), min(q2, q3)), min(min(q4, q5), min(q6, q7)));
+        let hi = max(max(max(q0, q1), max(q2, q3)), max(max(q4, q5), max(q6, q7)));
+        let size = max(min(hi, vec2(1.0)) - max(lo, vec2(-1.0)), vec2(0.0));
+        // A box over a large part of the screen is nearly always in sight and
+        // costly to test: count it seen through a small triangle at nearest depth.
+        if size.x * size.y > params.big * 4.0 {
+            var p = vec2(-1.0, 1.0);
+            if v == 1u {
+                p.y -= 0.05;
+            } else if v == 2u {
+                p.x += 0.05;
+            }
+            out.position = select(vec4(0.0, 0.0, 0.0, 1.0), vec4(p, 1.0, 1.0), v < 3u);
+            return out;
+        }
+    }
+    let c = CORNERS[v];
+    var pos = p000;
+    if (c & 1u) != 0u { pos += dx; }
+    if (c & 2u) != 0u { pos += dy; }
+    if (c & 4u) != 0u { pos += dz; }
+    out.position = pos;
     return out;
 }
 

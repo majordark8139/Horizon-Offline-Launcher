@@ -283,6 +283,7 @@ impl Session {
         }
     }
     /// Everything received since the last poll.
+    #[inline]
     pub fn poll(&self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
@@ -631,13 +632,8 @@ impl Reason {
     /// The play/configuration phases' disconnect: the reason arrives as
     /// an NBT component.
     fn tag(tag: &Tag, lang: &Language) -> Self {
-        let key = match tag {
-            Tag::Compound(map) => map
-                .get(&JavaString::from("translate"))
-                .and_then(|t| match t {
-                    Tag::String(s) => s.to_string().ok(),
-                    _ => None,
-                }),
+        let key = match tag.get("translate") {
+            Some(Tag::String(s)) => s.to_string().ok(),
             _ => None,
         };
         Self {

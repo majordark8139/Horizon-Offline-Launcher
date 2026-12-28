@@ -30,14 +30,72 @@ pub struct TargetInfo {
     /// `isPassenger`.
     pub passenger: bool,
 }
+thread_local! {
+    static NEAR_POOL: std::cell::RefCell<Vec<Vec<u32>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct OthersNear<'a> {
+    others: &'a [Seen],
+    indices: Option<Vec<u32>>,
+    pos: usize,
+}
+
+impl<'a> Iterator for OthersNear<'a> {
+    type Item = &'a Seen;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &self.indices {
+            Some(indices) => {
+                let &idx = indices.get(self.pos)?;
+                self.pos += 1;
+                Some(&self.others[idx as usize])
+            }
+            None => {
+                let item = self.others.get(self.pos)?;
+                self.pos += 1;
+                Some(item)
+            }
+        }
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = match &self.indices {
+            Some(indices) => indices.len() - self.pos,
+            None => self.others.len() - self.pos,
+        };
+        (rem, Some(rem))
+    }
+}
+
+impl Drop for OthersNear<'_> {
+    fn drop(&mut self) {
+        if let Some(mut buf) = self.indices.take() {
+            buf.clear();
+            if buf.capacity() > 512 {
+                buf.shrink_to(512);
+            }
+            let _ = NEAR_POOL.try_with(|pool| {
+                if let Ok(mut pool) = pool.try_borrow_mut()
+                    && pool.len() < 8
+                {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
+
 impl MobWorld<'_> {
     /// `Level.getEntity(uuid)`: the entity a UUID a mob stored names, while it
     /// is in the level. Nothing when this world keeps no entity UUIDs, or when
     /// nothing loaded answers to it.
+    #[inline]
     pub fn who_by_uuid(&self, uuid: [i32; 4]) -> Option<Who> {
         self.who_lookup?.who_by_uuid(uuid)
     }
     /// The biome's base temperature at a position.
+    #[inline]
     pub fn temperature(&self, x: i32, y: i32, z: i32) -> f32 {
         self.world
             .chunks
@@ -46,16 +104,46 @@ impl MobWorld<'_> {
     }
     /// `Heightmap.Types.MOTION_BLOCKING`: above the highest blocking block.
     pub fn motion_blocking_height(&self, x: i32, z: i32) -> i32 {
+        let bottom = self.world.bottom_y();
         let top = self.world.top_y();
-        (self.world.bottom_y()..top)
-            .rev()
-            .find(|&y| {
-                let f = self.facts.get(self.world.block(x, y, z));
-                f.full_collision || f.fluid != crate::blocks::Fluid::None
-            })
-            .map_or(self.world.bottom_y(), |y| y + 1)
+        if bottom >= top {
+            return bottom;
+        }
+        let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4)) else {
+            let f = self.facts.get(self.world.block(x, bottom, z));
+            return if f.full_collision || f.fluid != Fluid::None {
+                top
+            } else {
+                bottom
+            };
+        };
+        let min_y = chunk.min_y();
+        for (s, section) in chunk.sections.iter().enumerate().rev() {
+            let sec_lo = min_y + s as i32 * 16;
+            let y_hi = (sec_lo + 16).min(top);
+            let y_lo = sec_lo.max(bottom);
+            if y_lo >= y_hi {
+                continue;
+            }
+            if let Some(v) = section.blocks.uniform() {
+                let f = self.facts.get(BlockStateId(v));
+                if f.full_collision || f.fluid != Fluid::None {
+                    return y_hi;
+                }
+                continue;
+            }
+            for y in (y_lo..y_hi).rev() {
+                let state = BlockStateId(section.get(crate::chunk::index(x, y, z)));
+                let f = self.facts.get(state);
+                if f.full_collision || f.fluid != Fluid::None {
+                    return y + 1;
+                }
+            }
+        }
+        bottom
     }
     /// BlockState.isSolid (the legacy solid flag).
+    #[inline]
     pub fn solid(&self, x: i32, y: i32, z: i32) -> bool {
         self.data.state(self.world.block(x, y, z)).flags & data::SOLID != 0
     }
@@ -63,33 +151,49 @@ impl MobWorld<'_> {
     /// shape stands, or how far into it the block below reaches up, minus one
     /// (negative infinity with neither).
     pub fn block_floor_height(&self, x: i32, y: i32, z: i32) -> f64 {
+        let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4)) else {
+            let empty = VoxelShape::empty();
+            return block_floor_height(&empty, || &empty);
+        };
         let mut scene = SceneCollisions {
             world: self.world,
             binding: self.collision,
             subject: None,
         };
         let mut shape = |y: i32| {
+            let state = chunk.block(x, y, z);
+            if self.facts.is_air(state) {
+                return VoxelShape::empty();
+            }
             self.collision
-                .collision_shape(&mut scene, self.world.block(x, y, z), [x, y, z])
+                .collision_shape(&mut scene, state, [x, y, z])
                 .unwrap_or_else(|_| VoxelShape::empty())
         };
         let here = shape(y);
+        if !here.is_empty() {
+            let empty = VoxelShape::empty();
+            return block_floor_height(&here, || &empty);
+        }
         let below = shape(y - 1);
         block_floor_height(&here, || &below)
     }
+    #[inline]
     pub fn fluid(&self, x: i32, y: i32, z: i32) -> Fluid {
         self.facts.get(self.world.block(x, y, z)).fluid
     }
+    #[inline]
     pub fn block_name(&self, x: i32, y: i32, z: i32) -> &str {
         &self.facts.get(self.world.block(x, y, z)).name
     }
     /// A block state property's value.
+    #[inline]
     pub fn prop(&self, x: i32, y: i32, z: i32, key: &str) -> Option<&str> {
         self.registry
             .state(self.world.block(x, y, z))
             .and_then(|s| s.properties.get(key))
             .map(String::as_str)
     }
+    #[inline]
     pub fn has_tag(&self, tag: &str, block: &str) -> bool {
         self.block_tags.get(tag).is_some_and(|s| s.contains(block))
     }
@@ -103,26 +207,62 @@ impl MobWorld<'_> {
         range_y: i32,
         matches: impl Fn([i32; 3], &str) -> bool,
     ) -> Option<[i32; 3]> {
+        if range_xz < 0 || range_y < 0 {
+            return None;
+        }
         // Visiting order: distance, then x, then y, then +z before -z.
-        let mut best: Option<((i32, i32, i32, bool), [i32; 3])> = None;
-        for dx in -range_xz..=range_xz {
-            for dy in -range_y..=range_y {
-                for dz in -range_xz..=range_xz {
-                    let key = (dx.abs() + dy.abs() + dz.abs(), dx, dy, dz < 0);
-                    if best.is_some_and(|(k, _)| k <= key) {
+        let max_dist = range_xz * 2 + range_y;
+        let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
+        let mut block_at = |x: i32, y: i32, z: i32| -> Option<BlockStateId> {
+            let key = (x >> 4, z >> 4);
+            let chunk = match cached_chunk {
+                Some((k, c)) if k == key => c,
+                _ => {
+                    let c = self.world.chunks.get(&key).map(|c| &**c);
+                    cached_chunk = Some((key, c));
+                    c
+                }
+            };
+            chunk.map(|c| c.block(x, y, z))
+        };
+        for dist in 0..=max_dist {
+            let dx_bound = range_xz.min(dist);
+            for dx in -dx_bound..=dx_bound {
+                let rem_x = dist - dx.abs();
+                if rem_x > range_y + range_xz {
+                    continue;
+                }
+                let x = at[0] + dx;
+                let dy_bound = range_y.min(rem_x);
+                for dy in -dy_bound..=dy_bound {
+                    let rem_y = rem_x - dy.abs();
+                    if rem_y > range_xz {
                         continue;
                     }
-                    let p = [at[0] + dx, at[1] + dy, at[2] + dz];
-                    let state = self.world.block(p[0], p[1], p[2]);
-                    if !self.facts.is_air(state) && matches(p, &self.facts.get(state).name) {
-                        best = Some((key, p));
+                    let y = at[1] + dy;
+                    let z = at[2] + rem_y;
+                    if let Some(state) = block_at(x, y, z)
+                        && !self.facts.is_air(state)
+                        && matches([x, y, z], &self.facts.get(state).name)
+                    {
+                        return Some([x, y, z]);
+                    }
+                    if rem_y > 0 {
+                        let z = at[2] - rem_y;
+                        if let Some(state) = block_at(x, y, z)
+                            && !self.facts.is_air(state)
+                            && matches([x, y, z], &self.facts.get(state).name)
+                        {
+                            return Some([x, y, z]);
+                        }
                     }
                 }
             }
         }
-        best.map(|(_, p)| p)
+        None
     }
     /// Level.clip with COLLIDER shapes (optionally stopping at any fluid): true on a miss.
+    #[inline]
     pub fn clear_between(&self, from: Vec3, to: Vec3, fluids_block: bool) -> bool {
         self.clear_between_for(None, from, to, fluids_block)
     }
@@ -142,13 +282,23 @@ impl MobWorld<'_> {
             binding: self.collision,
             subject: None,
         };
+        let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
         let result = traverse_blocks(from, to, 512, |p: BlockPos| {
-            let state = self.world.block(p.x, p.y, p.z);
-            if fluids_block && self.facts.get(state).fluid != Fluid::None {
-                return Some(());
-            }
+            let key = (p.x >> 4, p.z >> 4);
+            let chunk = match cached_chunk {
+                Some((k, c)) if k == key => c,
+                _ => {
+                    let c = self.world.chunks.get(&key).map(|c| &**c);
+                    cached_chunk = Some((key, c));
+                    c
+                }
+            };
+            let state = chunk?.block(p.x, p.y, p.z);
             if self.facts.is_air(state) {
                 return None;
+            }
+            if fluids_block && self.facts.get(state).fluid != Fluid::None {
+                return Some(());
             }
             let shape = match &context {
                 Some(context) => self
@@ -164,11 +314,13 @@ impl MobWorld<'_> {
         matches!(result, Ok(None))
     }
     /// Level.clip with VISUAL shapes and no fluids: true on a miss.
+    #[inline]
     pub fn visual_clear_between(&self, from: Vec3, to: Vec3) -> bool {
         self.visual_clip(from, to) == Some(None)
     }
     /// Level.clip with VISUAL shapes and no fluids: the block the segment
     /// first hits, if it does.
+    #[inline]
     pub fn visual_hit(&self, from: Vec3, to: Vec3) -> Option<[i32; 3]> {
         self.visual_clip(from, to).flatten()
     }
@@ -178,7 +330,20 @@ impl MobWorld<'_> {
             binding: self.collision,
             subject: None,
         };
-        let state = |x, y, z| self.world.block(x, y, z);
+        let cached_chunk: std::cell::Cell<Option<((i32, i32), Option<&crate::chunk::Chunk>)>> =
+            std::cell::Cell::new(None);
+        let state = |x: i32, y: i32, z: i32| {
+            let key = (x >> 4, z >> 4);
+            let chunk = match cached_chunk.get() {
+                Some((k, c)) if k == key => c,
+                _ => {
+                    let c = self.world.chunks.get(&key).map(|c| &**c);
+                    cached_chunk.set(Some((key, c)));
+                    c
+                }
+            };
+            chunk.map_or_else(|| self.world.block(x, y, z), |c| c.block(x, y, z))
+        };
         visual_clip(self.facts, self.collision, &mut scene, &state, from, to)
     }
     /// Level.clip with COLLIDER shapes and no fluids: where the segment
@@ -189,8 +354,18 @@ impl MobWorld<'_> {
             binding: self.collision,
             subject: None,
         };
+        let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
         let result = traverse_blocks(from, to, 512, |p: BlockPos| {
-            let state = self.world.block(p.x, p.y, p.z);
+            let key = (p.x >> 4, p.z >> 4);
+            let chunk = match cached_chunk {
+                Some((k, c)) if k == key => c,
+                _ => {
+                    let c = self.world.chunks.get(&key).map(|c| &**c);
+                    cached_chunk = Some((key, c));
+                    c
+                }
+            };
+            let state = chunk?.block(p.x, p.y, p.z);
             if self.facts.is_air(state) {
                 return None;
             }
@@ -210,8 +385,18 @@ impl MobWorld<'_> {
             binding: self.collision,
             subject: None,
         };
+        let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
         let result = traverse_blocks(from, to, 512, |p: BlockPos| {
-            let state = self.world.block(p.x, p.y, p.z);
+            let key = (p.x >> 4, p.z >> 4);
+            let chunk = match cached_chunk {
+                Some((k, c)) if k == key => c,
+                _ => {
+                    let c = self.world.chunks.get(&key).map(|c| &**c);
+                    cached_chunk = Some((key, c));
+                    c
+                }
+            };
+            let state = chunk?.block(p.x, p.y, p.z);
             if self.facts.is_air(state) {
                 return None;
             }
@@ -224,6 +409,7 @@ impl MobWorld<'_> {
         result.ok().flatten()
     }
     /// The bounds of the block's collision shape, relative to the block.
+    #[inline]
     pub fn collision_bounds(&self, p: [i32; 3]) -> Option<horizon_core::geometry::Aabb> {
         self.collision_bounds_of(self.world.block(p[0], p[1], p[2]), p)
     }
@@ -233,6 +419,9 @@ impl MobWorld<'_> {
         state: horizon_world::registry::BlockStateId,
         p: [i32; 3],
     ) -> Option<horizon_core::geometry::Aabb> {
+        if self.facts.is_air(state) {
+            return None;
+        }
         let mut scene = SceneCollisions {
             world: self.world,
             binding: self.collision,
@@ -244,19 +433,23 @@ impl MobWorld<'_> {
             .bounds()
     }
     /// LivingEntity.hasLineOfSight: eye to eye within 128 blocks.
+    #[inline]
     pub fn line_of_sight(&self, from_eye: Vec3, to: Vec3) -> bool {
         self.line_of_sight_for(None, from_eye, to)
     }
     /// The same for a viewer standing at `feet_y` (its collision context).
+    #[inline]
     pub fn line_of_sight_for(&self, feet_y: Option<f64>, from_eye: Vec3, to: Vec3) -> bool {
-        let d =
-            (to.x - from_eye.x).powi(2) + (to.y - from_eye.y).powi(2) + (to.z - from_eye.z).powi(2);
-        if d > 128.0 * 128.0 {
+        let dx = to.x - from_eye.x;
+        let dy = to.y - from_eye.y;
+        let dz = to.z - from_eye.z;
+        if dx * dx + dy * dy + dz * dz > 128.0 * 128.0 {
             return false;
         }
         self.clear_between_for(feet_y, from_eye, to, false)
     }
     /// Level.canSeeSky: sky light 15 at the position (no roof above).
+    #[inline]
     pub fn can_see_sky(&self, x: i32, y: i32, z: i32) -> bool {
         if self.nether {
             return false;
@@ -279,11 +472,13 @@ impl MobWorld<'_> {
     }
     /// Level.isRainingAt: the precipitation at the position is rain, not snow
     /// or none.
+    #[inline]
     pub fn raining_at(&self, x: i32, y: i32, z: i32) -> bool {
         self.precipitation_at(x, y, z) == Some(true)
     }
     /// Level.getLightLevelDependentMagicValue: the dimension's brightness curve
     /// at the raw (sky darkened) light level.
+    #[inline]
     pub fn brightness(&self, x: i32, y: i32, z: i32) -> f32 {
         let light = self.world.light(x, y, z);
         let sky = i32::from(light >> 4) - self.sky_darken();
@@ -293,6 +488,7 @@ impl MobWorld<'_> {
         let base = f / (4.0 - 3.0 * f);
         if self.nether { 0.1 + base * 0.9 } else { base }
     }
+    #[inline]
     pub fn sky_darken(&self) -> i32 {
         if self.daylight { 0 } else { 11 }
     }
@@ -338,15 +534,42 @@ impl MobWorld<'_> {
     /// The other mobs whose boxes may meet `area` (callers test the boxes),
     /// in snapshot order: through the grid when there is one, else all.
     pub fn others_near(&self, area: Aabb) -> impl Iterator<Item = &Seen> {
-        let mut near = Vec::new();
-        let indexed = self
-            .others_grid
-            .is_some_and(|grid| grid.candidates(area, &mut near));
-        let all = (!indexed).then(|| self.others.iter());
-        near.into_iter()
-            .map(|i| &self.others[i as usize])
-            .chain(all.into_iter().flatten())
+        if self.others.is_empty() {
+            return OthersNear {
+                others: self.others,
+                indices: None,
+                pos: 0,
+            };
+        }
+        if let Some(grid) = self.others_grid {
+            let mut near = NEAR_POOL
+                .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if grid.candidates(area, &mut near) {
+                return OthersNear {
+                    others: self.others,
+                    indices: Some(near),
+                    pos: 0,
+                };
+            }
+            near.clear();
+            let _ = NEAR_POOL.try_with(|pool| {
+                if let Ok(mut pool) = pool.try_borrow_mut()
+                    && pool.len() < 8
+                {
+                    pool.push(near);
+                }
+            });
+        }
+        OthersNear {
+            others: self.others,
+            indices: None,
+            pos: 0,
+        }
     }
+    #[inline]
     pub fn seen(&self, id: u32) -> Option<&Seen> {
         match self.others_index {
             Some(index) => index
@@ -363,33 +586,38 @@ impl MobWorld<'_> {
         range: f64,
         pred: impl Fn(&Seen) -> bool + 's,
     ) -> impl Iterator<Item = &'s Seen> + 's {
-        // A position within `range` puts the box's bottom face in this area
-        // (one block wider, as the box test is strict).
-        let r = range + 1.0;
-        let area = Aabb::new(
-            Vec3::new(from.x - r, from.y - r, from.z - r),
-            Vec3::new(from.x + r, from.y + r, from.z + r),
-        );
-        let mut v: Vec<&Seen> = self
-            .others_near(area)
-            .filter(|s| {
-                s.alive
-                    && (s.position.x - from.x).abs() <= range
-                    && (s.position.y - from.y).abs() <= range
-                    && (s.position.z - from.z).abs() <= range
-            })
-            .filter(move |s| pred(s))
-            .collect();
-        v.sort_by(|a, b| {
-            let da = (a.position.x - from.x).powi(2)
-                + (a.position.y - from.y).powi(2)
-                + (a.position.z - from.z).powi(2);
-            let db = (b.position.x - from.x).powi(2)
-                + (b.position.y - from.y).powi(2)
-                + (b.position.z - from.z).powi(2);
-            da.total_cmp(&db)
-        });
-        v.into_iter()
+        let mut v: Vec<(f64, &'s Seen)> = Vec::new();
+        if !self.others.is_empty() {
+            // A position within `range` puts the box's bottom face in this area
+            // (one block wider, as the box test is strict).
+            let r = range + 1.0;
+            let area = Aabb::new(
+                Vec3::new(from.x - r, from.y - r, from.z - r),
+                Vec3::new(from.x + r, from.y + r, from.z + r),
+            );
+            for s in self.others_near(area) {
+                if !s.alive {
+                    continue;
+                }
+                let dx = s.position.x - from.x;
+                if dx.abs() > range {
+                    continue;
+                }
+                let dy = s.position.y - from.y;
+                if dy.abs() > range {
+                    continue;
+                }
+                let dz = s.position.z - from.z;
+                if dz.abs() > range || !pred(s) {
+                    continue;
+                }
+                v.push((dx * dx + dy * dy + dz * dz, s));
+            }
+            if v.len() > 1 {
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+        }
+        v.into_iter().map(|(_, s)| s)
     }
 }
 
@@ -406,7 +634,6 @@ pub fn visual_clip<W: DynamicCollisionWorld>(
     from: Vec3,
     to: Vec3,
 ) -> Option<Option<[i32; 3]>> {
-    let full = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
     let result = traverse_blocks(from, to, 512, |p: BlockPos| {
         let id = state(p.x, p.y, p.z);
         if facts.is_air(id) {
@@ -421,10 +648,9 @@ pub fn visual_clip<W: DynamicCollisionWorld>(
             return None;
         }
         if matches!(name, "mud" | "soul_sand" | "powder_snow") {
-            return full
-                .move_by(Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)))
-                .clip(from, to)
-                .map(|_| [p.x, p.y, p.z]);
+            let lo = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+            let hi = Vec3::new(lo.x + 1.0, lo.y + 1.0, lo.z + 1.0);
+            return Aabb::new(lo, hi).clip(from, to).map(|_| [p.x, p.y, p.z]);
         }
         let shape = collision.collision_shape(scene, id, [p.x, p.y, p.z]).ok()?;
         shape.clip(from, to, p).map(|_| [p.x, p.y, p.z])

@@ -18,7 +18,6 @@ use super::{
 };
 use crate::beehive::BeehiveExt;
 use horizon_core::random::{LegacyRandom, RandomSource};
-use std::collections::HashMap;
 
 const FLAG_ROLL: u8 = 2;
 const FLAG_HAS_STUNG: u8 = 4;
@@ -78,15 +77,19 @@ impl Default for Bee {
     }
 }
 
+#[inline]
 fn st(m: &mut Mob) -> &mut Bee {
     m.extra.bee.get_or_insert_with(Default::default)
 }
+#[inline]
 pub fn get(m: &Mob) -> Option<&Bee> {
     m.extra.bee.as_deref()
 }
+#[inline]
 fn flag(m: &Mob, f: u8) -> bool {
     get(m).is_some_and(|b| b.flags & f != 0)
 }
+#[inline]
 fn set_flag(m: &mut Mob, f: u8, value: bool) {
     let b = st(m);
     if value {
@@ -95,12 +98,15 @@ fn set_flag(m: &mut Mob, f: u8, value: bool) {
         b.flags &= !f;
     }
 }
+#[inline]
 pub fn has_nectar(m: &Mob) -> bool {
     flag(m, FLAG_HAS_NECTAR)
 }
+#[inline]
 pub fn has_stung(m: &Mob) -> bool {
     flag(m, FLAG_HAS_STUNG)
 }
+#[inline]
 pub fn rolling(m: &Mob) -> bool {
     flag(m, FLAG_ROLL)
 }
@@ -116,15 +122,20 @@ pub fn set_synced(m: &mut Mob, flags: Option<u8>, anger_end: Option<i64>) {
     }
 }
 /// `Bee.setHasNectar`: nectar resets the time without it.
+#[inline]
 pub fn set_has_nectar(m: &mut Mob, value: bool) {
+    let b = st(m);
     if value {
-        st(m).ticks_without_nectar = 0;
+        b.ticks_without_nectar = 0;
+        b.flags |= FLAG_HAS_NECTAR;
+    } else {
+        b.flags &= !FLAG_HAS_NECTAR;
     }
-    set_flag(m, FLAG_HAS_NECTAR, value);
 }
 pub fn set_has_stung(m: &mut Mob, value: bool) {
     set_flag(m, FLAG_HAS_STUNG, value);
 }
+#[inline]
 pub fn pollinating(m: &Mob) -> bool {
     m.species() == Species::Bee && get(m).is_some_and(|b| b.pollinating)
 }
@@ -197,6 +208,7 @@ pub fn draw_cooldowns(m: &mut Mob) {
 // --- NeutralMob -------------------------------------------------------------
 
 /// `NeutralMob.isAngry`.
+#[inline]
 pub fn angry(m: &Mob, w: &MobWorld) -> bool {
     get(m).is_some_and(|b| b.anger_end > 0 && b.anger_end - w.game_time > 0)
 }
@@ -215,11 +227,6 @@ pub fn forgive_dead_player(m: &mut Mob) {
         stop_being_angry(m);
     }
 }
-/// `Bee.startPersistentAngerTimer`: 20 to 39 seconds.
-fn start_anger_timer(m: &mut Mob, w: &MobWorld) {
-    let ticks = next_int(m, 400, 780);
-    st(m).anger_end = w.game_time + i64::from(ticks);
-}
 /// `NeutralMob.isValidPlayerTarget`: not creative or spectator, and not on
 /// Peaceful.
 fn valid_player_target(w: &MobWorld) -> bool {
@@ -232,33 +239,36 @@ fn valid_player_target(w: &MobWorld) -> bool {
 fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     let previous = m.ai.target;
     let angry_at = get(m).and_then(|b| b.angry_at);
-    let dead_mob = |who: Who| match who {
-        Who::Mob(id) => w.seen(id).is_none_or(|s| !s.alive),
-        Who::Player => false,
-    };
+    if previous.is_none() && angry_at.is_none() {
+        return;
+    }
     if let Some(p) = previous
-        && dead_mob(p)
         && angry_at == Some(p)
+        && matches!(p, Who::Mob(id) if w.seen(id).is_none_or(|s| !s.alive))
     {
         stop_being_angry(m);
         return;
     }
-    if let Some(target) = m.ai.target
+    if let Some(target) = previous
         && angry_at != Some(target)
     {
-        st(m).angry_at = Some(target);
-        start_anger_timer(m, w);
+        let ticks = next_int(m, 400, 780);
+        let b = st(m);
+        b.angry_at = Some(target);
+        b.anger_end = w.game_time + i64::from(ticks);
     }
-    if angry_at.is_some() && !angry(m, w) {
-        stop_being_angry(m);
-    }
-    if angry_at == Some(Who::Player) && !valid_player_target(w) {
+    if angry_at.is_some()
+        && (!angry(m, w) || (angry_at == Some(Who::Player) && !valid_player_target(w)))
+    {
         stop_being_angry(m);
     }
 }
 /// `beeCanTarget`: angry and still armed.
+#[inline]
 fn can_target(m: &Mob, w: &MobWorld) -> bool {
-    angry(m, w) && !has_stung(m)
+    get(m).is_some_and(|b| {
+        b.anger_end > 0 && b.anger_end - w.game_time > 0 && b.flags & FLAG_HAS_STUNG == 0
+    })
 }
 
 // --- the bee's ticks ----------------------------------------------------------
@@ -266,17 +276,16 @@ fn can_target(m: &Mob, w: &MobWorld) -> bool {
 /// `Bee.tick` after `super.tick()`: nectar drips (positions drawn from the
 /// level's random even on the server), then the roll.
 pub fn tick(m: &mut Mob, level_random: &mut LegacyRandom) {
-    if has_nectar(m) && get(m).is_some_and(|b| b.crops_grown < 10) && m.random.next_float() < 0.05 {
+    let b = m.extra.bee.get_or_insert_with(Default::default);
+    if b.flags & FLAG_HAS_NECTAR != 0 && b.crops_grown < 10 && m.random.next_float() < 0.05 {
         let mut i = 0;
         while i < m.random.next_int_bound(2).unwrap_or(0) + 1 {
             let _ = (level_random.next_double(), level_random.next_double());
             i += 1;
         }
     }
-    let roll = rolling(m);
-    let b = st(m);
     b.roll_o = b.roll;
-    b.roll = if roll {
+    b.roll = if b.flags & FLAG_ROLL != 0 {
         (b.roll + 0.2).min(1.0)
     } else {
         (b.roll - 0.24).max(0.0)
@@ -284,51 +293,68 @@ pub fn tick(m: &mut Mob, level_random: &mut LegacyRandom) {
 }
 /// `Bee.aiStep` after `super.aiStep()`.
 pub fn ai_step(m: &mut Mob, w: &MobWorld) {
-    let b = st(m);
-    for c in [
-        &mut b.stay_out_of_hive,
-        &mut b.hive_cooldown,
-        &mut b.flower_cooldown,
-    ] {
-        if *c > 0 {
-            *c -= 1;
+    let (armed_angry, has_hive) = {
+        let b = st(m);
+        if b.stay_out_of_hive > 0 {
+            b.stay_out_of_hive -= 1;
         }
-    }
-    let close = m
-        .target_info(w)
-        .is_some_and(|t| m.distance_sqr(t.position) < 4.0);
-    let roll = angry(m, w) && !has_stung(m) && close;
+        if b.hive_cooldown > 0 {
+            b.hive_cooldown -= 1;
+        }
+        if b.flower_cooldown > 0 {
+            b.flower_cooldown -= 1;
+        }
+        (
+            b.anger_end > 0 && b.anger_end - w.game_time > 0 && b.flags & FLAG_HAS_STUNG == 0,
+            b.hive.is_some(),
+        )
+    };
+    let roll = armed_angry
+        && m.target_info(w)
+            .is_some_and(|t| m.distance_sqr(t.position) < 4.0);
     set_flag(m, FLAG_ROLL, roll);
-    if m.age.is_multiple_of(20) && !hive_valid(m, w) {
+    if has_hive && m.age.is_multiple_of(20) && !hive_valid(m, w) {
         st(m).hive = None;
     }
 }
 /// `Bee.customServerAiStep`: drowning, the sting's slow death, the time
 /// without nectar and the anger.
 pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
-    let stung = has_stung(m);
     let in_water = m.fluids.in_water;
-    let b = st(m);
-    b.under_water = if in_water { b.under_water + 1 } else { 0 };
-    if b.under_water > 20 {
-        m.damage(1.0, Damage::of(DamageKind::Drown));
-    }
-    if stung {
+    let (drown, stung) = {
         let b = st(m);
-        b.time_since_sting += 1;
-        let t = b.time_since_sting;
-        if t % 5 == 0
-            && m.random
-                .next_int_bound((1200 - t).clamp(1, 1200))
-                .unwrap_or(1)
-                == 0
-        {
-            let health = m.health;
-            m.damage(health, Damage::of(DamageKind::Generic));
+        b.under_water = if in_water { b.under_water + 1 } else { 0 };
+        let drown = b.under_water > 20;
+        let stung = b.flags & FLAG_HAS_STUNG != 0;
+        if !drown && !stung && b.flags & FLAG_HAS_NECTAR == 0 {
+            b.ticks_without_nectar += 1;
         }
-    }
-    if !has_nectar(m) {
-        st(m).ticks_without_nectar += 1;
+        (drown, stung)
+    };
+    if drown || stung {
+        if drown {
+            m.damage(1.0, Damage::of(DamageKind::Drown));
+        }
+        if stung {
+            let t = {
+                let b = st(m);
+                b.time_since_sting += 1;
+                b.time_since_sting
+            };
+            if t % 5 == 0
+                && m.random
+                    .next_int_bound((1200 - t).clamp(1, 1200))
+                    .unwrap_or(1)
+                    == 0
+            {
+                let health = m.health;
+                m.damage(health, Damage::of(DamageKind::Generic));
+            }
+        }
+        let b = st(m);
+        if b.flags & FLAG_HAS_NECTAR == 0 {
+            b.ticks_without_nectar += 1;
+        }
     }
     update_persistent_anger(m, cx.w);
 }
@@ -394,11 +420,15 @@ fn block_pos(m: &Mob) -> [i32; 3] {
     ]
 }
 /// `Bee.closerThan`: `Vec3i.closerThan` from the bee's block.
+#[inline]
 fn closer_than(m: &Mob, p: [i32; 3], dist: i32) -> bool {
     let b = block_pos(m);
-    let d = |i: usize| f64::from(p[i] - b[i]);
-    d(0) * d(0) + d(1) * d(1) + d(2) * d(2) < f64::from(dist * dist)
+    let dx = f64::from(p[0] - b[0]);
+    let dy = f64::from(p[1] - b[1]);
+    let dz = f64::from(p[2] - b[2]);
+    dx * dx + dy * dy + dz * dz < f64::from(dist * dist)
 }
+#[inline]
 fn too_far(m: &Mob, p: [i32; 3]) -> bool {
     !closer_than(m, p, 48)
 }
@@ -413,35 +443,54 @@ fn hive_entity<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a crate::beehive::Beehi
         _ => None,
     }
 }
+#[inline]
 fn hive_valid(m: &Mob, w: &MobWorld) -> bool {
     hive_entity(m, w).is_some()
 }
 /// `BeehiveBlockEntity.isFireNearby`: fire (not soul fire) next to the hive.
 fn hive_near_fire(m: &Mob, w: &MobWorld) -> bool {
-    let Some(h) = get(m).and_then(|b| b.hive).filter(|_| hive_valid(m, w)) else {
+    let Some(h) = get(m).and_then(|b| b.hive) else {
         return false;
     };
-    (-1..=1).any(|dx| {
-        (-1..=1).any(|dy| {
-            (-1..=1).any(|dz| w.block_name(h[0] + dx, h[1] + dy, h[2] + dz) == "minecraft:fire")
-        })
-    })
+    if too_far(m, h)
+        || !matches!(
+            w.world.block_entities.get(&(h[0], h[1], h[2])),
+            Some(crate::containers::BlockEntity::Beehive(_))
+        )
+    {
+        return false;
+    }
+    for dx in -1..=1 {
+        let x = h[0] + dx;
+        for dy in -1..=1 {
+            let y = h[1] + dy;
+            for dz in -1..=1 {
+                if w.block_name(x, y, h[2] + dz) == "minecraft:fire" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 /// `EnvironmentAttributes.BEES_STAY_IN_HIVE`: the overworld's night, or rain.
+#[inline]
 pub fn bees_stay_in_hive(w: &MobWorld) -> bool {
-    let night = !w.nether && !w.end && (12542..23460).contains(&w.day_time.rem_euclid(24000));
-    night || w.raining
-}
-fn tired_of_looking_for_nectar(m: &Mob) -> bool {
-    get(m).is_some_and(|b| b.ticks_without_nectar > 3600)
+    w.raining || (!w.nether && !w.end && (12542..23460).contains(&w.day_time.rem_euclid(24000)))
 }
 /// `Bee.wantsToEnterHive`.
 fn wants_to_enter_hive(m: &Mob, w: &MobWorld) -> bool {
     let Some(b) = get(m) else { return false };
-    if b.stay_out_of_hive > 0 || b.pollinating || has_stung(m) || m.ai.target.is_some() {
+    if b.stay_out_of_hive > 0
+        || b.pollinating
+        || b.flags & FLAG_HAS_STUNG != 0
+        || m.ai.target.is_some()
+    {
         return false;
     }
-    (has_nectar(m) || tired_of_looking_for_nectar(m) || bees_stay_in_hive(w))
+    (b.flags & FLAG_HAS_NECTAR != 0
+        || b.ticks_without_nectar > 3600
+        || bees_stay_in_hive(w))
         && !hive_near_fire(m, w)
 }
 /// `Bee.setHivePos`.
@@ -453,9 +502,11 @@ pub fn set_flower(m: &mut Mob, flower: Option<[i32; 3]>) {
     st(m).flower = flower;
 }
 /// `Bee.dropOffNectar`.
+#[inline]
 pub fn drop_off_nectar(m: &mut Mob) {
-    set_has_nectar(m, false);
-    st(m).crops_grown = 0;
+    let b = st(m);
+    b.flags &= !FLAG_HAS_NECTAR;
+    b.crops_grown = 0;
 }
 /// `Bee.setStayOutOfHiveCountdown`: the bee will not enter a hive for 400
 /// ticks (the hive passes that when a sedated hive lets its bees out).
@@ -468,9 +519,10 @@ fn drop_hive(m: &mut Mob) {
     b.hive_cooldown = 200;
 }
 fn drop_flower(m: &mut Mob) {
-    st(m).flower = None;
     let cooldown = next_int(m, 20, 60);
-    st(m).flower_cooldown = cooldown;
+    let b = st(m);
+    b.flower = None;
+    b.flower_cooldown = cooldown;
 }
 /// `Bee.attractsBees`.
 pub fn attracts_bees(w: &MobWorld, p: [i32; 3]) -> bool {
@@ -483,27 +535,6 @@ pub fn attracts_bees(w: &MobWorld, p: [i32; 3]) -> bool {
     }
     name != "minecraft:sunflower" || w.prop(p[0], p[1], p[2], "half") == Some("upper")
 }
-/// `BlockPos.withinBoxByManhattanDistance`: nearest first by Manhattan
-/// distance, then x, y, and +z before -z.
-fn manhattan_box(o: [i32; 3], rx: i32, ry: i32, rz: i32) -> Vec<[i32; 3]> {
-    let mut out = Vec::new();
-    for depth in 0..=rx + ry + rz {
-        let max_x = rx.min(depth);
-        for x in -max_x..=max_x {
-            let max_y = ry.min(depth - x.abs());
-            for y in -max_y..=max_y {
-                let z = depth - x.abs() - y.abs();
-                if z <= rz {
-                    out.push([o[0] + x, o[1] + y, o[2] + z]);
-                    if z != 0 {
-                        out.push([o[0] + x, o[1] + y, o[2] - z]);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
 /// `Bee.pathfindRandomlyTowards`.
 fn pathfind_randomly_towards(m: &mut Mob, w: &MobWorld, p: [i32; 3]) {
     let target = [
@@ -512,7 +543,7 @@ fn pathfind_randomly_towards(m: &mut Mob, w: &MobWorld, p: [i32; 3]) {
         f64::from(p[2]) + 0.5,
     ];
     let here = block_pos(m);
-    let y_delta = target[1] as i32 - here[1];
+    let y_delta = p[1] - here[1];
     let y_adjust = if y_delta > 2 {
         4
     } else if y_delta < -2 {
@@ -536,6 +567,7 @@ fn pathfind_randomly_towards(m: &mut Mob, w: &MobWorld, p: [i32; 3]) {
 // --- goals ----------------------------------------------------------------------
 
 /// `BaseBeeGoal`: none of these run while the bee is angry.
+#[inline]
 fn calm(m: &Mob, w: &MobWorld) -> bool {
     !angry(m, w)
 }
@@ -619,26 +651,36 @@ impl Goal for EnterHive {
         0
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let close = get(m).and_then(|b| b.hive).is_some_and(|h| {
-            let d = |i: usize, v: f64| f64::from(h[i]) + 0.5 - v;
-            let (x, y, z) = (d(0, m.position.x), d(1, m.position.y), d(2, m.position.z));
-            x * x + y * y + z * z < 4.0
-        });
-        let mut enter = false;
-        if close && wants_to_enter_hive(m, cx.w) {
-            match hive_entity(m, cx.w).map(|h| h.full()) {
-                Some(false) => enter = true,
-                Some(true) => st(m).hive = None,
-                None => {}
-            }
+        let Some(h) = get(m).and_then(|b| b.hive) else {
+            return false;
+        };
+        let x = f64::from(h[0]) + 0.5 - m.position.x;
+        let y = f64::from(h[1]) + 0.5 - m.position.y;
+        let z = f64::from(h[2]) + 0.5 - m.position.z;
+        if !(x * x + y * y + z * z < 4.0) || !wants_to_enter_hive(m, cx.w) {
+            return false;
         }
+        let enter = match hive_entity(m, cx.w).map(|h| h.full()) {
+            Some(false) => true,
+            Some(true) => {
+                st(m).hive = None;
+                false
+            }
+            None => false,
+        };
         enter && calm(m, cx.w)
     }
     fn can_continue(&mut self, _m: &mut Mob, _cx: &mut Cx) -> bool {
         false
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if let Some(hive) = get(m).and_then(|b| b.hive).filter(|_| hive_valid(m, cx.w)) {
+        if let Some(hive) = get(m).and_then(|b| b.hive)
+            && !too_far(m, hive)
+            && matches!(
+                cx.w.world.block_entities.get(&(hive[0], hive[1], hive[2])),
+                Some(crate::containers::BlockEntity::Beehive(_))
+            )
+        {
             cx.events.push(MobEvent::EnterHive { mob: m.id, hive });
         }
     }
@@ -658,8 +700,11 @@ impl Goal for ValidateHive {
         0
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let cooldown = get(m).map_or(0, |b| b.validate_hive_cooldown);
-        cx.w.game_time > self.last + i64::from(cooldown) && calm(m, cx.w)
+        let Some(b) = get(m) else {
+            return cx.w.game_time > self.last;
+        };
+        cx.w.game_time > self.last + i64::from(b.validate_hive_cooldown)
+            && !(b.anger_end > 0 && b.anger_end - cx.w.game_time > 0)
     }
     fn can_continue(&mut self, _m: &mut Mob, _cx: &mut Cx) -> bool {
         false
@@ -667,7 +712,11 @@ impl Goal for ValidateHive {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(h) = get(m).and_then(|b| b.hive)
             && cx.w.world.loaded(h[0], h[2])
-            && !hive_valid(m, cx.w)
+            && (too_far(m, h)
+                || !matches!(
+                    cx.w.world.block_entities.get(&(h[0], h[1], h[2])),
+                    Some(crate::containers::BlockEntity::Beehive(_))
+                ))
         {
             drop_hive(m);
         }
@@ -689,8 +738,11 @@ impl Goal for ValidateFlower {
         0
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let cooldown = get(m).map_or(0, |b| b.validate_flower_cooldown);
-        cx.w.game_time > self.last + i64::from(cooldown) && calm(m, cx.w)
+        let Some(b) = get(m) else {
+            return cx.w.game_time > self.last;
+        };
+        cx.w.game_time > self.last + i64::from(b.validate_flower_cooldown)
+            && !(b.anger_end > 0 && b.anger_end - cx.w.game_time > 0)
     }
     fn can_continue(&mut self, _m: &mut Mob, _cx: &mut Cx) -> bool {
         false
@@ -716,7 +768,7 @@ struct Pollinate {
     ticks: i32,
     /// `unreachableFlowerCache`: flowers and the game time until which they
     /// count as out of reach.
-    unreachable: HashMap<[i32; 3], i64>,
+    unreachable: crate::fast_hash::FxHashMap<[i32; 3], i64>,
 }
 impl Pollinate {
     fn long_enough(&self) -> bool {
@@ -724,24 +776,49 @@ impl Pollinate {
     }
     /// `findNearbyFlower`: the first reachable flower, nearest first.
     fn find_flower(&mut self, m: &mut Mob, w: &MobWorld) -> Option<[i32; 3]> {
-        let mut cache = HashMap::new();
+        let o = block_pos(m);
+        let prev_empty = self.unreachable.is_empty();
+        let mut cache = crate::fast_hash::FxHashMap::default();
         let mut found = None;
-        for p in manhattan_box(block_pos(m), 5, 5, 5) {
-            if !attracts_bees(w, p) {
-                continue;
+        'search: for depth in 0..=15_i32 {
+            let max_x = 5_i32.min(depth);
+            for x in -max_x..=max_x {
+                let rem = depth - x.abs();
+                let max_y = 5_i32.min(rem);
+                if rem - max_y > 5 {
+                    continue;
+                }
+                let ox = o[0] + x;
+                for y in -max_y..=max_y {
+                    let z = rem - y.abs();
+                    if z <= 5 {
+                        let oy = o[1] + y;
+                        let count = if z != 0 { 2 } else { 1 };
+                        let candidates = [[ox, oy, o[2] + z], [ox, oy, o[2] - z]];
+                        for &p in &candidates[..count] {
+                            if !attracts_bees(w, p) {
+                                continue;
+                            }
+                            if !prev_empty
+                                && let Some(&until) = self.unreachable.get(&p)
+                                && w.game_time < until
+                            {
+                                cache.insert(p, until);
+                                continue;
+                            }
+                            if m.create_path_to(w, p, 1).is_some_and(|path| path.reached) {
+                                found = Some(p);
+                                break 'search;
+                            }
+                            cache.insert(p, w.game_time + 600);
+                        }
+                    }
+                }
             }
-            let until = self.unreachable.get(&p).copied().unwrap_or(i64::MIN);
-            if w.game_time < until {
-                cache.insert(p, until);
-                continue;
-            }
-            if m.create_path_to(w, p, 1).is_some_and(|path| path.reached) {
-                found = Some(p);
-                break;
-            }
-            cache.insert(p, w.game_time + 600);
         }
-        self.unreachable = cache;
+        if !prev_empty || !cache.is_empty() {
+            self.unreachable = cache;
+        }
         found
     }
     fn set_wanted(&self, m: &mut Mob) {
@@ -762,10 +839,11 @@ impl Goal for Pollinate {
         MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let usable =
-            if get(m).is_some_and(|b| b.flower_cooldown > 0) || has_nectar(m) || cx.w.raining {
-                false
-            } else if let Some(p) = self.find_flower(m, cx.w) {
+        let blocked = cx.w.raining
+            || get(m).is_some_and(|b| b.flower_cooldown > 0 || b.flags & FLAG_HAS_NECTAR != 0);
+        let usable = if blocked {
+            false
+        } else if let Some(p) = self.find_flower(m, cx.w) {
                 st(m).flower = Some(p);
                 let at = [
                     f64::from(p[0]) + 0.5,
@@ -782,29 +860,35 @@ impl Goal for Pollinate {
         usable && calm(m, cx.w)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let go = if !pollinating(m) || get(m).is_none_or(|b| b.flower.is_none()) || cx.w.raining {
-            false
-        } else if self.long_enough() {
-            m.random.next_float() < 0.2
-        } else {
-            true
-        };
+        if cx.w.raining
+            || m.species() != Species::Bee
+            || get(m).is_none_or(|b| !b.pollinating || b.flower.is_none())
+        {
+            return false;
+        }
+        let go = !self.long_enough() || m.random.next_float() < 0.2;
         go && calm(m, cx.w)
     }
     fn start(&mut self, m: &mut Mob, _cx: &mut Cx) {
         self.successful = 0;
         self.ticks = 0;
         self.last_sound = 0;
-        set_pollinating(m, true);
-        st(m).ticks_without_nectar = 0;
+        let b = st(m);
+        b.pollinating = true;
+        b.ticks_without_nectar = 0;
+        m.ai.look.kind = LookKind::Fixed;
     }
     fn stop(&mut self, m: &mut Mob, _cx: &mut Cx) {
-        if self.long_enough() {
-            set_has_nectar(m, true);
+        let long_enough = self.long_enough();
+        let b = st(m);
+        if long_enough {
+            b.ticks_without_nectar = 0;
+            b.flags |= FLAG_HAS_NECTAR;
         }
-        set_pollinating(m, false);
+        b.pollinating = false;
+        b.flower_cooldown = 200;
+        m.ai.look.kind = LookKind::Default;
         m.nav_stop();
-        st(m).flower_cooldown = 200;
     }
     fn every_tick(&self) -> bool {
         true
@@ -815,9 +899,12 @@ impl Goal for Pollinate {
         };
         self.ticks += 1;
         if self.ticks > 600 {
-            drop_flower(m);
-            set_pollinating(m, false);
-            st(m).flower_cooldown = 200;
+            let _ = next_int(m, 20, 60);
+            let b = st(m);
+            b.flower = None;
+            b.pollinating = false;
+            b.flower_cooldown = 200;
+            m.ai.look.kind = LookKind::Default;
             return;
         }
         let flower = [
@@ -876,10 +963,19 @@ impl Goal for LocateHive {
         0
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let b = get(m);
-        let usable = b.is_some_and(|b| b.hive_cooldown == 0 && b.hive.is_none())
-            && wants_to_enter_hive(m, cx.w);
-        usable && calm(m, cx.w)
+        let Some(b) = get(m) else {
+            return false;
+        };
+        b.hive_cooldown == 0
+            && b.hive.is_none()
+            && b.stay_out_of_hive <= 0
+            && !b.pollinating
+            && b.flags & FLAG_HAS_STUNG == 0
+            && m.ai.target.is_none()
+            && !(b.anger_end > 0 && b.anger_end - cx.w.game_time > 0)
+            && (b.flags & FLAG_HAS_NECTAR != 0
+                || b.ticks_without_nectar > 3600
+                || bees_stay_in_hive(cx.w))
     }
     fn can_continue(&mut self, _m: &mut Mob, _cx: &mut Cx) -> bool {
         false
@@ -887,12 +983,15 @@ impl Goal for LocateHive {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         st(m).hive_cooldown = 200;
         let hives = hives_with_space(m, cx.w);
+        if hives.is_empty() {
+            return;
+        }
         let b = st(m);
         let pick = hives
             .iter()
             .find(|h| !b.hive_blacklist.contains(h))
             .copied();
-        if pick.is_none() && !hives.is_empty() {
+        if pick.is_none() {
             b.hive_blacklist.clear();
         }
         b.hive = pick.or_else(|| hives.first().copied()).or(b.hive);
@@ -903,23 +1002,38 @@ impl Goal for LocateHive {
 /// within 20 blocks whose hive has room, nearest first.
 fn hives_with_space(m: &Mob, w: &MobWorld) -> Vec<[i32; 3]> {
     let here = block_pos(m);
-    let dist = |p: &[i32; 3]| {
-        let d = |i: usize| i64::from(p[i] - here[i]);
-        d(0) * d(0) + d(1) * d(1) + d(2) * d(2)
-    };
-    let mut hives: Vec<[i32; 3]> = w
-        .world
-        .block_entities
-        .iter()
-        .filter_map(|(&(x, y, z), e)| match e {
-            crate::containers::BlockEntity::Beehive(h) if !h.full() => Some([x, y, z]),
-            _ => None,
-        })
-        .filter(|p| {
-            dist(p) <= 20 * 20 && w.has_tag("minecraft:beehives", w.block_name(p[0], p[1], p[2]))
-        })
-        .collect();
-    hives.sort_by_key(|p| (dist(p), *p));
+    let mut hives: Vec<[i32; 3]> = Vec::new();
+    for (&(x, y, z), e) in &w.world.block_entities {
+        let crate::containers::BlockEntity::Beehive(h) = e else {
+            continue;
+        };
+        let dx = i64::from(x - here[0]);
+        if dx.abs() > 20 {
+            continue;
+        }
+        let dy = i64::from(y - here[1]);
+        if dy.abs() > 20 {
+            continue;
+        }
+        let dz = i64::from(z - here[2]);
+        if dz.abs() > 20 {
+            continue;
+        }
+        if dx * dx + dy * dy + dz * dz <= 20 * 20
+            && !h.full()
+            && w.has_tag("minecraft:beehives", w.block_name(x, y, z))
+        {
+            hives.push([x, y, z]);
+        }
+    }
+    if hives.len() > 1 {
+        hives.sort_unstable_by_key(|&p| {
+            let dx = i64::from(p[0] - here[0]);
+            let dy = i64::from(p[1] - here[1]);
+            let dz = i64::from(p[2] - here[2]);
+            (dx * dx + dy * dy + dz * dz, p)
+        });
+    }
     hives
 }
 
@@ -941,13 +1055,13 @@ impl GoToHive {
     }
     fn drop_and_blacklist(&mut self, m: &mut Mob) {
         let b = st(m);
-        if let Some(h) = b.hive {
+        if let Some(h) = b.hive.take() {
             b.hive_blacklist.push(h);
             while b.hive_blacklist.len() > 3 {
                 b.hive_blacklist.remove(0);
             }
         }
-        drop_hive(m);
+        b.hive_cooldown = 200;
     }
     fn pathfind_directly(m: &mut Mob, w: &MobWorld, p: [i32; 3]) -> bool {
         let close_enough = if closer_than(m, p, 3) { 1 } else { 2 };
@@ -966,16 +1080,28 @@ impl Goal for GoToHive {
         MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let usable = get(m).and_then(|b| b.hive).is_some_and(|h| {
-            !too_far(m, h)
-                && m.ai.home.is_none()
-                && wants_to_enter_hive(m, cx.w)
-                && !Self::reached(m, h)
-                && cx
-                    .w
-                    .has_tag("minecraft:beehives", cx.w.block_name(h[0], h[1], h[2]))
-        });
-        usable && calm(m, cx.w)
+        if m.ai.home.is_some() || m.ai.target.is_some() {
+            return false;
+        }
+        let Some(b) = get(m) else {
+            return false;
+        };
+        let Some(h) = b.hive else {
+            return false;
+        };
+        b.stay_out_of_hive <= 0
+            && !b.pollinating
+            && b.flags & FLAG_HAS_STUNG == 0
+            && !(b.anger_end > 0 && b.anger_end - cx.w.game_time > 0)
+            && !too_far(m, h)
+            && !Self::reached(m, h)
+            && (b.flags & FLAG_HAS_NECTAR != 0
+                || b.ticks_without_nectar > 3600
+                || bees_stay_in_hive(cx.w))
+            && cx
+                .w
+                .has_tag("minecraft:beehives", cx.w.block_name(h[0], h[1], h[2]))
+            && !hive_near_fire(m, cx.w)
     }
     fn start(&mut self, _m: &mut Mob, _cx: &mut Cx) {
         self.travelling = 0;
@@ -1037,12 +1163,18 @@ impl Goal for GoToKnownFlower {
         MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let usable = get(m).is_some_and(|b| {
-            b.flower.is_some_and(|f| {
-                m.ai.home.is_none() && b.ticks_without_nectar > 600 && !closer_than(m, f, 2)
-            })
-        });
-        usable && calm(m, cx.w)
+        if m.ai.home.is_some() {
+            return false;
+        }
+        let Some(b) = get(m) else {
+            return false;
+        };
+        let Some(f) = b.flower else {
+            return false;
+        };
+        b.ticks_without_nectar > 600
+            && !(b.anger_end > 0 && b.anger_end - cx.w.game_time > 0)
+            && !closer_than(m, f, 2)
     }
     fn start(&mut self, _m: &mut Mob, _cx: &mut Cx) {
         self.travelling = 0;
@@ -1082,11 +1214,25 @@ impl Goal for GrowCrop {
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // The 0.3 roll comes only after the crop count: it draws randomness.
-        let usable = get(m).is_none_or(|b| b.crops_grown < 10)
-            && m.random.next_float() >= 0.3
-            && has_nectar(m)
-            && hive_valid(m, cx.w);
-        usable && calm(m, cx.w)
+        if get(m).is_some_and(|b| b.crops_grown >= 10) || m.random.next_float() < 0.3 {
+            return false;
+        }
+        let Some(b) = get(m) else {
+            return false;
+        };
+        if b.flags & FLAG_HAS_NECTAR == 0
+            || (b.anger_end > 0 && b.anger_end - cx.w.game_time > 0)
+        {
+            return false;
+        }
+        let Some(h) = b.hive else {
+            return false;
+        };
+        !too_far(m, h)
+            && matches!(
+                cx.w.world.block_entities.get(&(h[0], h[1], h[2])),
+                Some(crate::containers::BlockEntity::Beehive(_))
+            )
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if m.random.next_int_bound(reduced(30)).unwrap_or(1) != 0 {
@@ -1110,21 +1256,31 @@ impl Goal for GrowCrop {
 }
 /// The state a bee grows a `bee_growables` block to, if it can grow.
 fn grown(w: &MobWorld, p: [i32; 3]) -> Option<horizon_world::registry::BlockStateId> {
+    const AGE_STR: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
     let name = w.block_name(p[0], p[1], p[2]);
     if !w.has_tag("minecraft:bee_growables", name) {
         return None;
     }
     let state = w.registry.state(w.world.block(p[0], p[1], p[2]))?;
+    let parse_age = |s: &str| match s.as_bytes() {
+        [b @ b'0'..=b'9'] => Some(i32::from(b - b'0')),
+        _ => s.parse::<i32>().ok(),
+    };
     let (key, max) = match name {
         "minecraft:beetroots" => ("age", 3),
         // TorchflowerCropBlock.getStateForAge(2): the flower itself.
         "minecraft:torchflower_crop" => {
-            let age: i32 = state.properties.get("age")?.parse().ok()?;
+            let age = parse_age(state.properties.get("age")?)?;
             return if age + 1 >= 2 {
                 w.registry.default_state("minecraft:torchflower")
             } else {
                 let mut s = state.clone();
-                s.properties.insert("age".into(), (age + 1).to_string());
+                let next = if (0..7).contains(&age) {
+                    AGE_STR[(age + 1) as usize].to_owned()
+                } else {
+                    (age + 1).to_string()
+                };
+                s.properties.insert("age".into(), next);
                 w.registry.id(&s)
             };
         }
@@ -1142,12 +1298,17 @@ fn grown(w: &MobWorld, p: [i32; 3]) -> Option<horizon_world::registry::BlockStat
         }
         _ => return None,
     };
-    let age: i32 = state.properties.get(key)?.parse().ok()?;
+    let age = parse_age(state.properties.get(key)?)?;
     if age >= max {
         return None;
     }
     let mut s = state.clone();
-    s.properties.insert(key.into(), (age + 1).to_string());
+    let next = if (0..7).contains(&age) {
+        AGE_STR[(age + 1) as usize].to_owned()
+    } else {
+        (age + 1).to_string()
+    };
+    s.properties.insert(key.into(), next);
     w.registry.id(&s)
 }
 
@@ -1214,8 +1375,20 @@ pub fn stable_destination(w: &MobWorld, p: [i32; 3]) -> bool {
 /// `Bee.addAdditionalSaveData` (and NeutralMob's `anger_end_time`).
 pub fn to_nbt(m: &Mob, map: &mut horizon_world::nbt::Compound) {
     use horizon_world::nbt::Tag;
-    let b = get(m).cloned().unwrap_or_default();
-    for (key, pos) in [("hive_pos", b.hive), ("flower_pos", b.flower)] {
+    let (hive, flower, flags, ticks_without_nectar, stay_out_of_hive, crops_grown, anger_end) =
+        match get(m) {
+            Some(b) => (
+                b.hive,
+                b.flower,
+                b.flags,
+                b.ticks_without_nectar,
+                b.stay_out_of_hive,
+                b.crops_grown,
+                b.anger_end,
+            ),
+            None => (None, None, 0, 0, 0, 0, -1),
+        };
+    for (key, pos) in [("hive_pos", hive), ("flower_pos", flower)] {
         match pos {
             Some(p) => {
                 map.insert(key.into(), Tag::IntArray(p.to_vec()));
@@ -1225,15 +1398,21 @@ pub fn to_nbt(m: &Mob, map: &mut horizon_world::nbt::Compound) {
             }
         }
     }
-    map.insert("HasNectar".into(), Tag::Byte(i8::from(has_nectar(m))));
-    map.insert("HasStung".into(), Tag::Byte(i8::from(has_stung(m))));
+    map.insert(
+        "HasNectar".into(),
+        Tag::Byte(i8::from(flags & FLAG_HAS_NECTAR != 0)),
+    );
+    map.insert(
+        "HasStung".into(),
+        Tag::Byte(i8::from(flags & FLAG_HAS_STUNG != 0)),
+    );
     map.insert(
         "TicksSincePollination".into(),
-        Tag::Int(b.ticks_without_nectar),
+        Tag::Int(ticks_without_nectar),
     );
-    map.insert("CannotEnterHiveTicks".into(), Tag::Int(b.stay_out_of_hive));
-    map.insert("CropsGrownSincePollination".into(), Tag::Int(b.crops_grown));
-    map.insert("anger_end_time".into(), Tag::Long(b.anger_end));
+    map.insert("CannotEnterHiveTicks".into(), Tag::Int(stay_out_of_hive));
+    map.insert("CropsGrownSincePollination".into(), Tag::Int(crops_grown));
+    map.insert("anger_end_time".into(), Tag::Long(anger_end));
 }
 /// `Bee.readAdditionalSaveData`.
 pub fn from_nbt(m: &mut Mob, tag: &horizon_world::nbt::Tag) {
@@ -1247,13 +1426,23 @@ pub fn from_nbt(m: &mut Mob, tag: &horizon_world::nbt::Tag) {
         Some(Tag::IntArray(p)) if p.len() == 3 => Some([p[0], p[1], p[2]]),
         _ => None,
     };
-    set_has_nectar(m, int("HasNectar").unwrap_or(0) != 0);
-    set_has_stung(m, int("HasStung").unwrap_or(0) != 0);
+    let has_nectar = int("HasNectar").unwrap_or(0) != 0;
+    let has_stung = int("HasStung").unwrap_or(0) != 0;
     let anger_end = match tag.get("anger_end_time") {
         Some(Tag::Long(v)) => *v,
         _ => -1,
     };
     let b = st(m);
+    if has_nectar {
+        b.flags |= FLAG_HAS_NECTAR;
+    } else {
+        b.flags &= !FLAG_HAS_NECTAR;
+    }
+    if has_stung {
+        b.flags |= FLAG_HAS_STUNG;
+    } else {
+        b.flags &= !FLAG_HAS_STUNG;
+    }
     b.ticks_without_nectar = int("TicksSincePollination").unwrap_or(0);
     b.stay_out_of_hive = int("CannotEnterHiveTicks").unwrap_or(0);
     b.crops_grown = int("CropsGrownSincePollination").unwrap_or(0);

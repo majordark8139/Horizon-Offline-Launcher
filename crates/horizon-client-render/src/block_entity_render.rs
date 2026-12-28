@@ -95,24 +95,32 @@ impl ModelPart {
     }
 }
 
+/// Pre-normalized `Lighting` level light directions (`Vec3::new(±0.2, ±1.0, ∓0.7).normalize()`).
+const DIFFUSE_L0: Vec3 = Vec3::new(0.161_690_41, 0.808_452_1, -0.565_916_4);
+const DIFFUSE_L1_OVERWORLD: Vec3 = Vec3::new(-0.161_690_41, 0.808_452_1, 0.565_916_4);
+const DIFFUSE_L1_NETHER: Vec3 = Vec3::new(-0.161_690_41, -0.808_452_1, 0.565_916_4);
+
 /// `Lighting` level light directions (overworld/end and nether).
+#[inline(always)]
 pub fn diffuse_lights(nether: bool) -> (Vec3, Vec3) {
-    let l0 = Vec3::new(0.2, 1.0, -0.7).normalize();
-    let l1 = if nether {
-        Vec3::new(-0.2, -1.0, 0.7)
-    } else {
-        Vec3::new(-0.2, 1.0, 0.7)
-    }
-    .normalize();
-    (l0, l1)
+    (
+        DIFFUSE_L0,
+        if nether {
+            DIFFUSE_L1_NETHER
+        } else {
+            DIFFUSE_L1_OVERWORLD
+        },
+    )
 }
 /// `minecraft_mix_light`: 0.6 power, 0.4 ambient.
+#[inline(always)]
 pub fn diffuse(normal: Vec3, lights: (Vec3, Vec3)) -> f32 {
     ((lights.0.dot(normal).max(0.0) + lights.1.dot(normal).max(0.0)) * 0.6 + 0.4).min(1.0)
 }
 /// Packed vertex light from the level's packed `sky << 4 | block` byte.
+#[inline(always)]
 pub fn vertex_light(packed: u8) -> u32 {
-    (u32::from(packed >> 4) * 16) | ((u32::from(packed & 15) * 16) << 8)
+    (u32::from(packed >> 4) << 4) | (u32::from(packed & 15) << 12)
 }
 /// `ChestRenderer.xmasTextures`: `SpecialDates.isExtendedChristmas` (24 to 26
 /// December in the local time zone), read once when the renderer is created.
@@ -124,9 +132,16 @@ fn extended_christmas() -> bool {
         now.month() == 12 && (24..=26).contains(&now.day())
     })
 }
+#[inline(always)]
 fn pack_color(rgb: u32, alpha: u32, brightness: f32) -> u32 {
-    let c = |shift: u32| (((rgb >> shift) & 255) as f32 * brightness) as u32;
-    alpha << 24 | c(0) << 16 | c(8) << 8 | c(16)
+    if (rgb & 0x00FF_FFFF) == 0x00FF_FFFF {
+        let v = (255.0 * brightness) as u32;
+        return (alpha << 24) | (v << 16) | (v << 8) | v;
+    }
+    let r = (((rgb >> 16) & 255) as f32 * brightness) as u32;
+    let g = (((rgb >> 8) & 255) as f32 * brightness) as u32;
+    let b = ((rgb & 255) as f32 * brightness) as u32;
+    (alpha << 24) | (b << 16) | (g << 8) | r
 }
 
 /// Everything a draw call needs besides the geometry.
@@ -143,6 +158,51 @@ pub struct Paint {
 }
 /// Full sky and block light, in [`vertex_light`]'s form.
 const FULL_BRIGHT: u32 = 240 | (240 << 8);
+
+/// Compose `parent` with a `ModelPart` pose (translate `p[0..3]/16`, rotate ZYX `p[5],p[4],p[3]`,
+/// scale `p[6..9]`), skipping identity transforms and specializing single-axis rotations.
+#[inline]
+fn part_matrix(parent: Mat4, p: &[f32; 9]) -> Mat4 {
+    const INV16: f32 = 1.0 / 16.0;
+    let mut m = parent;
+    if p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 {
+        let tx = p[0] * INV16;
+        let ty = p[1] * INV16;
+        let tz = p[2] * INV16;
+        m.w_axis = m.x_axis * tx + m.y_axis * ty + m.z_axis * tz + m.w_axis;
+    }
+    let (rx, ry, rz) = (p[3], p[4], p[5]);
+    if rx != 0.0 || ry != 0.0 || rz != 0.0 {
+        if ry == 0.0 && rz == 0.0 {
+            let (s, c) = rx.sin_cos();
+            let y = m.y_axis;
+            let z = m.z_axis;
+            m.y_axis = y * c + z * s;
+            m.z_axis = z * c - y * s;
+        } else if rx == 0.0 && rz == 0.0 {
+            let (s, c) = ry.sin_cos();
+            let x = m.x_axis;
+            let z = m.z_axis;
+            m.x_axis = x * c - z * s;
+            m.z_axis = x * s + z * c;
+        } else if rx == 0.0 && ry == 0.0 {
+            let (s, c) = rz.sin_cos();
+            let x = m.x_axis;
+            let y = m.y_axis;
+            m.x_axis = x * c + y * s;
+            m.y_axis = y * c - x * s;
+        } else {
+            m *= Mat4::from_quat(Quat::from_euler(glam::EulerRot::ZYX, rz, ry, rx));
+        }
+    }
+    if p[6] != 1.0 || p[7] != 1.0 || p[8] != 1.0 {
+        m.x_axis *= p[6];
+        m.y_axis *= p[7];
+        m.z_axis *= p[8];
+    }
+    m
+}
+
 /// `ModelPart.render`: translate by pose/16, rotate ZYX, scale; children inherit.
 /// `adjust` may change a part's pose by name (`setupAnim`); `skip` hides parts.
 pub fn draw_part(
@@ -155,41 +215,112 @@ pub fn draw_part(
 ) {
     let mut p = part.pose;
     adjust(name, &mut p);
-    let m = parent
-        * Mat4::from_translation(Vec3::new(p[0], p[1], p[2]) / 16.0)
-        * Mat4::from_quat(Quat::from_euler(glam::EulerRot::ZYX, p[5], p[4], p[3]))
-        * Mat4::from_scale(Vec3::new(p[6], p[7], p[8]));
-    let Paint {
-        sprite: r,
-        tint,
-        light,
-        lights,
-        glow,
-    } = paint;
-    for poly in &part.polygons {
-        let pos = poly.map(|v| m.transform_point3(Vec3::new(v[0], v[1], v[2]) / 16.0));
-        let normal = (pos[1] - pos[0]).cross(pos[2] - pos[0]).normalize_or_zero();
-        let normal = if normal == Vec3::ZERO {
-            // Degenerate polygon: use the other diagonal.
-            (pos[2] - pos[1])
-                .cross(pos[3] - pos[1])
-                .normalize_or(Vec3::Y)
-        } else {
-            normal
-        };
-        let color = pack_color(tint, 255, diffuse(normal, lights));
-        for (r, light) in std::iter::once((r, light)).chain(glow.map(|g| (g, FULL_BRIGHT))) {
-            for (v, position) in poly.iter().zip(pos) {
-                out.push(Vertex {
+    let m = part_matrix(parent, &p);
+    if !part.polygons.is_empty() {
+        const INV16: f32 = 1.0 / 16.0;
+        let ax = m.x_axis.truncate() * INV16;
+        let ay = m.y_axis.truncate() * INV16;
+        let az = m.z_axis.truncate() * INV16;
+        let aw = m.w_axis.truncate();
+        let Paint {
+            sprite: r,
+            tint,
+            light,
+            lights,
+            glow,
+        } = paint;
+        let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+        let glow_uv = glow.map(|g| (g, g.u1 - g.u0, g.v1 - g.v0));
+        out.reserve(part.polygons.len() * if glow.is_some() { 8 } else { 4 });
+        for poly in &part.polygons {
+            let p0 = ax * poly[0][0] + ay * poly[0][1] + az * poly[0][2] + aw;
+            let p1 = ax * poly[1][0] + ay * poly[1][1] + az * poly[1][2] + aw;
+            let p2 = ax * poly[2][0] + ay * poly[2][1] + az * poly[2][2] + aw;
+            let p3 = ax * poly[3][0] + ay * poly[3][1] + az * poly[3][2] + aw;
+            let mut normal = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            if normal == Vec3::ZERO {
+                // Degenerate polygon: use the other diagonal.
+                normal = (p2 - p1).cross(p3 - p1).normalize_or(Vec3::Y);
+            }
+            let color = pack_color(tint, 255, diffuse(normal, lights));
+            let pos = [p0.to_array(), p1.to_array(), p2.to_array(), p3.to_array()];
+            out.extend_from_slice(&[
+                Vertex {
                     normal: [0; 4],
-                    pos: position.to_array(),
-                    uv: [r.u0 + (r.u1 - r.u0) * v[3], r.v0 + (r.v1 - r.v0) * v[4]],
+                    pos: pos[0],
+                    uv: [r.u0 + du * poly[0][3], r.v0 + dv * poly[0][4]],
                     layer: 0,
                     color,
                     light,
-
                     glint_uv: [0.0, 0.0],
-                });
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: pos[1],
+                    uv: [r.u0 + du * poly[1][3], r.v0 + dv * poly[1][4]],
+                    layer: 0,
+                    color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: pos[2],
+                    uv: [r.u0 + du * poly[2][3], r.v0 + dv * poly[2][4]],
+                    layer: 0,
+                    color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: pos[3],
+                    uv: [r.u0 + du * poly[3][3], r.v0 + dv * poly[3][4]],
+                    layer: 0,
+                    color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                },
+            ]);
+            if let Some((g, gdu, gdv)) = glow_uv {
+                out.extend_from_slice(&[
+                    Vertex {
+                        normal: [0; 4],
+                        pos: pos[0],
+                        uv: [g.u0 + gdu * poly[0][3], g.v0 + gdv * poly[0][4]],
+                        layer: 0,
+                        color,
+                        light: FULL_BRIGHT,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: pos[1],
+                        uv: [g.u0 + gdu * poly[1][3], g.v0 + gdv * poly[1][4]],
+                        layer: 0,
+                        color,
+                        light: FULL_BRIGHT,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: pos[2],
+                        uv: [g.u0 + gdu * poly[2][3], g.v0 + gdv * poly[2][4]],
+                        layer: 0,
+                        color,
+                        light: FULL_BRIGHT,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: pos[3],
+                        uv: [g.u0 + gdu * poly[3][3], g.v0 + gdv * poly[3][4]],
+                        layer: 0,
+                        color,
+                        light: FULL_BRIGHT,
+                        glint_uv: [0.0, 0.0],
+                    },
+                ]);
             }
         }
     }
@@ -198,7 +329,161 @@ pub fn draw_part(
     }
 }
 
+/// Pre-transformed polygon geometry reused across multi-layer banner flags.
+#[derive(Clone, Copy)]
+struct BakedPoly {
+    pos: [[f32; 3]; 4],
+    uv: [[f32; 2]; 4],
+    brightness: f32,
+}
+
+fn collect_part_polys(
+    part: &ModelPart,
+    name: &str,
+    parent: Mat4,
+    adjust: &dyn Fn(&str, &mut [f32; 9]),
+    lights: (Vec3, Vec3),
+    out: &mut Vec<BakedPoly>,
+) {
+    let mut p = part.pose;
+    adjust(name, &mut p);
+    let m = part_matrix(parent, &p);
+    if !part.polygons.is_empty() {
+        const INV16: f32 = 1.0 / 16.0;
+        let ax = m.x_axis.truncate() * INV16;
+        let ay = m.y_axis.truncate() * INV16;
+        let az = m.z_axis.truncate() * INV16;
+        let aw = m.w_axis.truncate();
+        out.reserve(part.polygons.len());
+        for poly in &part.polygons {
+            let p0 = ax * poly[0][0] + ay * poly[0][1] + az * poly[0][2] + aw;
+            let p1 = ax * poly[1][0] + ay * poly[1][1] + az * poly[1][2] + aw;
+            let p2 = ax * poly[2][0] + ay * poly[2][1] + az * poly[2][2] + aw;
+            let p3 = ax * poly[3][0] + ay * poly[3][1] + az * poly[3][2] + aw;
+            let mut normal = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            if normal == Vec3::ZERO {
+                normal = (p2 - p1).cross(p3 - p1).normalize_or(Vec3::Y);
+            }
+            out.push(BakedPoly {
+                pos: [p0.to_array(), p1.to_array(), p2.to_array(), p3.to_array()],
+                uv: [
+                    [poly[0][3], poly[0][4]],
+                    [poly[1][3], poly[1][4]],
+                    [poly[2][3], poly[2][4]],
+                    [poly[3][3], poly[3][4]],
+                ],
+                brightness: diffuse(normal, lights),
+            });
+        }
+    }
+    for (child_name, child) in &part.children {
+        collect_part_polys(child, child_name, m, adjust, lights, out);
+    }
+}
+
+fn emit_baked_polys(polys: &[BakedPoly], paint: Paint, out: &mut Vec<Vertex>) {
+    let Paint {
+        sprite: r,
+        tint,
+        light,
+        glow,
+        ..
+    } = paint;
+    let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+    let glow_uv = glow.map(|g| (g, g.u1 - g.u0, g.v1 - g.v0));
+    out.reserve(polys.len() * if glow.is_some() { 8 } else { 4 });
+    for poly in polys {
+        let color = pack_color(tint, 255, poly.brightness);
+        out.extend_from_slice(&[
+            Vertex {
+                normal: [0; 4],
+                pos: poly.pos[0],
+                uv: [r.u0 + du * poly.uv[0][0], r.v0 + dv * poly.uv[0][1]],
+                layer: 0,
+                color,
+                light,
+                glint_uv: [0.0, 0.0],
+            },
+            Vertex {
+                normal: [0; 4],
+                pos: poly.pos[1],
+                uv: [r.u0 + du * poly.uv[1][0], r.v0 + dv * poly.uv[1][1]],
+                layer: 0,
+                color,
+                light,
+                glint_uv: [0.0, 0.0],
+            },
+            Vertex {
+                normal: [0; 4],
+                pos: poly.pos[2],
+                uv: [r.u0 + du * poly.uv[2][0], r.v0 + dv * poly.uv[2][1]],
+                layer: 0,
+                color,
+                light,
+                glint_uv: [0.0, 0.0],
+            },
+            Vertex {
+                normal: [0; 4],
+                pos: poly.pos[3],
+                uv: [r.u0 + du * poly.uv[3][0], r.v0 + dv * poly.uv[3][1]],
+                layer: 0,
+                color,
+                light,
+                glint_uv: [0.0, 0.0],
+            },
+        ]);
+        if let Some((g, gdu, gdv)) = glow_uv {
+            out.extend_from_slice(&[
+                Vertex {
+                    normal: [0; 4],
+                    pos: poly.pos[0],
+                    uv: [g.u0 + gdu * poly.uv[0][0], g.v0 + gdv * poly.uv[0][1]],
+                    layer: 0,
+                    color,
+                    light: FULL_BRIGHT,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: poly.pos[1],
+                    uv: [g.u0 + gdu * poly.uv[1][0], g.v0 + gdv * poly.uv[1][1]],
+                    layer: 0,
+                    color,
+                    light: FULL_BRIGHT,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: poly.pos[2],
+                    uv: [g.u0 + gdu * poly.uv[2][0], g.v0 + gdv * poly.uv[2][1]],
+                    layer: 0,
+                    color,
+                    light: FULL_BRIGHT,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: poly.pos[3],
+                    uv: [g.u0 + gdu * poly.uv[3][0], g.v0 + gdv * poly.uv[3][1]],
+                    layer: 0,
+                    color,
+                    light: FULL_BRIGHT,
+                    glint_uv: [0.0, 0.0],
+                },
+            ]);
+        }
+    }
+}
+
+thread_local! {
+    static BANNER_POLYS: std::cell::RefCell<Vec<BakedPoly>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static OUTLINE_TEXT_QUADS: std::cell::RefCell<Vec<([Vec3; 4], [[f32; 2]; 4])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// `Direction.toYRot` for horizontal facings (south 0, west 90, north 180, east 270).
+#[inline]
 fn y_rot(facing: &str) -> f32 {
     match facing {
         "west" => 90.0,
@@ -207,6 +492,7 @@ fn y_rot(facing: &str) -> f32 {
         _ => 0.0,
     }
 }
+#[inline]
 fn opposite(facing: &str) -> &'static str {
     match facing {
         "north" => "south",
@@ -217,6 +503,7 @@ fn opposite(facing: &str) -> &'static str {
         _ => "up",
     }
 }
+#[inline]
 fn clockwise(facing: &str) -> &'static str {
     match facing {
         "north" => "east",
@@ -225,6 +512,7 @@ fn clockwise(facing: &str) -> &'static str {
         _ => "north",
     }
 }
+#[inline]
 fn step(facing: &str) -> [i32; 3] {
     match facing {
         "north" => [0, 0, -1],
@@ -236,6 +524,7 @@ fn step(facing: &str) -> [i32; 3] {
     }
 }
 /// `Direction.getRotation`.
+#[inline]
 fn direction_rotation(facing: &str) -> Quat {
     let xyz = |x: f32, y: f32, z: f32| Quat::from_euler(glam::EulerRot::XYZ, x, y, z);
     match facing {
@@ -247,8 +536,11 @@ fn direction_rotation(facing: &str) -> Quat {
         _ => Quat::IDENTITY,
     }
 }
+#[inline]
 fn around(rotation: Mat4, pivot: Vec3) -> Mat4 {
-    Mat4::from_translation(pivot) * rotation * Mat4::from_translation(-pivot)
+    let mut m = rotation;
+    m.w_axis += (pivot - rotation.transform_vector3(pivot)).extend(0.0);
+    m
 }
 
 /// `DyeColor` names and texture diffuse colours, by id.
@@ -602,12 +894,12 @@ fn frac(x: f32) -> f32 {
 
 /// `StringSplitter.splitLines(...).get(0)` for plain text: the first line,
 /// wrapped at the last space that fits or mid-word when none does.
-fn first_line(line: &str, max_width: f32, advance: &dyn Fn(char) -> f32) -> String {
+fn first_line<'a>(line: &'a str, max_width: f32, advance: &dyn Fn(char) -> f32) -> &'a str {
     let mut width = 0.0;
     let mut last_space = None;
     for (i, c) in line.char_indices() {
         if c == '\n' {
-            return line[..i].to_owned();
+            return &line[..i];
         }
         if c == ' ' {
             last_space = Some(i);
@@ -620,14 +912,15 @@ fn first_line(line: &str, max_width: f32, advance: &dyn Fn(char) -> f32) -> Stri
                 // The first char alone is too wide: take that one char.
                 _ => c.len_utf8(),
             };
-            return line[..end].to_owned();
+            return &line[..end];
         }
     }
-    line.to_owned()
+    line
 }
 
 /// `AbstractSignRenderer.isOutlineVisible`: the camera within 16 blocks of
 /// the sign's centre.
+#[inline]
 fn sign_text_near(pos: [i32; 3], camera: DVec3) -> bool {
     DVec3::new(
         f64::from(pos[0]) + 0.5,
@@ -651,34 +944,61 @@ fn sign_text_calls(
     near: bool,
 ) -> Vec<TextCall> {
     let line_height = data.line_height();
-    let midpoint = (4.0 * line_height / 2.0).floor();
+    let midpoint = (4.0 * line_height * 0.5).floor();
     let dark = 0xFF00_0000 | text.dark_color();
     let (color, outline, light) = if text.glowing {
         let c = text.text_color();
         (
             0xFF00_0000 | c,
             if c == 0 || near { dark } else { 0 },
-            240 | 240 << 8,
+            FULL_BRIGHT,
         )
     } else {
         (dark, 0, vertex_light(packed))
     };
+    let max_line_width = data.max_line_width();
     let advance = |c: char| (scene.glyph)(c).advance;
     let mut calls: Vec<TextCall> = Vec::with_capacity(text.lines.len());
     for i in 0..text.lines.len() {
+        let y = i as f32 * line_height - midpoint;
         // The line that fits, in the order it is drawn (getVisualOrder).
         let line = text.line_text(i);
+        if line.spans.iter().all(|s| s.text.is_empty()) {
+            calls.push(TextCall {
+                matrix: m,
+                x: 0.0,
+                y,
+                text: String::new(),
+                color,
+                outline,
+                light,
+            });
+            continue;
+        }
         let line = line.resolved();
-        let flat: String = line.chars().map(|(c, _)| c).collect();
-        let fits = first_line(&flat, data.max_line_width(), &advance);
-        let shown = line.slice(0, fits.chars().count());
-        let shown = visual(&shown);
+        let shown = if line.spans.len() == 1 {
+            let span_text = &line.spans[0].text;
+            let fits = first_line(span_text, max_line_width, &advance);
+            if fits.len() == span_text.len() {
+                visual(&line)
+            } else {
+                let sliced = line.slice(0, fits.chars().count());
+                visual(&sliced)
+            }
+        } else {
+            let flat: String = line.chars().map(|(c, _)| c).collect();
+            let fits = first_line(&flat, max_line_width, &advance);
+            let sliced = line.slice(0, fits.chars().count());
+            visual(&sliced)
+        };
         let width = shown.chars().map(|(c, _)| advance(c)).sum::<f32>().ceil();
         let x = -((width as i32) / 2) as f32;
-        let y = i as f32 * line_height - midpoint;
         let first = calls.len();
         let mut pen = 0.0;
+        let non_empty_count = shown.spans.iter().filter(|s| !s.text.is_empty()).count();
+        let mut seen = 0;
         for span in shown.spans.iter().filter(|s| !s.text.is_empty()) {
+            seen += 1;
             let run = span
                 .style
                 .color
@@ -695,7 +1015,9 @@ fn sign_text_calls(
                     light,
                 }),
             }
-            pen += span.text.chars().map(advance).sum::<f32>();
+            if seen < non_empty_count {
+                pen += span.text.chars().map(advance).sum::<f32>();
+            }
         }
         if calls.len() == first {
             // A line with no text is still a call, of no glyphs.
@@ -725,8 +1047,14 @@ const TEXT_OVER_OUTLINE: f32 = 0.05;
 /// test. Here both share one mesh, so the text is lifted a hair towards the
 /// reader instead (a twentieth of a font pixel, invisible) rather than
 /// z-fighting with the outline under it.
+#[inline]
 fn draw_text(scene: &Scene, call: &TextCall, out: &mut Vec<Vertex>) {
     text_vertices(scene.glyph, call, out);
+}
+
+#[inline(always)]
+fn argb_to_abgr_opaque(argb: u32) -> u32 {
+    0xFF00_0000 | ((argb & 255) << 16) | (((argb >> 8) & 255) << 8) | ((argb >> 16) & 255)
 }
 
 /// `draw_text` with the font's glyph cells and advances from `glyph`: the
@@ -734,45 +1062,99 @@ fn draw_text(scene: &Scene, call: &TextCall, out: &mut Vec<Vertex>) {
 /// y down as the font's, with its outline when it has one. A native mod's
 /// block entity draws its text this way (`native_draw_text`).
 pub fn text_vertices(glyph: &dyn Fn(char) -> Glyph, call: &TextCall, out: &mut Vec<Vertex>) {
-    let mut emit = |dx: f32, dy: f32, z: f32, argb: u32| {
-        let mut x = call.x + dx;
-        let y0 = call.y + dy;
+    if call.text.is_empty() {
+        return;
+    }
+    let rx = call.matrix.x_axis.truncate();
+    let ry = call.matrix.y_axis.truncate();
+    let rz = call.matrix.z_axis.truncate();
+    let w = call.matrix.w_axis.truncate();
+    let front_color = argb_to_abgr_opaque(call.color);
+    let light = call.light;
+    if call.outline == 0 {
+        out.reserve(call.text.len() * 4);
+        let mut x = call.x;
+        let y0 = call.y;
         for ch in call.text.chars() {
             let g = glyph(ch);
             if let Some(cell) = g.rect {
                 // BakedSheetGlyph: the glyph's own box from the pen, not a
                 // fixed 8x8 cell (a Unifont glyph is 0.5 units per texel).
-                let (x0, x1) = (x + g.left, x + g.right);
-                let (top, bottom) = (y0 + g.top, y0 + g.bottom);
-                let corners = [(x0, bottom), (x1, bottom), (x1, top), (x0, top)];
-                let uvs = [
+                let x0_v = rx * (x + g.left) + w;
+                let x1_v = rx * (x + g.right) + w;
+                let top_v = ry * (y0 + g.top);
+                let bot_v = ry * (y0 + g.bottom);
+                out.extend_from_slice(&[
+                    Vertex {
+                        normal: [0; 4],
+                        pos: (x0_v + bot_v).to_array(),
+                        uv: [cell.u0, cell.v1],
+                        layer: 0,
+                        color: front_color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: (x1_v + bot_v).to_array(),
+                        uv: [cell.u1, cell.v1],
+                        layer: 0,
+                        color: front_color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: (x1_v + top_v).to_array(),
+                        uv: [cell.u1, cell.v0],
+                        layer: 0,
+                        color: front_color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: (x0_v + top_v).to_array(),
+                        uv: [cell.u0, cell.v0],
+                        layer: 0,
+                        color: front_color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                ]);
+            }
+            x += g.advance;
+        }
+        return;
+    }
+    // Outlined text: look up each glyph and transform its base quad once, then
+    // translate by the 8 outline offsets and the front Z lift.
+    let mut quads = OUTLINE_TEXT_QUADS.with_borrow_mut(std::mem::take);
+    quads.clear();
+    let mut x = call.x;
+    let y0 = call.y;
+    for ch in call.text.chars() {
+        let g = glyph(ch);
+        if let Some(cell) = g.rect {
+            let x0_v = rx * (x + g.left) + w;
+            let x1_v = rx * (x + g.right) + w;
+            let top_v = ry * (y0 + g.top);
+            let bot_v = ry * (y0 + g.bottom);
+            quads.push((
+                [x0_v + bot_v, x1_v + bot_v, x1_v + top_v, x0_v + top_v],
+                [
                     [cell.u0, cell.v1],
                     [cell.u1, cell.v1],
                     [cell.u1, cell.v0],
                     [cell.u0, cell.v0],
-                ];
-                let c =
-                    0xFF00_0000 | (argb & 255) << 16 | (argb >> 8 & 255) << 8 | (argb >> 16 & 255);
-                for ((cx, cy), uv) in corners.into_iter().zip(uvs) {
-                    out.push(Vertex {
-                        normal: [0; 4],
-                        pos: call
-                            .matrix
-                            .transform_point3(Vec3::new(cx, cy, z))
-                            .to_array(),
-                        uv,
-                        layer: 0,
-                        color: c,
-                        light: call.light,
-
-                        glint_uv: [0.0, 0.0],
-                    });
-                }
-            }
-            x += g.advance;
+                ],
+            ));
         }
-    };
-    if call.outline != 0 {
+        x += g.advance;
+    }
+    if !quads.is_empty() {
+        out.reserve(quads.len() * 36);
+        let outline_color = argb_to_abgr_opaque(call.outline);
         for (dx, dy) in [
             (-1.0, -1.0),
             (0.0, -1.0),
@@ -783,15 +1165,99 @@ pub fn text_vertices(glyph: &dyn Fn(char) -> Glyph, call: &TextCall, out: &mut V
             (0.0, 1.0),
             (1.0, 1.0),
         ] {
-            emit(dx, dy, 0.0, call.outline);
+            let shift = rx * dx + ry * dy;
+            for &(pos, uv) in &quads {
+                out.extend_from_slice(&[
+                    Vertex {
+                        normal: [0; 4],
+                        pos: (pos[0] + shift).to_array(),
+                        uv: uv[0],
+                        layer: 0,
+                        color: outline_color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: (pos[1] + shift).to_array(),
+                        uv: uv[1],
+                        layer: 0,
+                        color: outline_color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: (pos[2] + shift).to_array(),
+                        uv: uv[2],
+                        layer: 0,
+                        color: outline_color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                    Vertex {
+                        normal: [0; 4],
+                        pos: (pos[3] + shift).to_array(),
+                        uv: uv[3],
+                        layer: 0,
+                        color: outline_color,
+                        light,
+                        glint_uv: [0.0, 0.0],
+                    },
+                ]);
+            }
+        }
+        let lift = rz * TEXT_OVER_OUTLINE;
+        for &(pos, uv) in &quads {
+            out.extend_from_slice(&[
+                Vertex {
+                    normal: [0; 4],
+                    pos: (pos[0] + lift).to_array(),
+                    uv: uv[0],
+                    layer: 0,
+                    color: front_color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: (pos[1] + lift).to_array(),
+                    uv: uv[1],
+                    layer: 0,
+                    color: front_color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: (pos[2] + lift).to_array(),
+                    uv: uv[2],
+                    layer: 0,
+                    color: front_color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: [0; 4],
+                    pos: (pos[3] + lift).to_array(),
+                    uv: uv[3],
+                    layer: 0,
+                    color: front_color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                },
+            ]);
         }
     }
-    let z = if call.outline != 0 {
-        TEXT_OVER_OUTLINE
-    } else {
-        0.0
-    };
-    emit(0.0, 0.0, z, call.color);
+    quads.clear();
+    if quads.capacity() > 256 {
+        quads.shrink_to(256);
+    }
+    OUTLINE_TEXT_QUADS.with_borrow_mut(|slot| {
+        if quads.capacity() >= slot.capacity() {
+            *slot = quads;
+        }
+    });
 }
 
 /// Block-entity fields the level ticks, at one position (vanilla's own field
@@ -929,8 +1395,8 @@ impl CacheOptions {
 #[derive(Default)]
 pub struct BlockEntityShapes {
     models: HashMap<&'static str, ModelPart>,
-    /// Closed chest geometry by chest model: dimension lighting, horizontal facing.
-    closed_chests: HashMap<&'static str, [[Vec<Vertex>; 4]; 2]>,
+    /// Closed chest geometry by chest model index (`CHEST_MODELS`): dimension lighting, facing.
+    closed_chests: [Option<[[Vec<Vertex>; 4]; 2]>; 7],
     /// A `.jem`'s texture (atlas name) by model, drawn instead of vanilla's.
     textures: HashMap<&'static str, String>,
 }
@@ -944,28 +1410,46 @@ const CHEST_MODELS: [&str; 7] = [
     "trapped_chest_right",
     "ender_chest",
 ];
+#[inline]
+fn chest_model_index(key: &str) -> Option<usize> {
+    match key {
+        "chest" => Some(0),
+        "double_chest_left" => Some(1),
+        "double_chest_right" => Some(2),
+        "trapped_chest" => Some(3),
+        "trapped_chest_left" => Some(4),
+        "trapped_chest_right" => Some(5),
+        "ender_chest" => Some(6),
+        _ => None,
+    }
+}
 impl BlockEntityShapes {
     fn new(
         models: HashMap<&'static str, ModelPart>,
         textures: HashMap<&'static str, String>,
     ) -> Self {
-        let closed_chests = CHEST_MODELS
-            .iter()
-            .filter_map(|key| Some((*key, closed_chest(models.get(key)?))))
-            .collect();
+        let closed_chests = std::array::from_fn(|i| models.get(CHEST_MODELS[i]).map(closed_chest));
         Self {
             models,
             closed_chests,
             textures,
         }
     }
+    #[inline]
+    fn closed_chest(&self, key: &str) -> Option<&[[Vec<Vertex>; 4]; 2]> {
+        self.closed_chests[chest_model_index(key)?].as_ref()
+    }
     /// The texture model `key` draws with: its `.jem`'s when the atlas has it, else `vanilla`.
+    #[inline]
     fn texture<'a>(
         &'a self,
         key: &str,
         vanilla: &'a str,
         sprites: &HashMap<String, Rect>,
     ) -> &'a str {
+        if self.textures.is_empty() {
+            return vanilla;
+        }
         match self.textures.get(key) {
             Some(texture) if sprites.contains_key(texture) => texture,
             _ => vanilla,
@@ -1096,9 +1580,6 @@ fn static_candidate(kind: &Kind, options: CacheOptions) -> bool {
         || matches!(kind, Kind::DecoratedPot { .. } if options.decorated_pots)
         || matches!(kind, Kind::CopperGolem { .. } if options.copper_golem_statues)
 }
-fn static_pot_sherds(scene: &Scene, pos: [i32; 3], kind: &Kind) -> Option<[Option<String>; 4]> {
-    matches!(kind, Kind::DecoratedPot { .. }).then(|| (scene.anim)(pos).sherds)
-}
 #[derive(Default)]
 struct StaticGeometry {
     /// Small sorted lists by section. Block entities arrive section by
@@ -1130,26 +1611,25 @@ impl StaticGeometry {
     }
 
     fn reconcile_sections(&mut self, revision: &dyn Fn([i32; 3]) -> Option<StaticSectionRevision>) {
-        let cached = self.sections.keys().copied().collect::<Vec<_>>();
-        for section in cached {
+        let section_geometry = &mut self.section_geometry;
+        let len = &mut self.len;
+        let published_dirty = &mut self.published_dirty;
+        self.sections.retain(|&section, entries| {
             let current = revision(section);
-            let membership_changed = self
-                .sections
-                .get(&section)
-                .and_then(|entries| entries.first())
-                .is_some_and(|(_, entry)| {
-                    current.is_none_or(|current| {
-                        current.block_entities != entry.section_revision.block_entities
-                    })
-                });
+            let membership_changed = entries.first().is_some_and(|(_, entry)| {
+                current.is_none_or(|current| {
+                    current.block_entities != entry.section_revision.block_entities
+                })
+            });
             if membership_changed {
-                if let Some(entries) = self.sections.remove(&section) {
-                    self.len = self.len.saturating_sub(entries.len());
-                }
-                self.section_geometry.remove(&section);
-                self.published_dirty = true;
+                *len = len.saturating_sub(entries.len());
+                section_geometry.remove(&section);
+                *published_dirty = true;
+                false
+            } else {
+                true
             }
-        }
+        });
     }
 
     fn sweep(&mut self, now: i64) {
@@ -1189,8 +1669,10 @@ impl StaticGeometry {
         Vec<[i32; 3]>,
         StaticCacheFrameStats,
     ) {
-        visible_sections.sort_unstable();
-        visible_sections.dedup();
+        if visible_sections.len() > 1 {
+            visible_sections.sort_unstable();
+            visible_sections.dedup();
+        }
         self.visible_sections = visible_sections;
 
         let mut rebuilt = 0;
@@ -1205,25 +1687,28 @@ impl StaticGeometry {
             if !geometry.dirty {
                 continue;
             }
-            let mut vertices = Vec::new();
+            let total_verts: usize = entries.iter().map(|(_, e)| e.vertices.len()).sum();
+            let mut vertices = Vec::with_capacity(total_verts);
+            let mut entity_count = 0u32;
             for &(local, ref entry) in entries {
-                let block_offset = Vec3::new(
-                    f32::from(local & 15),
-                    f32::from((local >> 8) & 15),
-                    f32::from((local >> 4) & 15),
-                );
-                vertices.extend(entry.vertices.iter().map(|vertex| Vertex {
-                    pos: (Vec3::from_array(vertex.pos) + block_offset).to_array(),
-                    ..*vertex
-                }));
+                if entry.vertices.is_empty() {
+                    continue;
+                }
+                entity_count += 1;
+                let ox = f32::from(local & 15);
+                let oy = f32::from((local >> 8) & 15);
+                let oz = f32::from((local >> 4) & 15);
+                for v in &entry.vertices {
+                    vertices.push(Vertex {
+                        pos: [v.pos[0] + ox, v.pos[1] + oy, v.pos[2] + oz],
+                        ..*v
+                    });
+                }
             }
             bytes_built += (vertices.len() * std::mem::size_of::<Vertex>()) as u64;
             rebuilt += 1;
             geometry.vertices = vertices.into();
-            geometry.entities = entries
-                .iter()
-                .filter(|(_, entry)| !entry.vertices.is_empty())
-                .count() as u32;
+            geometry.entities = entity_count;
             self.next_section_revision = next_static_snapshot_revision();
             geometry.revision = self.next_section_revision;
             geometry.dirty = false;
@@ -1846,10 +2331,13 @@ impl BlockEntityRenderer {
                 cache.reconciled_membership_revision = Some(membership_revision);
             }
         }
+        // Lazily lock `sign_texts` once per frame on the first cached sign drawn.
+        let mut sign_cache: Option<std::sync::MutexGuard<'_, SignTexts>> = None;
         // The renderer supplies block entities grouped by section. Keep that
         // section's small local cache list out of the map while walking its
         // blocks, then return it when the input advances to another section.
         let mut active_section = None;
+        let mut active_section_had_entries = false;
         let mut active_section_revision = None;
         let mut active_section_has_geometry = false;
         let mut active_entries = Vec::new();
@@ -1859,29 +2347,42 @@ impl BlockEntityRenderer {
             let (pos, state) = *block;
             let start = out.len();
             before(pos, state, start);
-            let section = static_section(pos, section_min_y);
             'draw: {
-                if let Some(cache) = &mut cache
-                    && active_section != Some(section)
-                {
-                    if let Some(previous) = active_section {
-                        if active_entries.is_empty() {
-                            cache.sections.remove(&previous);
-                            if cache.section_geometry.remove(&previous).is_some() {
-                                cache.published_dirty = true;
+                let section = if cache.is_some() {
+                    let s = static_section(pos, section_min_y);
+                    if let Some(cache) = &mut cache
+                        && active_section != Some(s)
+                    {
+                        if let Some(previous) = active_section {
+                            if active_entries.is_empty() {
+                                if active_section_had_entries {
+                                    cache.sections.remove(&previous);
+                                }
+                                if cache.section_geometry.remove(&previous).is_some() {
+                                    cache.published_dirty = true;
+                                }
+                            } else {
+                                cache
+                                    .sections
+                                    .insert(previous, std::mem::take(&mut active_entries));
                             }
-                        } else {
-                            cache
-                                .sections
-                                .insert(previous, std::mem::take(&mut active_entries));
                         }
+                        if let Some(existing) = cache.sections.remove(&s) {
+                            active_entries = existing;
+                            active_section_had_entries = true;
+                        } else {
+                            active_entries.clear();
+                            active_section_had_entries = false;
+                        }
+                        active_section = Some(s);
+                        active_section_revision =
+                            section_revision.and_then(|revision| revision(s));
+                        active_section_has_geometry = cache.section_geometry.contains_key(&s);
                     }
-                    active_entries = cache.sections.remove(&section).unwrap_or_default();
-                    active_section = Some(section);
-                    active_section_revision =
-                        section_revision.and_then(|revision| revision(section));
-                    active_section_has_geometry = cache.section_geometry.contains_key(&section);
-                }
+                    s
+                } else {
+                    [0; 3]
+                };
                 let kind = self.kind(state);
                 if matches!(kind, Kind::None) {
                     break 'draw;
@@ -1889,21 +2390,23 @@ impl BlockEntityRenderer {
                 if cache_only && !static_candidate(kind, options) {
                     break 'draw;
                 }
-                let center = DVec3::new(
-                    f64::from(pos[0]) + 0.5,
-                    f64::from(pos[1]) + 0.5,
-                    f64::from(pos[2]) + 0.5,
-                );
+                let dx = f64::from(pos[0]) + 0.5 - scene.camera.x;
+                let dy = f64::from(pos[1]) + 0.5 - scene.camera.y;
+                let dz = f64::from(pos[2]) + 0.5 - scene.camera.z;
                 // BlockEntityRenderer.getViewDistance: 256 for End gateways.
-                let distance = if matches!(kind, Kind::EndGateway { .. }) {
-                    256.0
+                let max_d2 = if matches!(kind, Kind::EndGateway { .. }) {
+                    256.0 * 256.0
                 } else {
-                    VIEW_DISTANCE
+                    VIEW_DISTANCE * VIEW_DISTANCE
                 };
-                if center.distance_squared(scene.camera) > distance * distance {
+                if dx * dx + dy * dy + dz * dz > max_d2 {
                     break 'draw;
                 }
-                let local = static_local_index(pos, section_min_y);
+                let local = if cache.is_some() {
+                    static_local_index(pos, section_min_y)
+                } else {
+                    0
+                };
                 let current_section_revision = active_section_revision.unwrap_or_default();
                 let chest_openness = (cache.is_some()
                     && options.chests
@@ -1939,26 +2442,37 @@ impl BlockEntityRenderer {
                     if cache_only {
                         break 'draw;
                     }
-                    result.visible_sections.push(section);
+                    if result.visible_sections.last() != Some(&section) {
+                        result.visible_sections.push(section);
+                    }
+                    let is_banner = matches!(kind, Kind::Banner { .. });
+                    let origin = if !gpu_static || is_banner {
+                        Vec3::new(
+                            (f64::from(pos[0]) - scene.camera.x) as f32,
+                            (f64::from(pos[1]) - scene.camera.y) as f32,
+                            (f64::from(pos[2]) - scene.camera.z) as f32,
+                        )
+                    } else {
+                        Vec3::ZERO
+                    };
                     if !gpu_static {
                         result.stats.static_entities_drawn += 1;
-                        let origin =
-                            (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-                                - scene.camera)
-                                .as_vec3();
-                        out.extend(entry.vertices.iter().map(|vertex| Vertex {
-                            pos: (Vec3::from_array(vertex.pos) + origin).to_array(),
-                            ..*vertex
-                        }));
+                        out.reserve(entry.vertices.len());
+                        let [ox, oy, oz] = origin.to_array();
+                        for vertex in &entry.vertices {
+                            out.push(Vertex {
+                                pos: [
+                                    vertex.pos[0] + ox,
+                                    vertex.pos[1] + oy,
+                                    vertex.pos[2] + oz,
+                                ],
+                                ..*vertex
+                            });
+                        }
                     }
-                    if matches!(kind, Kind::Banner { .. })
-                        && self.is_dynamic_visible(scene, &shapes, pos, state, kind, None)
+                    if is_banner && self.is_dynamic_visible(scene, &shapes, pos, state, kind, None)
                     {
                         let packed = scene.world.light(pos[0], pos[1], pos[2]);
-                        let origin =
-                            (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-                                - scene.camera)
-                                .as_vec3();
                         self.render_banner(
                             &shapes,
                             scene,
@@ -1985,18 +2499,40 @@ impl BlockEntityRenderer {
                     }
                     break 'draw;
                 }
-                let origin = (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-                    - scene.camera)
-                    .as_vec3();
+                let origin = Vec3::new(
+                    (f64::from(pos[0]) - scene.camera.x) as f32,
+                    (f64::from(pos[1]) - scene.camera.y) as f32,
+                    (f64::from(pos[2]) - scene.camera.z) as f32,
+                );
                 let mut packed = scene.world.light(pos[0], pos[1], pos[2]);
                 if matches!(kind, Kind::Sign { .. }) && scene.texts.is_none() {
                     if !self.is_dynamic_visible(scene, &shapes, pos, state, kind, None) {
                         break 'draw;
                     }
                     if options.signs {
-                        self.sign_text(scene, pos, state, origin, packed, out);
+                        let Some(data) = (scene.sign)(pos) else {
+                            break 'draw;
+                        };
+                        if sign_cache.is_none()
+                            && let Ok(mut guard) = self.sign_texts.lock()
+                        {
+                            let now = scene.game_time;
+                            if (now - guard.swept).abs() >= SIGN_TEXT_KEEP {
+                                guard.swept = now;
+                                guard
+                                    .signs
+                                    .retain(|_, e| (now - SIGN_TEXT_KEEP..=now).contains(&e.used));
+                            }
+                            sign_cache = Some(guard);
+                        }
+                        if let Some(guard) = sign_cache.as_deref_mut() {
+                            self.sign_text_cached(
+                                &shapes, scene, pos, state, data, origin, packed, lights, guard, out,
+                            );
+                        }
                     } else {
-                        self.render_one(
+                        self.render_one_with_shapes(
+                            &shapes,
                             scene,
                             pos,
                             kind,
@@ -2005,13 +2541,14 @@ impl BlockEntityRenderer {
                             lights,
                             false,
                             true,
+                            None,
                             out,
                         );
                     }
                     break 'draw;
                 }
                 if let Some(cache) = &mut cache
-                    && let Some(key) = self.static_key(
+                    && let Some((key, pot_sherds)) = self.static_key(
                         scene,
                         pos,
                         state,
@@ -2034,17 +2571,19 @@ impl BlockEntityRenderer {
                                 cached.key != key || cached.atlas_revision != scene.atlas_revision;
                             if key_changed {
                                 self.render_static_vertices(
+                                    &shapes,
                                     scene,
                                     pos,
                                     kind,
                                     packed,
                                     lights,
+                                    chest_openness,
                                     &mut cached.vertices,
                                 );
                                 cached.key = key;
                                 cached.atlas_revision = scene.atlas_revision;
                             }
-                            cached.pot_sherds = static_pot_sherds(scene, pos, kind);
+                            cached.pot_sherds = pot_sherds;
                             if key_changed || snapshot_missing {
                                 cache.mark_section_dirty(section);
                             }
@@ -2057,19 +2596,31 @@ impl BlockEntityRenderer {
                                 break 'draw;
                             }
                             let base = Mat4::from_translation(origin);
-                            self.render_one(
-                                scene, pos, kind, base, packed, lights, false, true, out,
+                            self.render_one_with_shapes(
+                                &shapes,
+                                scene,
+                                pos,
+                                kind,
+                                base,
+                                packed,
+                                lights,
+                                false,
+                                true,
+                                chest_openness,
+                                out,
                             );
                             break 'draw;
                         }
                         Err(index) => {
                             let mut vertices = Vec::new();
                             self.render_static_vertices(
+                                &shapes,
                                 scene,
                                 pos,
                                 kind,
                                 packed,
                                 lights,
+                                chest_openness,
                                 &mut vertices,
                             );
                             active_entries.insert(
@@ -2078,7 +2629,7 @@ impl BlockEntityRenderer {
                                     local,
                                     StaticEntry {
                                         key,
-                                        pot_sherds: static_pot_sherds(scene, pos, kind),
+                                        pot_sherds,
                                         section_revision: current_section_revision,
                                         atlas_revision: scene.atlas_revision,
                                         used: scene.game_time,
@@ -2094,15 +2645,23 @@ impl BlockEntityRenderer {
                     if cache_only {
                         break 'draw;
                     }
-                    if gpu_static {
+                    if gpu_static && result.visible_sections.last() != Some(&section) {
                         result.visible_sections.push(section);
                     }
                     if !gpu_static {
                         result.stats.static_entities_drawn += 1;
-                        out.extend(entry.vertices.iter().map(|vertex| Vertex {
-                            pos: (Vec3::from_array(vertex.pos) + origin).to_array(),
-                            ..*vertex
-                        }));
+                        out.reserve(entry.vertices.len());
+                        let [ox, oy, oz] = origin.to_array();
+                        for vertex in &entry.vertices {
+                            out.push(Vertex {
+                                pos: [
+                                    vertex.pos[0] + ox,
+                                    vertex.pos[1] + oy,
+                                    vertex.pos[2] + oz,
+                                ],
+                                ..*vertex
+                            });
+                        }
                     }
                     if matches!(kind, Kind::Banner { .. })
                         && self.is_dynamic_visible(scene, &shapes, pos, state, kind, None)
@@ -2137,7 +2696,19 @@ impl BlockEntityRenderer {
                     break 'draw;
                 }
                 let base = Mat4::from_translation(origin);
-                self.render_one(scene, pos, kind, base, packed, lights, false, true, out);
+                self.render_one_with_shapes(
+                    &shapes,
+                    scene,
+                    pos,
+                    kind,
+                    base,
+                    packed,
+                    lights,
+                    false,
+                    true,
+                    chest_openness,
+                    out,
+                );
             }
             after(pos, state, start, out);
             if out.len() > start && !cache_only {
@@ -2146,7 +2717,9 @@ impl BlockEntityRenderer {
         }
         if let (Some(cache), Some(section)) = (&mut cache, active_section) {
             if active_entries.is_empty() {
-                cache.sections.remove(&section);
+                if active_section_had_entries {
+                    cache.sections.remove(&section);
+                }
                 if cache.section_geometry.remove(&section).is_some() {
                     cache.published_dirty = true;
                 }
@@ -2156,20 +2729,22 @@ impl BlockEntityRenderer {
         }
         result
     }
+    #[allow(clippy::too_many_arguments)]
     fn render_static_vertices(
         &self,
+        shapes: &BlockEntityShapes,
         scene: &Scene,
         pos: [i32; 3],
         kind: &Kind,
         packed: u8,
         lights: (Vec3, Vec3),
+        chest_openness: Option<(f32, Option<[i32; 3]>)>,
         vertices: &mut Vec<Vertex>,
     ) {
         vertices.clear();
-        let shapes = self.shapes();
         if matches!(kind, Kind::Banner { .. }) {
             self.render_banner_pole(
-                &shapes,
+                shapes,
                 scene,
                 kind,
                 Mat4::IDENTITY,
@@ -2178,7 +2753,8 @@ impl BlockEntityRenderer {
                 vertices,
             );
         } else {
-            self.render_one(
+            self.render_one_with_shapes(
+                shapes,
                 scene,
                 pos,
                 kind,
@@ -2187,6 +2763,7 @@ impl BlockEntityRenderer {
                 lights,
                 false,
                 true,
+                chest_openness,
                 vertices,
             );
         }
@@ -2203,10 +2780,11 @@ impl BlockEntityRenderer {
         options: CacheOptions,
         packed: &mut u8,
         chest_openness: Option<(f32, Option<[i32; 3]>)>,
-    ) -> Option<StaticKey> {
+    ) -> Option<(StaticKey, Option<[Option<String>; 4]>)> {
         let mut sprite_rects = [None; 5];
         let mut sprite_count = 0;
         let mut pose = [0; 2];
+        let mut pot_sherds = None;
         let mut has_fractional_alpha = false;
         let mut add_sprite = |texture: &str| {
             sprite_rects[usize::from(sprite_count)] = sprite_rect_key(scene, texture);
@@ -2284,6 +2862,7 @@ impl BlockEntityRenderer {
                         .unwrap_or("entity/decorated_pot/decorated_pot_side");
                     add_sprite(texture);
                 }
+                pot_sherds = Some(anim.sherds);
             }
             Kind::CopperGolem { texture, .. } if options.copper_golem_statues => {
                 add_sprite(texture);
@@ -2296,43 +2875,38 @@ impl BlockEntityRenderer {
         if has_fractional_alpha {
             return None;
         }
-        Some(StaticKey {
-            state,
-            light: *packed,
-            nether: scene.nether,
-            pose,
-            sprite_rects,
-            sprite_count,
-        })
+        Some((
+            StaticKey {
+                state,
+                light: *packed,
+                nether: scene.nether,
+                pose,
+                sprite_rects,
+                sprite_count,
+            },
+            pot_sherds,
+        ))
     }
     /// A sign's text from the cache, laid out again when its data, light,
     /// state, outline or font changed.
-    fn sign_text(
+    #[allow(clippy::too_many_arguments)]
+    fn sign_text_cached(
         &self,
+        shapes: &BlockEntityShapes,
         scene: &Scene,
         pos: [i32; 3],
         state: u32,
+        data: &SignData,
         origin: Vec3,
         packed: u8,
+        lights: (Vec3, Vec3),
+        cache: &mut SignTexts,
         out: &mut Vec<Vertex>,
     ) {
-        let Some(data) = (scene.sign)(pos) else {
-            return;
-        };
         let near = (data.front.glowing || data.back.glowing) && sign_text_near(pos, scene.camera);
-        let Ok(mut cache) = self.sign_texts.lock() else {
-            return;
-        };
         let now = scene.game_time;
-        if (now - cache.swept).abs() >= SIGN_TEXT_KEEP {
-            cache.swept = now;
-            cache
-                .signs
-                .retain(|_, e| (now - SIGN_TEXT_KEEP..=now).contains(&e.used));
-        }
         let glyphs = scene.glyphs;
-        let signs = &mut cache.signs;
-        let entry = match signs.entry(pos) {
+        let entry = match cache.signs.entry(pos) {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
                 if (entry.state, entry.packed, entry.near, entry.glyphs)
@@ -2340,15 +2914,17 @@ impl BlockEntityRenderer {
                     || entry.data != *data
                 {
                     entry.vertices.clear();
-                    self.render_one(
+                    self.render_one_with_shapes(
+                        shapes,
                         scene,
                         pos,
                         self.kind(state),
                         Mat4::IDENTITY,
                         packed,
-                        diffuse_lights(scene.nether),
+                        lights,
                         false,
                         true,
+                        None,
                         &mut entry.vertices,
                     );
                     entry.state = state;
@@ -2361,15 +2937,17 @@ impl BlockEntityRenderer {
             }
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 let mut vertices = Vec::new();
-                self.render_one(
+                self.render_one_with_shapes(
+                    shapes,
                     scene,
                     pos,
                     self.kind(state),
                     Mat4::IDENTITY,
                     packed,
-                    diffuse_lights(scene.nether),
+                    lights,
                     false,
                     true,
+                    None,
                     &mut vertices,
                 );
                 vacant.insert(SignTextEntry {
@@ -2384,10 +2962,14 @@ impl BlockEntityRenderer {
             }
         };
         entry.used = now;
-        out.extend(entry.vertices.iter().map(|v| Vertex {
-            pos: (Vec3::from_array(v.pos) + origin).to_array(),
-            ..*v
-        }));
+        out.reserve(entry.vertices.len());
+        let [ox, oy, oz] = origin.to_array();
+        for v in &entry.vertices {
+            out.push(Vertex {
+                pos: [v.pos[0] + ox, v.pos[1] + oy, v.pos[2] + oz],
+                ..*v
+            });
+        }
     }
     /// One block entity at `pos` drawn under `base` with the given packed light
     /// (the parity fixture's entry point).
@@ -2412,23 +2994,23 @@ impl BlockEntityRenderer {
         state: BlockStateId,
         pos: [i32; 3],
     ) -> Vec<Direction> {
-        Direction::ALL
-            .into_iter()
-            .filter(|&d| {
-                let [dx, dy, dz] = d.normal();
-                let neighbor = world.block(pos[0] + dx, pos[1] + dy, pos[2] + dz);
-                self.visibility.as_ref().is_none_or(|v| {
-                    v.lock()
-                        .map(|mut v| {
-                            v.should_render_face(state, neighbor, d, true)
-                                .unwrap_or(true)
-                        })
-                        .unwrap_or(true)
-                })
-            })
-            .collect()
+        let mut guard = self.visibility.as_ref().and_then(|v| v.lock().ok());
+        let mut faces = Vec::with_capacity(6);
+        for d in Direction::ALL {
+            let [dx, dy, dz] = d.normal();
+            let neighbor = world.block(pos[0] + dx, pos[1] + dy, pos[2] + dz);
+            let show = guard.as_deref_mut().is_none_or(|v| {
+                v.should_render_face(state, neighbor, d, true)
+                    .unwrap_or(true)
+            });
+            if show {
+                faces.push(d);
+            }
+        }
+        faces
     }
     /// Whether this block state has a block-entity renderer here.
+    #[inline]
     pub fn renders(&self, state: u32) -> bool {
         !matches!(self.kind(state), Kind::None)
     }
@@ -2460,9 +3042,11 @@ impl BlockEntityRenderer {
         ) {
             return;
         }
-        let origin = (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-            - scene.camera)
-            .as_vec3();
+        let origin = Vec3::new(
+            (f64::from(pos[0]) - scene.camera.x) as f32,
+            (f64::from(pos[1]) - scene.camera.y) as f32,
+            (f64::from(pos[2]) - scene.camera.z) as f32,
+        );
         let start = out.len();
         self.render_one(
             scene,
@@ -2576,6 +3160,35 @@ impl BlockEntityRenderer {
         out: &mut Vec<Vertex>,
     ) {
         let shapes = self.shapes();
+        self.render_one_with_shapes(
+            &shapes,
+            scene,
+            pos,
+            kind,
+            base,
+            packed,
+            lights,
+            crumbling,
+            world_chests,
+            None,
+            out,
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn render_one_with_shapes(
+        &self,
+        shapes: &BlockEntityShapes,
+        scene: &Scene,
+        pos: [i32; 3],
+        kind: &Kind,
+        base: Mat4,
+        packed: u8,
+        lights: (Vec3, Vec3),
+        crumbling: bool,
+        world_chests: bool,
+        chest_openness: Option<(f32, Option<[i32; 3]>)>,
+        out: &mut Vec<Vertex>,
+    ) {
         let sprite = |name: &str| scene.sprites.get(name).copied();
         let paint = |name: &str, tint: u32, packed: u8| {
             let rect = if crumbling {
@@ -2612,6 +3225,8 @@ impl BlockEntityRenderer {
                     return;
                 };
                 let s = Vec3::new(1.0, -1.0, 1.0);
+                let near = (data.front.glowing || data.back.glowing)
+                    && sign_text_near(pos, scene.camera);
                 for (front, text) in [(true, &data.front), (false, &data.back)] {
                     if text.is_empty() {
                         continue;
@@ -2640,7 +3255,6 @@ impl BlockEntityRenderer {
                         m *= Mat4::from_translation(Vec3::new(0.0, 1.0 / 3.0, 0.046_666_667))
                             * Mat4::from_scale(s * 0.010_416_667);
                     }
-                    let near = sign_text_near(pos, scene.camera);
                     let calls = sign_text_calls(scene, data, text, m, packed, near);
                     match scene.texts {
                         Some(sink) => sink.borrow_mut().extend(calls),
@@ -2672,7 +3286,7 @@ impl BlockEntityRenderer {
                 // them; copper chests have no CEM name and draw vanilla's chest.
                 let shapes: &BlockEntityShapes =
                     if matches!(block.as_str(), "chest" | "trapped_chest" | "ender_chest") {
-                        &shapes
+                        shapes
                     } else {
                         &self.vanilla
                     };
@@ -2689,21 +3303,22 @@ impl BlockEntityRenderer {
                     (_, ChestPart::Left) => ("double_chest_left", "double_chest_left"),
                     (_, ChestPart::Right) => ("double_chest_right", "double_chest_right"),
                 };
-                let key = if shapes.models.contains_key(own) {
-                    own
-                } else {
-                    chest
+                let (key, model) = match shapes.models.get(own) {
+                    Some(m) => (own, m),
+                    None => match shapes.models.get(chest) {
+                        Some(m) => (chest, m),
+                        None => return,
+                    },
                 };
                 let texture = shapes.texture(key, texture, scene.sprites);
-                let Some(model) = shapes.models.get(key) else {
-                    return;
-                };
-                let (open, other) = self.chest_openness(
-                    pos,
-                    kind,
-                    &|p| scene.world.block(p[0], p[1], p[2]).0,
-                    scene.lid,
-                );
+                let (open, other) = chest_openness.unwrap_or_else(|| {
+                    self.chest_openness(
+                        pos,
+                        kind,
+                        &|p| scene.world.block(p[0], p[1], p[2]).0,
+                        scene.lid,
+                    )
+                });
                 // BrightnessCombiner: the brighter of both halves, per channel.
                 let mut packed = packed;
                 if let Some(other) = other {
@@ -2713,22 +3328,32 @@ impl BlockEntityRenderer {
                 if world_chests && open == 0.0 {
                     if let (Some(paint), Some(closed)) = (
                         paint(texture, 0xFFFFFF, packed),
-                        shapes.closed_chests.get(key),
+                        shapes.closed_chest(key),
                     ) {
                         let vertices = &closed[usize::from(scene.nether)][*y_rot as usize / 90];
-                        let origin = base.w_axis.truncate();
-                        let passes = std::iter::once((paint.sprite, paint.light))
-                            .chain(paint.glow.map(|g| (g, FULL_BRIGHT)));
-                        for (r, light) in passes {
-                            out.extend(vertices.iter().map(|v| Vertex {
-                                pos: (Vec3::from_array(v.pos) + origin).to_array(),
-                                uv: [
-                                    r.u0 + (r.u1 - r.u0) * v.uv[0],
-                                    r.v0 + (r.v1 - r.v0) * v.uv[1],
-                                ],
+                        let [ox, oy, oz] = base.w_axis.truncate().to_array();
+                        out.reserve(vertices.len() * if paint.glow.is_some() { 2 } else { 1 });
+                        let r = paint.sprite;
+                        let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+                        let light = paint.light;
+                        for v in vertices {
+                            out.push(Vertex {
+                                pos: [v.pos[0] + ox, v.pos[1] + oy, v.pos[2] + oz],
+                                uv: [r.u0 + du * v.uv[0], r.v0 + dv * v.uv[1]],
                                 light,
                                 ..*v
-                            }));
+                            });
+                        }
+                        if let Some(g) = paint.glow {
+                            let (gdu, gdv) = (g.u1 - g.u0, g.v1 - g.v0);
+                            for v in vertices {
+                                out.push(Vertex {
+                                    pos: [v.pos[0] + ox, v.pos[1] + oy, v.pos[2] + oz],
+                                    uv: [g.u0 + gdu * v.uv[0], g.v0 + gdv * v.uv[1]],
+                                    light: FULL_BRIGHT,
+                                    ..*v
+                                });
+                            }
                         }
                     }
                     return;
@@ -2771,7 +3396,7 @@ impl BlockEntityRenderer {
                 let lid = move |name: &str, p: &mut [f32; 9]| {
                     if name == "lid" {
                         p[0] = 0.0;
-                        p[1] = 24.0 - progress * 0.5 * 16.0;
+                        p[1] = 24.0 - progress * 8.0;
                         p[2] = 0.0;
                         p[4] = 270.0 * progress * (PI / 180.0);
                     }
@@ -2780,7 +3405,7 @@ impl BlockEntityRenderer {
             }
             Kind::Banner { .. } => {
                 self.render_banner(
-                    &shapes, scene, pos, kind, base, packed, lights, crumbling, false, out,
+                    shapes, scene, pos, kind, base, packed, lights, crumbling, false, out,
                 );
             }
             Kind::Skull {
@@ -2832,20 +3457,23 @@ impl BlockEntityRenderer {
                             * Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0))
                     }
                 };
-                // SkullBlockEntity.getAnimation: the dragon jaw and piglin ears
-                // (DragonHeadModel / PiglinHeadModel use double-precision Math).
-                let (animating, count) = (scene.anim)(pos).skull;
-                let t = count as f32 + if animating { scene.partial } else { 0.0 };
-                let anim = move |name: &str, p: &mut [f32; 9]| match name {
-                    "jaw" => p[3] = (f64::from(t * PI * 0.2).sin() + 1.0) as f32 * 0.2,
-                    "left_ear" => {
-                        p[5] = -((f64::from(t * PI * 0.2 * 1.2).cos() + 2.5) as f32) * 0.2;
-                    }
-                    "right_ear" => p[5] = (f64::from(t * PI * 0.2).cos() + 2.5) as f32 * 0.2,
-                    _ => {}
-                };
+                // SkullBlockEntity.getAnimation: only dragon and piglin heads animate.
                 let start = out.len();
-                draw_part(model, "root", m, &anim, paint, out);
+                if matches!(kind, SkullType::Dragon | SkullType::Piglin) {
+                    let (animating, count) = (scene.anim)(pos).skull;
+                    let t = count as f32 + if animating { scene.partial } else { 0.0 };
+                    let anim = move |name: &str, p: &mut [f32; 9]| match name {
+                        "jaw" => p[3] = (f64::from(t * PI * 0.2).sin() + 1.0) as f32 * 0.2,
+                        "left_ear" => {
+                            p[5] = -((f64::from(t * PI * 0.2 * 1.2).cos() + 2.5) as f32) * 0.2;
+                        }
+                        "right_ear" => p[5] = (f64::from(t * PI * 0.2).cos() + 2.5) as f32 * 0.2,
+                        _ => {}
+                    };
+                    draw_part(model, "root", m, &anim, paint, out);
+                } else {
+                    draw_part(model, "root", m, &none, paint, out);
+                }
                 // `SkullBlockRenderer.resolveSkullRenderType`: a head with a profile takes
                 // the player skin's `entityTranslucent` render type.
                 if has_profile {
@@ -2905,7 +3533,7 @@ impl BlockEntityRenderer {
                 {
                     if positive {
                         let delta = progress * (PI * 2.0);
-                        let tilt_x = -1.5 * (delta.mcos() + 0.5) * (delta / 2.0).msin();
+                        let tilt_x = -1.5 * (delta.mcos() + 0.5) * (delta * 0.5).msin();
                         m *= around(Mat4::from_rotation_x(tilt_x * 0.015_625), pivot);
                         let tilt_z = delta.msin();
                         m *= around(Mat4::from_rotation_z(tilt_z * 0.015_625), pivot);
@@ -3008,17 +3636,20 @@ impl BlockEntityRenderer {
                 let anim_time = ticks as f32 + scene.partial;
                 let phase = ticks / 66 % 3;
                 let degrees = rotation * (180.0 / PI);
-                let hh = (anim_time * 0.1).msin() / 2.0 + 0.5;
+                let hh = (anim_time * 0.1).msin() * 0.5 + 0.5;
                 let hh = hh * hh + hh;
                 let lift = Vec3::new(0.5, 0.3 + hh * 0.2, 0.5);
                 if let (Some(model), Some(paint)) = (
                     shapes.models.get("conduit_cage"),
                     tex("conduit_cage", "entity/conduit/cage"),
                 ) {
-                    let axis = Vec3::new(0.5, 1.0, 0.5).normalize();
+                    const CONDUIT_AXIS: Vec3 = Vec3::new(0.408_248_3, 0.816_496_6, 0.408_248_3);
                     let m = base
                         * Mat4::from_translation(lift)
-                        * Mat4::from_quat(Quat::from_axis_angle(axis, degrees * (PI / 180.0)));
+                        * Mat4::from_quat(Quat::from_axis_angle(
+                            CONDUIT_AXIS,
+                            degrees * (PI / 180.0),
+                        ));
                     draw_part(model, "root", m, &none, paint, out);
                 }
                 // The crumbling overlay covers the shell and the cage only.
@@ -3078,11 +3709,10 @@ impl BlockEntityRenderer {
                 // EnchantTableRenderer.extractRenderState and submit.
                 let b = (scene.anim)(pos).book.render(scene.partial);
                 let m = base
-                    * Mat4::from_translation(Vec3::new(0.5, 0.75, 0.5))
                     * Mat4::from_translation(Vec3::new(
-                        0.0,
-                        0.1 + (b.time * 0.1).msin() * 0.01,
-                        0.0,
+                        0.5,
+                        0.85 + (b.time * 0.1).msin() * 0.01,
+                        0.5,
                     ))
                     * Mat4::from_rotation_y(-b.y_rot)
                     * Mat4::from_rotation_z(80f32.to_radians());
@@ -3091,16 +3721,16 @@ impl BlockEntityRenderer {
             }
             Kind::Lectern { y_rot } => {
                 // Its own `.jem`'s book, else the enchanting table's.
-                let key = if shapes.models.contains_key("lectern_book") {
-                    "lectern_book"
-                } else {
-                    "book"
+                let (key, model) = match shapes.models.get("lectern_book") {
+                    Some(m) => ("lectern_book", m),
+                    None => match shapes.models.get("book") {
+                        Some(m) => ("book", m),
+                        None => return,
+                    },
                 };
                 let book = "entity/enchantment/enchanting_table_book";
-                let (Some(model), Some(paint)) = (
-                    shapes.models.get(key),
-                    paint(shapes.texture(key, book, scene.sprites), 0xFFFFFF, packed),
-                ) else {
+                let Some(paint) = paint(shapes.texture(key, book, scene.sprites), 0xFFFFFF, packed)
+                else {
                     return;
                 };
                 let m = base
@@ -3204,6 +3834,7 @@ impl BlockEntityRenderer {
         let none = |_: &str, _: &mut [f32; 9]| {};
         draw_part(main, "root", transform, &none, paint, out);
     }
+    #[allow(clippy::too_many_arguments)]
     fn render_banner(
         &self,
         shapes: &BlockEntityShapes,
@@ -3231,12 +3862,14 @@ impl BlockEntityRenderer {
             + scene.game_time)
             .rem_euclid(100) as f32
             + scene.partial)
-            / 100.0;
+            * 0.01;
+        let flag_x_rot = (-0.0125 + 0.01 * (2.0 * PI * phase).mcos()) * PI;
         let wave = move |name: &str, p: &mut [f32; 9]| {
             if name == "flag" {
-                p[3] = (-0.0125 + 0.01 * (2.0 * PI * phase).mcos()) * PI;
+                p[3] = flag_x_rot;
             }
         };
+        let light = vertex_light(packed);
         let paint = |texture: &str, tint: u32| {
             let sprite = if crumbling {
                 Some(Rect {
@@ -3253,7 +3886,7 @@ impl BlockEntityRenderer {
             sprite.map(|sprite| Paint {
                 sprite,
                 tint,
-                light: vertex_light(packed),
+                light,
                 lights,
                 glow: (!crumbling)
                     .then(|| {
@@ -3272,20 +3905,34 @@ impl BlockEntityRenderer {
             let none = |_: &str, _: &mut [f32; 9]| {};
             draw_part(main, "root", transform, &none, paint, out);
         }
-        if let Some(paint) = paint(flag_texture, 0xFFFFFF) {
-            draw_part(flag, "root", transform, &wave, paint, out);
-        }
         if crumbling {
+            if let Some(paint) = paint(flag_texture, 0xFFFFFF) {
+                draw_part(flag, "root", transform, &wave, paint, out);
+            }
             return;
         }
+        // Transform and shade the waving flag once, then reuse it across the base
+        // coat and all pattern layers instead of re-transforming per layer.
+        let mut polys = BANNER_POLYS.with_borrow_mut(std::mem::take);
+        polys.clear();
+        collect_part_polys(flag, "root", transform, &wave, lights, &mut polys);
+        if let Some(paint) = paint(flag_texture, 0xFFFFFF) {
+            emit_baked_polys(&polys, paint, out);
+        }
         if let Some(paint) = paint("entity/banner/base", *color) {
-            draw_part(flag, "root", transform, &wave, paint, out);
+            emit_baked_polys(&polys, paint, out);
         }
         for (texture, tint) in (scene.banner)(pos).iter().take(16) {
             if let Some(paint) = paint(texture, *tint) {
-                draw_part(flag, "root", transform, &wave, paint, out);
+                emit_baked_polys(&polys, paint, out);
             }
         }
+        polys.clear();
+        BANNER_POLYS.with_borrow_mut(|slot| {
+            if polys.capacity() >= slot.capacity() {
+                *slot = polys;
+            }
+        });
     }
 }
 
@@ -3395,30 +4042,64 @@ impl BeamPart {
         color: u32,
     ) {
         let s = self.s;
-        for (a, b) in [(wn, en), (es, ws), (en, es), (ws, wn)] {
-            let at = |c: Vec3, y: i32| {
-                self.base
-                    .transform_point3(Vec3::new(0.5, 0.0, 0.5) + c + Vec3::new(0.0, y as f32, 0.0))
-            };
-            for (p, uv) in [
-                (at(a, self.end), [s.u1, v1]),
-                (at(a, self.start), [s.u1, v2]),
-                (at(b, self.start), [s.u0, v2]),
-                (at(b, self.end), [s.u0, v1]),
-            ] {
-                out.push(Vertex {
+        let center = Vec3::new(0.5, 0.0, 0.5);
+        let y_start = Vec3::new(0.0, self.start as f32, 0.0);
+        let y_end = Vec3::new(0.0, self.end as f32, 0.0);
+        let at = |c: Vec3, y: Vec3| self.base.transform_point3(center + c + y).to_array();
+        let top = [
+            at(wn, y_end),
+            at(en, y_end),
+            at(ws, y_end),
+            at(es, y_end),
+        ];
+        let bot = [
+            at(wn, y_start),
+            at(en, y_start),
+            at(ws, y_start),
+            at(es, y_start),
+        ];
+        out.reserve(16);
+        for (a, b) in [(0usize, 1usize), (3, 2), (1, 3), (2, 0)] {
+            out.extend_from_slice(&[
+                Vertex {
                     // The beacon beam render types keep the default back-face culling: seen
                     // from inside a beam, its walls must not show.
                     normal: CULL_BACK,
-                    pos: p.to_array(),
-                    uv,
+                    pos: top[a],
+                    uv: [s.u1, v1],
                     layer: 6,
                     color,
                     light: self.wrap,
-
                     glint_uv: [0.0, 0.0],
-                });
-            }
+                },
+                Vertex {
+                    normal: CULL_BACK,
+                    pos: bot[a],
+                    uv: [s.u1, v2],
+                    layer: 6,
+                    color,
+                    light: self.wrap,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: CULL_BACK,
+                    pos: bot[b],
+                    uv: [s.u0, v2],
+                    layer: 6,
+                    color,
+                    light: self.wrap,
+                    glint_uv: [0.0, 0.0],
+                },
+                Vertex {
+                    normal: CULL_BACK,
+                    pos: top[b],
+                    uv: [s.u0, v1],
+                    layer: 6,
+                    color,
+                    light: self.wrap,
+                    glint_uv: [0.0, 0.0],
+                },
+            ]);
         }
     }
 }
@@ -3480,18 +4161,47 @@ const PORTAL_FACES: [[[f32; 3]; 4]; 6] = [
 /// `rendertype_end_portal` culls back faces, as `entitySolid` does, so the cube's
 /// two Y faces are one-sided: only the one facing the camera draws.
 fn portal_cube(m: Mat4, faces: &[Direction], layer: u32, out: &mut Vec<Vertex>) {
+    out.reserve(faces.len() * 4);
     for &d in faces {
-        for c in PORTAL_FACES[d as usize] {
-            out.push(Vertex {
+        let f = PORTAL_FACES[d as usize];
+        out.extend_from_slice(&[
+            Vertex {
                 normal: CULL_BACK,
-                pos: m.transform_point3(Vec3::from(c)).to_array(),
+                pos: m.transform_point3(Vec3::from(f[0])).to_array(),
                 uv: [0.0; 2],
                 layer,
                 color: 0,
                 light: 0,
                 glint_uv: [0.0, 0.0],
-            });
-        }
+            },
+            Vertex {
+                normal: CULL_BACK,
+                pos: m.transform_point3(Vec3::from(f[1])).to_array(),
+                uv: [0.0; 2],
+                layer,
+                color: 0,
+                light: 0,
+                glint_uv: [0.0, 0.0],
+            },
+            Vertex {
+                normal: CULL_BACK,
+                pos: m.transform_point3(Vec3::from(f[2])).to_array(),
+                uv: [0.0; 2],
+                layer,
+                color: 0,
+                light: 0,
+                glint_uv: [0.0, 0.0],
+            },
+            Vertex {
+                normal: CULL_BACK,
+                pos: m.transform_point3(Vec3::from(f[3])).to_array(),
+                uv: [0.0; 2],
+                layer,
+                color: 0,
+                light: 0,
+                glint_uv: [0.0, 0.0],
+            },
+        ]);
     }
 }
 

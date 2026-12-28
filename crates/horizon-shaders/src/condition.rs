@@ -6,6 +6,7 @@
 
 use crate::Macros;
 use crate::macros::{is_ident, is_ident_start};
+use std::borrow::Cow;
 
 /// The value of a condition; `Err` says what is wrong with it.
 pub fn eval_condition(expr: &str, macros: &Macros) -> Result<i64, String> {
@@ -35,7 +36,9 @@ pub fn eval_condition(expr: &str, macros: &Macros) -> Result<i64, String> {
 pub(crate) fn split_directive(after_hash: &str) -> Option<(&str, &str)> {
     let line = after_hash.trim_start();
     let len = line
-        .find(|c: char| !c.is_ascii_alphabetic())
+        .as_bytes()
+        .iter()
+        .position(|b| !b.is_ascii_alphabetic())
         .unwrap_or(line.len());
     let (word, rest) = line.split_at(len);
     let ok = rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with("//");
@@ -59,11 +62,13 @@ pub(crate) struct Conditionals(Vec<Branch>);
 
 impl Conditionals {
     /// Lines here are read.
+    #[inline]
     pub(crate) fn active(&self) -> bool {
         self.0.last().is_none_or(|b| b.on)
     }
 
     /// An `#if` is still open.
+    #[inline]
     pub(crate) fn open(&self) -> bool {
         !self.0.is_empty()
     }
@@ -134,10 +139,13 @@ fn test(word: &str, rest: &str, macros: &Macros) -> Result<bool, String> {
 }
 
 /// `defined X` and `defined(X)` become `1` or `0` before anything is expanded.
-fn resolve_defined(expr: &str, macros: &Macros) -> Result<String, String> {
+fn resolve_defined<'a>(expr: &'a str, macros: &Macros) -> Result<Cow<'a, str>, String> {
+    let Some(mut at) = find_word(expr, "defined") else {
+        return Ok(Cow::Borrowed(expr));
+    };
     let mut out = String::with_capacity(expr.len());
     let mut rest = expr;
-    while let Some(at) = find_word(rest, "defined") {
+    loop {
         out.push_str(&rest[..at]);
         let after = rest[at + "defined".len()..].trim_start();
         let (inner, tail) = match after.strip_prefix('(') {
@@ -159,9 +167,13 @@ fn resolve_defined(expr: &str, macros: &Macros) -> Result<String, String> {
             " 0 "
         });
         rest = tail;
+        match find_word(rest, "defined") {
+            Some(next) => at = next,
+            None => break,
+        }
     }
     out.push_str(rest);
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 /// Where `word` starts in `text` as a whole identifier.
@@ -193,10 +205,37 @@ impl Token {
     }
 }
 
-const OPS: [&str; 22] = [
-    "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "(", ")", "!", "~", "+", "-", "*", "/", "%",
-    "<", ">", "&", "^", "|",
-];
+#[inline]
+fn match_op(rest: &str) -> Option<&'static str> {
+    let b = rest.as_bytes();
+    let b0 = *b.first()?;
+    let b1 = b.get(1).copied();
+    match (b0, b1) {
+        (b'<', Some(b'<')) => Some("<<"),
+        (b'>', Some(b'>')) => Some(">>"),
+        (b'<', Some(b'=')) => Some("<="),
+        (b'>', Some(b'=')) => Some(">="),
+        (b'=', Some(b'=')) => Some("=="),
+        (b'!', Some(b'=')) => Some("!="),
+        (b'&', Some(b'&')) => Some("&&"),
+        (b'|', Some(b'|')) => Some("||"),
+        (b'(', _) => Some("("),
+        (b')', _) => Some(")"),
+        (b'!', _) => Some("!"),
+        (b'~', _) => Some("~"),
+        (b'+', _) => Some("+"),
+        (b'-', _) => Some("-"),
+        (b'*', _) => Some("*"),
+        (b'/', _) => Some("/"),
+        (b'%', _) => Some("%"),
+        (b'<', _) => Some("<"),
+        (b'>', _) => Some(">"),
+        (b'&', _) => Some("&"),
+        (b'^', _) => Some("^"),
+        (b'|', _) => Some("|"),
+        _ => None,
+    }
+}
 
 fn tokens(expr: &str, macros: &Macros) -> Result<Vec<Token>, String> {
     let expanded = macros.expand(expr);
@@ -228,10 +267,7 @@ fn tokens(expr: &str, macros: &Macros) -> Result<Vec<Token>, String> {
             out.push(Token::Num(0.0));
             rest = &rest[len..];
         } else {
-            let op = OPS
-                .iter()
-                .find(|op| rest.starts_with(**op))
-                .ok_or_else(|| format!("unexpected `{c}`"))?;
+            let op = match_op(rest).ok_or_else(|| format!("unexpected `{c}`"))?;
             out.push(Token::Op(op));
             rest = &rest[op.len()..];
         }
@@ -243,7 +279,10 @@ fn tokens(expr: &str, macros: &Macros) -> Result<Vec<Token>, String> {
 /// Decimal, `0x` hexadecimal or leading-zero octal, with an optional `u` suffix.
 fn int_literal(text: &str) -> Result<i64, String> {
     let digits = text.strip_suffix(['u', 'U']).unwrap_or(text);
-    let parsed = if let Some(hex) = digits.strip_prefix("0x").or(digits.strip_prefix("0X")) {
+    let parsed = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
         i64::from_str_radix(hex, 16)
     } else if digits.len() > 1 && digits.starts_with('0') {
         i64::from_str_radix(&digits[1..], 8)
@@ -263,20 +302,25 @@ struct Parser<'a> {
 }
 
 /// Binary operators from the loosest to the tightest (GLSL §5.1 / §3.3).
-const LEVELS: [&[&str]; 10] = [
-    &["||"],
-    &["&&"],
-    &["|"],
-    &["^"],
-    &["&"],
-    &["==", "!="],
-    &["<", ">", "<=", ">="],
-    &["<<", ">>"],
-    &["+", "-"],
-    &["*", "/", "%"],
-];
+#[inline]
+fn in_level(level: usize, op: &str) -> bool {
+    match level {
+        0 => op == "||",
+        1 => op == "&&",
+        2 => op == "|",
+        3 => op == "^",
+        4 => op == "&",
+        5 => matches!(op, "==" | "!="),
+        6 => matches!(op, "<" | ">" | "<=" | ">="),
+        7 => matches!(op, "<<" | ">>"),
+        8 => matches!(op, "+" | "-"),
+        9 => matches!(op, "*" | "/" | "%"),
+        _ => false,
+    }
+}
 
 impl Parser<'_> {
+    #[inline]
     fn next(&mut self) -> Option<Token> {
         let t = self.tokens.get(self.at).copied();
         self.at += 1;
@@ -284,12 +328,12 @@ impl Parser<'_> {
     }
 
     fn binary(&mut self, level: usize) -> Result<f64, String> {
-        if level == LEVELS.len() {
+        if level == 10 {
             return self.unary();
         }
         let mut left = self.binary(level + 1)?;
         while let Some(&Token::Op(op)) = self.tokens.get(self.at) {
-            if !LEVELS[level].contains(&op) {
+            if !in_level(level, op) {
                 break;
             }
             self.at += 1;

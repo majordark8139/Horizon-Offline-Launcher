@@ -9,7 +9,8 @@ use crate::{
     packets::play::LastSeenUpdate,
     rsa::{RsaPrivateKey, RsaPublicKey, SignatureHash},
 };
-use std::collections::{HashSet, VecDeque};
+use horizon_core::fast_hash::FxHashSet;
+use std::collections::VecDeque;
 
 /// MessageSignature.BYTES.
 pub const SIGNATURE_BYTES: usize = 256;
@@ -21,6 +22,7 @@ pub const LAST_SEEN: usize = 20;
 pub const EXPIRES_AFTER_SERVER: i64 = 5 * 60 * 1000;
 
 /// A signature from its packet bytes (always 256 on the wire).
+#[inline]
 pub fn signature(bytes: &[u8]) -> Option<Signature> {
     bytes.try_into().ok()
 }
@@ -52,10 +54,12 @@ impl ProfileKey {
             .any(|k| k.verify(SignatureHash::Sha1, &payload, &self.signature))
     }
     /// Data.hasExpired.
+    #[inline]
     pub fn has_expired(&self, now: i64) -> bool {
         self.expires_at < now
     }
     /// ProfilePublicKey.Data.hasExpired(Duration): the expiry plus a grace period, in milliseconds.
+    #[inline]
     pub fn has_expired_with(&self, now: i64, grace: i64) -> bool {
         self.expires_at.saturating_add(grace) < now
     }
@@ -144,6 +148,7 @@ pub enum DecodeError {
 }
 
 impl DecodeError {
+    #[inline]
     pub fn key(self) -> &'static str {
         match self {
             Self::MissingProfileKey => "chat.disabled.missingProfileKey",
@@ -184,6 +189,7 @@ impl Chain {
             last_timestamp: 0,
         }
     }
+    #[inline]
     pub fn session(&self) -> Option<&ChatSession> {
         self.session.as_ref()
     }
@@ -294,6 +300,7 @@ pub enum MessageValidator {
 
 impl MessageValidator {
     /// `PlayerInfo.fallbackMessageValidator`.
+    #[inline]
     pub fn fallback(enforces_secure_chat: bool) -> Self {
         if enforces_secure_chat {
             Self::RejectAll
@@ -397,6 +404,7 @@ impl MessageValidator {
 }
 
 /// Arrays.hashCode(byte[]).
+#[inline]
 fn java_hash(bytes: &[u8]) -> i32 {
     bytes.iter().fold(1i32, |h, &b| {
         h.wrapping_mul(31).wrapping_add(i32::from(b as i8))
@@ -404,6 +412,7 @@ fn java_hash(bytes: &[u8]) -> i32 {
 }
 
 /// LastSeenMessages.computeChecksum: never 0, which means "not checked".
+#[inline]
 pub fn checksum(entries: &[Signature]) -> i8 {
     let c = entries
         .iter()
@@ -438,6 +447,7 @@ impl LastSeenValidator {
             self.last_pending = Some(*signature);
         }
     }
+    #[inline]
     pub fn tracked_count(&self) -> usize {
         self.tracked.len()
     }
@@ -464,8 +474,8 @@ impl LastSeenValidator {
     ) -> Result<Vec<Signature>, String> {
         self.apply_offset(offset)?;
         let bit = |i: usize| acknowledged[i / 8] >> (i % 8) & 1 != 0;
-        let length = (0..24).rev().find(|&i| bit(i)).map_or(0, |i| i + 1);
-        if length > LAST_SEEN {
+        if acknowledged[2] & 0xF0 != 0 {
+            let length = (20..24).rev().find(|&i| bit(i)).map_or(0, |i| i + 1);
             return Err(format!(
                 "Last seen update contained {length} messages, but maximum window size is {LAST_SEEN}"
             ));
@@ -541,7 +551,7 @@ impl SignatureCache {
     /// to the front, most recent first; what they displace moves back.
     pub fn push(&mut self, last_seen: &[Signature], signature: Option<&Signature>) {
         let mut queue: VecDeque<Signature> = last_seen.iter().chain(signature).copied().collect();
-        let new: HashSet<Signature> = queue.iter().copied().collect();
+        let new: FxHashSet<Signature> = queue.iter().copied().collect();
         for slot in &mut self.entries {
             let Some(next) = queue.pop_back() else { break };
             if let Some(old) = slot.replace(next)
@@ -572,6 +582,7 @@ impl Encoder {
             next: Some(0),
         }
     }
+    #[inline]
     pub fn session(&self) -> u128 {
         self.session
     }
@@ -642,10 +653,12 @@ impl LastSeenTracker {
         }
     }
     /// Messages added since the last acknowledgement.
+    #[inline]
     pub fn offset(&self) -> i32 {
         self.offset
     }
     /// getAndClearOffset.
+    #[inline]
     pub fn take_offset(&mut self) -> i32 {
         std::mem::take(&mut self.offset)
     }

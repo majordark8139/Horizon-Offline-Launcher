@@ -183,13 +183,39 @@ impl LimiterClock for SystemClock {
     }
     fn park(&mut self, nanos: i64) {
         let end = self.nanos().saturating_add(nanos);
-        park_in_steps(
-            end,
-            || self.nanos(),
-            |step| {
-                std::thread::sleep(std::time::Duration::from_nanos(step as u64));
-            },
-        );
+        #[cfg(windows)]
+        {
+            // With 1 ms timer resolution (timeBeginPeriod(1)), sleeping in
+            // 1 ms steps causes repeated kernel wakeups and ~1 ms overshoots.
+            // Sleep once for whole milliseconds minus a 1 ms cushion, yield
+            // down to 250 us so sibling hyperthreads on 2C/4T CPUs can run,
+            // then spin to the deadline.
+            let whole_ms = (nanos / 1_000_000).saturating_sub(1);
+            if whole_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(whole_ms as u64));
+            }
+            loop {
+                let left = end - self.nanos();
+                if left <= 0 {
+                    return;
+                }
+                if left > 250_000 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            park_in_steps(
+                end,
+                || self.nanos(),
+                |step| {
+                    std::thread::sleep(std::time::Duration::from_nanos(step as u64));
+                },
+            );
+        }
     }
     fn spin(&mut self) {
         std::hint::spin_loop();
@@ -197,6 +223,7 @@ impl LimiterClock for SystemClock {
 }
 
 /// The longest single sleep of [`SystemClock::park`].
+#[cfg(any(not(windows), test))]
 const PARK_STEP_NS: i64 = 1_000_000;
 
 /// Sleeps until `now()` reaches `end`, at most [`PARK_STEP_NS`] at a time. macOS lets
@@ -204,6 +231,7 @@ const PARK_STEP_NS: i64 = 1_000_000;
 /// sleep, 0.25 ms on 1 ms), more than the limiter's overshoot margin can learn (capped
 /// at 2 ms): a 60 FPS cap gave frames of 17-20 ms. Short steps keep the lateness to
 /// the last step's.
+#[cfg(any(not(windows), test))]
 fn park_in_steps(end: i64, mut now: impl FnMut() -> i64, mut sleep: impl FnMut(i64)) {
     loop {
         let left = end - now();
@@ -216,7 +244,9 @@ fn park_in_steps(end: i64, mut now: impl FnMut() -> i64, mut sleep: impl FnMut(i
 
 /// The real clock without busy waiting: where vanilla spins on
 /// `Thread.onSpinWait` for the last half millisecond, this sleeps in short
-/// steps, so a capped frame rate leaves the core idle.
+/// steps on non-Windows platforms. On Windows, sub-millisecond sleeps round up
+/// to a full 1-2 ms timer tick and cause sawtooth frametimes at 120 FPS, so
+/// the final <=0.5 ms window spins cleanly while `park` still sleeps.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SleepingClock(pub SystemClock);
 impl LimiterClock for SleepingClock {
@@ -227,7 +257,14 @@ impl LimiterClock for SleepingClock {
         self.0.park(nanos);
     }
     fn spin(&mut self) {
-        std::thread::sleep(std::time::Duration::from_micros(50));
+        #[cfg(windows)]
+        {
+            std::hint::spin_loop();
+        }
+        #[cfg(not(windows))]
+        {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
     }
 }
 

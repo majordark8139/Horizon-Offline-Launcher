@@ -42,14 +42,18 @@ pub struct WorldPrimitives {
     line_pipelines: [wgpu::RenderPipeline; 2],
     layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
+    last_globals: Option<[u8; std::mem::size_of::<Globals>()]>,
     sampler: wgpu::Sampler,
     quads: wgpu::Buffer,
     lines: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_quads: u32,
     group: Option<wgpu::BindGroup>,
+    group_atlas: Option<wgpu::TextureView>,
     /// Quads depth tested, quads through walls, lines depth tested, lines through walls.
     counts: [u32; 4],
+    quad_scratch: Vec<Vertex>,
+    line_scratch: Vec<[f32; 8]>,
 }
 
 /// Writes bytes into a buffer as part of the frame (the renderer's staging uploads, or the
@@ -72,7 +76,9 @@ impl WorldPrimitives {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Globals>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -201,6 +207,7 @@ impl WorldPrimitives {
                 std::mem::size_of::<Globals>() as u64,
                 wgpu::BufferUsages::UNIFORM,
             ),
+            last_globals: None,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("World primitives"),
                 ..Default::default()
@@ -211,7 +218,10 @@ impl WorldPrimitives {
             indices: buffer("World primitive indices", 0, wgpu::BufferUsages::INDEX),
             index_quads: 0,
             group: None,
+            group_atlas: None,
             counts: [0; 4],
+            quad_scratch: Vec::new(),
+            line_scratch: Vec::new(),
         }
     }
 
@@ -230,7 +240,7 @@ impl WorldPrimitives {
         let quads = [batch.quads, batch.quads_through].map(|q| (q.len() / 4) as u32);
         let lines = [batch.lines, batch.lines_through].map(|l| l.len() as u32);
         self.counts = [quads[0], quads[1], lines[0], lines[1]];
-        if batch.is_empty() {
+        if (quads[0] | quads[1] | lines[0] | lines[1]) == 0 {
             return false;
         }
         let grow = |buffer: &mut wgpu::Buffer, bytes: u64| {
@@ -245,32 +255,55 @@ impl WorldPrimitives {
         };
         let total_quads = quads[0] + quads[1];
         if total_quads > 0 {
-            let vertices: Vec<Vertex> = [batch.quads, batch.quads_through]
-                .into_iter()
-                .flat_map(|q| &q[..q.len() / 4 * 4])
-                .copied()
-                .collect();
-            let bytes: &[u8] = bytemuck::cast_slice(&vertices);
+            let q0 = &batch.quads[..quads[0] as usize * 4];
+            let q1 = &batch.quads_through[..quads[1] as usize * 4];
+            let slice: &[Vertex] = if q1.is_empty() {
+                q0
+            } else if q0.is_empty() {
+                q1
+            } else {
+                self.quad_scratch.clear();
+                self.quad_scratch.reserve(q0.len() + q1.len());
+                self.quad_scratch.extend_from_slice(q0);
+                self.quad_scratch.extend_from_slice(q1);
+                &self.quad_scratch
+            };
+            let bytes: &[u8] = bytemuck::cast_slice(slice);
             grow(&mut self.quads, bytes.len() as u64);
             upload(&self.quads, bytes);
             if total_quads > self.index_quads {
                 self.index_quads = total_quads.next_power_of_two();
-                let indices: Vec<u32> = (0..self.index_quads)
-                    .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i))
-                    .collect();
+                let mut indices = Vec::with_capacity(self.index_quads as usize * 6);
+                for q in 0..self.index_quads {
+                    let base = q * 4;
+                    indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
+                }
                 let bytes: &[u8] = bytemuck::cast_slice(&indices);
                 grow(&mut self.indices, bytes.len() as u64);
                 upload(&self.indices, bytes);
             }
         }
         if lines[0] + lines[1] > 0 {
-            let all: Vec<[f32; 8]> = batch
-                .lines
-                .iter()
-                .chain(batch.lines_through)
-                .copied()
-                .collect();
-            let bytes: &[u8] = bytemuck::cast_slice(&all);
+            let slice: &[[f32; 8]] = if batch.lines_through.is_empty() {
+                batch.lines
+            } else if batch.lines.is_empty() {
+                batch.lines_through
+            } else {
+                self.line_scratch.clear();
+                self.line_scratch
+                    .reserve(batch.lines.len() + batch.lines_through.len());
+                self.line_scratch.extend_from_slice(batch.lines);
+                self.line_scratch.extend_from_slice(batch.lines_through);
+                &self.line_scratch
+            };
+            let bytes: &[u8] = bytemuck::cast_slice(slice);
             grow(&mut self.lines, bytes.len() as u64);
             upload(&self.lines, bytes);
         }
@@ -278,25 +311,34 @@ impl WorldPrimitives {
             view_proj: view_proj.to_cols_array_2d(),
             viewport: [viewport[0] as f32, viewport[1] as f32, 0.0, 0.0],
         };
-        upload(&self.globals, bytemuck::bytes_of(&globals));
-        self.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("World primitives"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.globals.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(atlas),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        }));
+        let globals_bytes = bytemuck::bytes_of(&globals);
+        if self.last_globals.as_deref() != Some(globals_bytes) {
+            upload(&self.globals, globals_bytes);
+            let mut saved = [0u8; std::mem::size_of::<Globals>()];
+            saved.copy_from_slice(globals_bytes);
+            self.last_globals = Some(saved);
+        }
+        if self.group.is_none() || self.group_atlas.as_ref() != Some(atlas) {
+            self.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("World primitives"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.globals.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(atlas),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            }));
+            self.group_atlas = Some(atlas.clone());
+        }
         true
     }
 
@@ -307,7 +349,16 @@ impl WorldPrimitives {
             return;
         };
         let [quads, quads_through, lines, lines_through] = self.counts;
+        if (quads | quads_through | lines | lines_through) == 0 {
+            return;
+        }
         pass.set_bind_group(0, group, &[]);
+        let quad_bytes =
+            u64::from(quads + quads_through) * 4 * std::mem::size_of::<Vertex>() as u64;
+        let index_bytes = u64::from(quads + quads_through) * 6 * 4;
+        let line_bytes = u64::from(lines + lines_through) * 32;
+        let mut bound_ib = false;
+        let mut bound_vb: u8 = 0;
         for (through, (quad_range, line_range)) in [
             (0..quads, 0..lines),
             (quads..quads + quads_through, lines..lines + lines_through),
@@ -317,13 +368,25 @@ impl WorldPrimitives {
         {
             if !quad_range.is_empty() {
                 pass.set_pipeline(&self.quad_pipelines[through]);
-                pass.set_vertex_buffer(0, self.quads.slice(..));
-                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                if bound_vb != 1 {
+                    pass.set_vertex_buffer(0, self.quads.slice(..quad_bytes));
+                    bound_vb = 1;
+                }
+                if !bound_ib {
+                    pass.set_index_buffer(
+                        self.indices.slice(..index_bytes),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    bound_ib = true;
+                }
                 pass.draw_indexed(quad_range.start * 6..quad_range.end * 6, 0, 0..1);
             }
             if !line_range.is_empty() {
                 pass.set_pipeline(&self.line_pipelines[through]);
-                pass.set_vertex_buffer(0, self.lines.slice(..));
+                if bound_vb != 2 {
+                    pass.set_vertex_buffer(0, self.lines.slice(..line_bytes));
+                    bound_vb = 2;
+                }
                 pass.draw(0..4, line_range);
             }
         }

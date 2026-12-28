@@ -31,6 +31,7 @@ pub enum BedRuleTest {
 
 impl BedRuleTest {
     /// `BedRule.Rule.test`.
+    #[inline]
     pub fn test(self, dark_outside: bool) -> bool {
         match self {
             Self::Always => true,
@@ -224,6 +225,7 @@ static VANILLA: LazyLock<[DimensionFacts; 4]> = LazyLock::new(|| {
 
 impl DimensionFacts {
     /// A vanilla dimension type by id.
+    #[inline]
     pub fn vanilla(type_id: &str) -> Option<&'static Self> {
         VANILLA_TYPES
             .iter()
@@ -232,6 +234,7 @@ impl DimensionFacts {
     }
 
     /// The type of a built-in level; any other key gets the Overworld's.
+    #[inline]
     pub fn of_builtin_level(level: LevelKey) -> &'static Self {
         match level {
             LevelKey::NETHER => &VANILLA[2],
@@ -240,6 +243,7 @@ impl DimensionFacts {
         }
     }
 
+    #[inline]
     pub fn overworld() -> &'static Self {
         &VANILLA[0]
     }
@@ -323,11 +327,13 @@ impl DimensionFacts {
         })
     }
 
+    #[inline]
     pub fn has_timeline(&self, id: &str) -> bool {
         self.timelines.iter().any(|t| t == id)
     }
 
     /// `DimensionType.getTeleportationScale`.
+    #[inline]
     pub fn teleportation_scale(from: &Self, to: &Self) -> f64 {
         from.coordinate_scale / to.coordinate_scale
     }

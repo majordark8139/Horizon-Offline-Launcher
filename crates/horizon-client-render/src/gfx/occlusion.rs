@@ -17,13 +17,14 @@
 //! the graph (`Reach`): the cells it reached, kept as bits too, sent again
 //! whenever the generation moves, which it does whenever an answer may change.
 use super::SectionKey;
-use crate::fast_hash::FxHashSet;
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::mesher::ALL_VISIBLE;
 use glam::DVec3;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 /// Vanilla's `Direction` order: down, up, north, south, west, east.
+#[cfg(test)]
 const STEPS: [(i32, i32, i32); 6] = [
     (0, -1, 0),
     (0, 1, 0),
@@ -49,7 +50,7 @@ struct Columns {
     /// The lowest block y of section 0 (`Level.getMinY`).
     min_y: i32,
     sections: i32,
-    map: HashMap<(i32, i32), Box<[u64]>>,
+    map: FxHashMap<(i32, i32), Box<[u64]>>,
 }
 
 impl Columns {
@@ -57,15 +58,16 @@ impl Columns {
         Self {
             min_y,
             sections,
-            map: HashMap::new(),
+            map: FxHashMap::default(),
         }
     }
     /// `SectionPos.of`: the section holding `pos`.
+    #[inline]
     fn section_of(&self, pos: DVec3) -> SectionKey {
         (
-            (pos.x.floor() as i32) >> 4,
-            (pos.y.floor() as i32 - self.min_y) >> 4,
-            (pos.z.floor() as i32) >> 4,
+            floor(pos.x) >> 4,
+            (floor(pos.y) - self.min_y) >> 4,
+            floor(pos.z) >> 4,
         )
     }
     /// Whether the section's connectivity changed.
@@ -91,6 +93,7 @@ impl Columns {
         }
         true
     }
+    #[inline]
     fn get(&self, key: SectionKey) -> u64 {
         self.map
             .get(&(key.0, key.2))
@@ -149,6 +152,7 @@ struct Graph {
 }
 
 impl Graph {
+    #[inline(always)]
     fn index(&self, key: SectionKey) -> Option<usize> {
         let (dx, dz, dy) = (key.0 - self.from.0, key.2 - self.from.2, key.1 - self.y0);
         let side = 2 * self.radius + 1;
@@ -157,24 +161,19 @@ impl Graph {
         }
         Some((((dz + self.radius) * side + dx + self.radius) * self.height + dy) as usize)
     }
-    fn key(&self, index: usize) -> SectionKey {
-        let side = 2 * self.radius + 1;
-        let i = index as i32;
-        let column = i / self.height;
-        (
-            self.from.0 + column % side - self.radius,
-            self.y0 + i % self.height,
-            self.from.2 + column / side - self.radius,
-        )
-    }
+    #[inline(always)]
     fn contains(&self, key: SectionKey) -> bool {
-        if let Some(i) = self.index(key) {
+        let dx = key.0 - self.from.0;
+        let dz = key.2 - self.from.2;
+        if dx.abs() > self.radius || dz.abs() > self.radius {
+            return false;
+        }
+        let dy = key.1 - self.y0;
+        if dy >= 0 && dy < self.height {
+            let side = 2 * self.radius + 1;
+            let i = (((dz + self.radius) * side + dx + self.radius) * self.height + dy) as usize;
             self.directions[i] & REACHED != 0
-        } else if (0..=self.sections).contains(&key.1)
-            && key.1 >= self.y0 + self.height
-            && (key.0 - self.from.0).abs() <= self.radius
-            && (key.2 - self.from.2).abs() <= self.radius
-        {
+        } else if key.1 >= self.y0 + self.height && key.1 >= 0 && key.1 <= self.sections {
             // Everything above the highest non-air section is open sky. A
             // full search can reach that layer from a neighbouring column,
             // so checking only this column's top cell can hide an upper
@@ -187,10 +186,11 @@ impl Graph {
     }
     /// Cell `i` is reached, having travelled `directions` (`REACHED` among
     /// them): the one writer of `REACHED`, so `bits` say what `directions` do.
+    #[inline(always)]
     fn set_reached(&mut self, i: usize, directions: u8) {
         debug_assert!(directions & REACHED != 0);
         self.directions[i] = directions;
-        self.bits[i / 32] |= 1 << (i % 32);
+        self.bits[i >> 5] |= 1 << (i & 31);
     }
     /// The full search from the camera (vanilla's `scheduleFullUpdate`).
     fn search(
@@ -207,15 +207,17 @@ impl Graph {
         self.min_y = columns.min_y;
         self.sections = columns.sections;
         self.y0 = -1;
+        let side_i32 = 2 * radius + 1;
         if from.1 >= columns.sections {
             self.height = columns.sections + 2;
         } else {
             let mut max_non_air_y = 0;
-            for dz in -radius..=radius {
-                for dx in -radius..=radius {
-                    let Some(column) = columns.map.get(&(from.0 + dx, from.2 + dz)) else {
+            let box_cols = (side_i32 as usize) * (side_i32 as usize);
+            if columns.map.len() < box_cols {
+                for (&(cx, cz), column) in &columns.map {
+                    if (cx - from.0).abs() > radius || (cz - from.2).abs() > radius {
                         continue;
-                    };
+                    }
                     for (y, &v) in column.iter().enumerate().rev() {
                         let y = y as i32;
                         if y <= max_non_air_y {
@@ -227,12 +229,31 @@ impl Graph {
                         }
                     }
                 }
+            } else {
+                for dz in -radius..=radius {
+                    for dx in -radius..=radius {
+                        let Some(column) = columns.map.get(&(from.0 + dx, from.2 + dz)) else {
+                            continue;
+                        };
+                        for (y, &v) in column.iter().enumerate().rev() {
+                            let y = y as i32;
+                            if y <= max_non_air_y {
+                                break;
+                            }
+                            if v != ALL_VISIBLE {
+                                max_non_air_y = y;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             let top_y = max_non_air_y.max(from.1);
             self.height = (top_y + 3).max(3).min(columns.sections + 2);
         }
-        let side = (2 * radius + 1) as usize;
-        let size = side * side * self.height as usize;
+        let side = side_i32 as usize;
+        let height = self.height as usize;
+        let size = side * side * height;
         self.directions.clear();
         self.directions.resize(size, 0);
         self.bits.clear();
@@ -241,20 +262,32 @@ impl Graph {
         self.entered.resize(size, 0);
         self.sky_reached = false;
         self.rays.clear();
-        self.rays
-            .resize((side + 1) * (side + 1) * (self.height + 1) as usize, 0);
+        self.rays.resize((side + 1) * (side + 1) * (height + 1), 0);
         vis.clear();
         vis.resize(size, ALL_VISIBLE);
-        for dz in -radius..=radius {
-            for dx in -radius..=radius {
-                let Some(column) = columns.map.get(&(from.0 + dx, from.2 + dz)) else {
+        let max_len = (self.height - 1) as usize;
+        if columns.map.len() < side * side {
+            for (&(cx, cz), column) in &columns.map {
+                let dx = cx - from.0;
+                let dz = cz - from.2;
+                if dx.abs() > radius || dz.abs() > radius {
                     continue;
-                };
-                let base = self
-                    .index((from.0 + dx, 0, from.2 + dz))
-                    .expect("column inside the searched box");
-                let len = (column.len() as i32).min(self.height - 1) as usize;
+                }
+                let base = (((dz + radius) * side_i32 + (dx + radius)) as usize) * height + 1;
+                let len = column.len().min(max_len);
                 vis[base..base + len].copy_from_slice(&column[..len]);
+            }
+        } else {
+            for dz in -radius..=radius {
+                let row = ((dz + radius) * side_i32) as usize;
+                for dx in -radius..=radius {
+                    let Some(column) = columns.map.get(&(from.0 + dx, from.2 + dz)) else {
+                        continue;
+                    };
+                    let base = (row + (dx + radius) as usize) * height + 1;
+                    let len = column.len().min(max_len);
+                    vis[base..base + len].copy_from_slice(&column[..len]);
+                }
             }
         }
         queue.clear();
@@ -329,18 +362,36 @@ impl Graph {
         full: bool,
         vis: impl Fn(usize, SectionKey) -> u64,
     ) -> bool {
+        if queue.is_empty() {
+            return false;
+        }
         let mut grew = false;
         let eye = (
-            (camera.x.floor() as i32) >> 4,
-            (camera.y.floor() as i32 - self.min_y) >> 4,
-            (camera.z.floor() as i32) >> 4,
+            floor(camera.x) >> 4,
+            (floor(camera.y) - self.min_y) >> 4,
+            floor(camera.z) >> 4,
         );
         // `SectionPos.center` of the camera's section.
         let centre = [eye.0 * 16 + 8, eye.1 * 16 + self.min_y + 8, eye.2 * 16 + 8];
+        let side = 2 * self.radius + 1;
+        let height = self.height;
+        let stride_x = height as usize;
+        let stride_z = (side * height) as usize;
+        let top_dy = height - 1;
+        let reuse = eye == self.from;
         while let Some(index) = queue.pop_front() {
             let i = index as usize;
-            let key = self.key(i);
-            if key.1 == self.y0 + self.height - 1 {
+            let i_i32 = index as i32;
+            let column = i_i32 / height;
+            let dy = i_i32 - column * height;
+            let dz_r = column / side;
+            let dx_r = column - dz_r * side;
+            let key = (
+                self.from.0 + dx_r - self.radius,
+                self.y0 + dy,
+                self.from.2 + dz_r - self.radius,
+            );
+            if dy == top_dy {
                 self.sky_reached = true;
             }
             let directions = self.directions[i];
@@ -348,11 +399,25 @@ impl Graph {
             let exits = if entered == 0 {
                 0x3f
             } else {
-                let vis = vis(i, key);
-                (0..6)
-                    .filter(|face| entered & (1 << face) != 0)
-                    .fold(0, |exits, face| exits | (vis >> (face * 6)) as u8 & 0x3f)
+                let v = vis(i, key);
+                if v == 0 {
+                    continue;
+                }
+                let mut exits = 0u8;
+                let mut mask = entered;
+                while mask != 0 {
+                    let face = mask.trailing_zeros();
+                    mask &= mask - 1;
+                    exits |= (v >> (face * 6)) as u8;
+                }
+                exits & 0x3f
             };
+            // Block stepping back in any opposite direction already travelled.
+            let blocked = ((directions & 0x15) << 1) | ((directions & 0x2a) >> 1);
+            let mut open = exits & !blocked;
+            if open == 0 {
+                continue;
+            }
             let distant = (key.0 - eye.0).abs() > DISTANT_SECTIONS
                 || (key.1 - eye.1).abs() > DISTANT_SECTIONS
                 || (key.2 - eye.2).abs() > DISTANT_SECTIONS;
@@ -361,29 +426,64 @@ impl Graph {
             // graph was searched from, every step leads away from it or
             // sideways, so no point of the line falls in a neighbour this loop
             // adds. A partial update after the camera moved tests every step.
-            let reuse = eye == self.from;
-            let mut seen = [None; 3];
-            for (d, step) in STEPS.iter().enumerate() {
-                if exits & (1 << d) == 0 || directions & (1 << (d ^ 1)) != 0 {
-                    continue;
-                }
-                let next = (key.0 + step.0, key.1 + step.1, key.2 + step.2);
-                if next.1 < -1 || next.1 > self.sections {
-                    continue;
-                }
-                let Some(n) = self.index(next) else { continue };
+            let mut seen = [0u8; 3]; // 0 = untested, 1 = false, 2 = true
+            while open != 0 {
+                let d = open.trailing_zeros() as usize;
+                open &= open - 1;
+                let n = match d {
+                    0 => {
+                        if dy == 0 || key.1 <= -1 {
+                            continue;
+                        }
+                        i - 1
+                    }
+                    1 => {
+                        if dy + 1 >= height || key.1 >= self.sections {
+                            continue;
+                        }
+                        i + 1
+                    }
+                    2 => {
+                        if dz_r == 0 {
+                            continue;
+                        }
+                        i - stride_z
+                    }
+                    3 => {
+                        if dz_r + 1 >= side {
+                            continue;
+                        }
+                        i + stride_z
+                    }
+                    4 => {
+                        if dx_r == 0 {
+                            continue;
+                        }
+                        i - stride_x
+                    }
+                    _ => {
+                        if dx_r + 1 >= side {
+                            continue;
+                        }
+                        i + stride_x
+                    }
+                };
                 if distant {
-                    let sees = match seen[d / 2] {
-                        Some(sees) if reuse => sees,
-                        _ => self.sees_camera(key, d, centre, camera, full),
+                    let axis = d >> 1;
+                    let cached = seen[axis];
+                    let sees = if reuse && cached != 0 {
+                        cached == 2
+                    } else {
+                        let s = self.sees_camera(key, d, centre, camera, full);
+                        seen[axis] = if s { 2 } else { 1 };
+                        s
                     };
-                    seen[d / 2] = Some(sees);
                     if !sees {
                         continue;
                     }
                 }
                 if self.directions[n] & REACHED == 0 {
-                    self.set_reached(n, directions | 1 << d);
+                    self.set_reached(n, directions | (1 << d));
                     self.entered[n] = 1 << (d ^ 1);
                     queue.push_back(n as u32);
                     grew = true;
@@ -399,6 +499,7 @@ impl Graph {
     /// 60 blocks. Every point inside the world has to fall in a section the
     /// search has reached. Same arithmetic as JOML's `Vector3d` (no FMA).
     /// `full`: remember the answer per corner in `rays`.
+    #[inline]
     fn sees_camera(
         &mut self,
         key: SectionKey,
@@ -407,32 +508,44 @@ impl Graph {
         camera: DVec3,
         full: bool,
     ) -> bool {
-        let origin = [key.0 * 16, key.1 * 16 + self.min_y, key.2 * 16];
+        let ox = key.0 * 16;
+        let oy = key.1 * 16 + self.min_y;
+        let oz = key.2 * 16;
         // The step's axis in x, y, z order: down/up, north/south, west/east.
-        let axis = [1, 2, 0][d / 2];
-        let far = |c: usize| {
-            i32::from(if c == axis {
-                centre[c] > origin[c]
-            } else {
-                centre[c] < origin[c]
-            })
-        };
-        let corner = (key.0 + far(0), key.1 + far(1), key.2 + far(2));
-        let slot = full.then(|| {
-            let side = 2 * self.radius + 2;
-            let (x, z) = (
-                corner.0 - self.from.0 + self.radius,
-                corner.2 - self.from.2 + self.radius,
-            );
-            ((z * side + x) * (self.height + 1) + corner.1 - self.y0) as usize
+        let axis = [1, 2, 0][d >> 1];
+        let fx = i32::from(if axis == 0 {
+            centre[0] > ox
+        } else {
+            centre[0] < ox
         });
-        let known = slot.map_or(0, |slot| self.rays[slot]);
-        if known == SEES {
-            return true;
-        }
+        let fy = i32::from(if axis == 1 {
+            centre[1] > oy
+        } else {
+            centre[1] < oy
+        });
+        let fz = i32::from(if axis == 2 {
+            centre[2] > oz
+        } else {
+            centre[2] < oz
+        });
+        let corner = (key.0 + fx, key.1 + fy, key.2 + fz);
+        let slot = if full {
+            let side = 2 * self.radius + 2;
+            let x = corner.0 - self.from.0 + self.radius;
+            let z = corner.2 - self.from.2 + self.radius;
+            let idx = ((z * side + x) * (self.height + 1) + corner.1 - self.y0) as usize;
+            let known = self.rays[idx];
+            if known == SEES {
+                return true;
+            }
+            Some((idx, known))
+        } else {
+            None
+        };
+        let known = slot.map_or(0, |(_, k)| k);
         let failed = self.walk(corner, camera, known);
-        if let Some(slot) = slot {
-            self.rays[slot] = failed.unwrap_or(SEES);
+        if let Some((idx, _)) = slot {
+            self.rays[idx] = failed.unwrap_or(SEES);
         }
         failed.is_none()
     }
@@ -442,46 +555,47 @@ impl Graph {
     /// reached: they are stepped over (the same additions, so the same
     /// points) without looking them up.
     fn walk(&self, corner: SectionKey, camera: DVec3, known: u8) -> Option<u8> {
-        let mut check = [
-            f64::from(corner.0 * 16),
-            f64::from(corner.1 * 16 + self.min_y),
-            f64::from(corner.2 * 16),
-        ];
-        let camera = [camera.x, camera.y, camera.z];
-        let to = [
-            camera[0] - check[0],
-            camera[1] - check[1],
-            camera[2] - check[2],
-        ];
-        let inverse = 1.0 / (to[0] * to[0] + (to[1] * to[1] + to[2] * to[2])).sqrt();
-        let step = to.map(|t| t * inverse * SECTION_DIAGONAL);
-        let (min_y, max_y) = (
-            f64::from(self.min_y),
-            f64::from(self.min_y + self.sections * 16 - 1),
-        );
-        let far = |p: &[f64; 3]| {
-            let (x, y, z) = (p[0] - camera[0], p[1] - camera[1], p[2] - camera[2]);
-            x * x + (y * y + z * z) > DISTANT_SQR
-        };
+        let mut cx = f64::from(corner.0 * 16);
+        let mut cy = f64::from(corner.1 * 16 + self.min_y);
+        let mut cz = f64::from(corner.2 * 16);
+        let cam_x = camera.x;
+        let cam_y = camera.y;
+        let cam_z = camera.z;
+        let to_x = cam_x - cx;
+        let to_y = cam_y - cy;
+        let to_z = cam_z - cz;
+        let inverse = 1.0 / (to_x * to_x + (to_y * to_y + to_z * to_z)).sqrt();
+        let sx = to_x * inverse * SECTION_DIAGONAL;
+        let sy = to_y * inverse * SECTION_DIAGONAL;
+        let sz = to_z * inverse * SECTION_DIAGONAL;
+        let min_y_i32 = self.min_y;
+        let min_y = f64::from(min_y_i32);
+        let max_y = f64::from(min_y_i32 + self.sections * 16 - 1);
         let mut sample = 0u8;
         while sample + 1 < known {
-            for (c, s) in check.iter_mut().zip(step) {
-                *c += s;
-            }
+            cx += sx;
+            cy += sy;
+            cz += sz;
             sample += 1;
         }
-        while far(&check) {
-            for (c, s) in check.iter_mut().zip(step) {
-                *c += s;
+        loop {
+            let dx = cx - cam_x;
+            let dy = cy - cam_y;
+            let dz = cz - cam_z;
+            if dx * dx + (dy * dy + dz * dz) <= DISTANT_SQR {
+                break;
             }
+            cx += sx;
+            cy += sy;
+            cz += sz;
             sample = sample.saturating_add(1);
-            if check[1] > max_y || check[1] < min_y {
+            if cy > max_y || cy < min_y {
                 break;
             }
             let section = (
-                floor(check[0]) >> 4,
-                (floor(check[1]) - self.min_y) >> 4,
-                floor(check[2]) >> 4,
+                floor(cx) >> 4,
+                (floor(cy) - min_y_i32) >> 4,
+                floor(cz) >> 4,
             );
             if !self.contains(section) {
                 // A count too long to keep (`SEES`) starts over next time.
@@ -530,6 +644,7 @@ impl Reach<'_> {
 
 /// `Mth.floor` for coordinates inside the world, without a libm call (the
 /// x86-64 baseline has no rounding instruction).
+#[inline(always)]
 fn floor(x: f64) -> i32 {
     let i = x as i32;
     i - i32::from(f64::from(i) > x)
@@ -556,6 +671,8 @@ impl Worker {
         std::thread::Builder::new()
             .name("occlusion".into())
             .spawn(move || {
+                // Keep background occlusion searches behind the render and server threads.
+                horizon_threads::behind_server();
                 let mut columns = Columns::new(min_y, sections);
                 let (mut vis, mut queue) = (Vec::new(), VecDeque::new());
                 while let Ok(mut job) = job_rx.recv() {
@@ -662,6 +779,9 @@ impl Occlusion {
     /// next: it starts over as `clear` does instead of seeing through each removed
     /// section one edit at a time (some 90 000 at render distance 32).
     pub fn remove_columns(&mut self, gone: &FxHashSet<(i32, i32)>) {
+        if self.columns.map.is_empty() || gone.is_empty() {
+            return;
+        }
         if self.columns.map.keys().all(|column| gone.contains(column)) {
             self.clear();
             return;
@@ -689,12 +809,14 @@ impl Occlusion {
     /// Whether `key` is visible from the camera. Without a usable graph
     /// (before the first search lands, or with the camera somewhere the graph
     /// never reached) every section is.
+    #[inline]
     pub fn contains(&self, key: SectionKey) -> bool {
         self.graph.as_ref().is_none_or(|g| g.contains(key))
     }
     /// Whether the current graph knows that `key` is visible from
     /// `camera_section`. Unknown is returned when the graph is absent, was
     /// searched from another section, or does not cover the queried section.
+    #[inline]
     pub fn visible_for_camera(&self, key: SectionKey, camera_section: SectionKey) -> Option<bool> {
         let graph = self.graph.as_ref()?;
         if graph.from != camera_section {
@@ -769,7 +891,7 @@ impl Occlusion {
         let from = self.columns.section_of(camera);
         self.dirty = false;
         self.searched = Some((from, radius));
-        let graph = std::mem::take(&mut self.spare);
+        let mut graph = std::mem::take(&mut self.spare);
         if let Some(worker) = &self.worker {
             let job = Job {
                 edits: std::mem::take(&mut self.edits),
@@ -784,9 +906,9 @@ impl Occlusion {
             }
             log::warn!("Horizon: the occlusion worker stopped; culling on the render thread");
             self.worker = None;
+            graph = Graph::default();
         }
         self.edits.clear();
-        let mut graph = Graph::default();
         graph.search(
             &self.columns,
             camera,
@@ -838,6 +960,9 @@ impl Occlusion {
     }
     /// Vanilla's `runPartialUpdate`: what changed sections now connect to.
     fn propagate_changes(&mut self, camera: DVec3) {
+        if self.changed.is_empty() {
+            return;
+        }
         let Some(graph) = &mut self.graph else {
             self.changed.clear();
             return;
@@ -849,6 +974,9 @@ impl Occlusion {
             {
                 self.queue.push_back(i as u32);
             }
+        }
+        if self.queue.is_empty() {
+            return;
         }
         let columns = &self.columns;
         if graph.propagate(&mut self.queue, camera, false, |_, key| columns.get(key)) {
@@ -868,6 +996,7 @@ impl Occlusion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     /// The centre of a section, in a world whose section 0 starts at y 0.
     fn at(key: SectionKey) -> DVec3 {

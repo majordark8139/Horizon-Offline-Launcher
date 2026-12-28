@@ -72,22 +72,27 @@ impl LevelShape {
         })
     }
     /// One above the highest block (`getMaxY() + 1`).
+    #[inline]
     pub fn max_y(self) -> i32 {
         self.min_y + self.height
     }
+    #[inline]
     pub fn min_section(self) -> i32 {
         self.min_y >> 4
     }
+    #[inline]
     pub fn section_count(self) -> usize {
         (self.height >> 4) as usize
     }
     /// Whether section `y` (a section coordinate) is inside the level.
+    #[inline]
     pub fn has_section(self, y: i32) -> bool {
         (self.min_section()..self.min_section() + self.section_count() as i32).contains(&y)
     }
     /// The sections a chunk of this level holds: the level's, widened to the
     /// vanilla Overworld's `-64..320` so that vanilla's Nether and End keep
     /// the 24 sections they have always had.
+    #[inline]
     pub fn column(self) -> ColumnLayout {
         ColumnLayout::of_level(self.min_y, self.height)
     }
@@ -180,26 +185,32 @@ impl ColumnLayout {
             sections: (height / 16) as usize,
         })
     }
+    #[inline]
     pub fn min_y(self) -> i32 {
         self.min_y
     }
     /// One above the highest block.
+    #[inline]
     pub fn max_y(self) -> i32 {
         self.min_y + self.height()
     }
+    #[inline]
     pub fn height(self) -> i32 {
         self.sections as i32 * 16
     }
+    #[inline]
     pub fn sections(self) -> usize {
         self.sections
     }
     /// The index of the section holding block `y`, if the column holds it.
+    #[inline]
     pub fn section_index(self, y: i32) -> Option<usize> {
         usize::try_from((y - self.min_y) >> 4)
             .ok()
             .filter(|&s| s < self.sections)
     }
     /// The minimum block Y of section `index`.
+    #[inline]
     pub fn section_y(self, index: usize) -> i32 {
         self.min_y + index as i32 * 16
     }
@@ -230,11 +241,13 @@ static BLOCK_STATES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 
 /// Block states are `PalettedContainer`s over the registry: vanilla's 16-bit
 /// global palette, wider with enough content mods.
+#[inline]
 pub fn block_strategy() -> Strategy {
     Strategy::blocks(BLOCK_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether the registry has this state. Every id is known until the registry is loaded.
+#[inline]
 pub fn known_block_state(id: u32) -> bool {
     id < BLOCK_STATES.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -292,26 +305,42 @@ pub fn set_block_states(states: usize) {
 /// biome and one light value), shared by every column that has it, keyed by
 /// (block, biome, light). A tall column is mostly such sections: air with
 /// full sky light above the terrain. Edits copy them (`Arc::make_mut`).
-type SharedSections = std::collections::HashMap<(u32, u32, u8), Arc<Section>>;
+type SharedSections = crate::fast_hash::FxHashMap<(u32, u32, u8), Arc<Section>>;
 static SHARED: std::sync::Mutex<Option<SharedSections>> = std::sync::Mutex::new(None);
+
+#[inline]
+fn uniform_key(s: &Section) -> Option<(u32, u32, u8)> {
+    let Light::Uniform(light) = s.light else {
+        return None;
+    };
+    if s.blocks.bits() != 0 || s.biomes.bits() != 0 {
+        return None;
+    }
+    Some((s.blocks.uniform()?, s.biomes.uniform()?, light))
+}
+
+fn shared_default_section() -> Arc<Section> {
+    if let Ok(mut shared) = SHARED.lock() {
+        let shared = shared.get_or_insert_with(Default::default);
+        return shared
+            .entry((0, 0, 0xF0))
+            .or_insert_with(|| Arc::new(Section::default()))
+            .clone();
+    }
+    Arc::new(Section::default())
+}
 
 /// Replaces the uniform sections of `sections` with the shared ones.
 pub fn share_uniform(sections: &mut [Arc<Section>]) {
-    let key = |s: &Section| -> Option<(u32, u32, u8)> {
-        let Light::Uniform(light) = s.light else {
-            return None;
-        };
-        if s.blocks.bits() != 0 || s.biomes.bits() != 0 {
-            return None;
-        }
-        Some((s.blocks.uniform()?, s.biomes.uniform()?, light))
+    let Some(first) = sections.iter().position(|s| uniform_key(s).is_some()) else {
+        return;
     };
     let Ok(mut shared) = SHARED.lock() else {
         return;
     };
     let shared = shared.get_or_insert_with(Default::default);
-    for section in sections {
-        let Some(k) = key(section) else {
+    for section in &mut sections[first..] {
+        let Some(k) = uniform_key(section) else {
             continue;
         };
         let one = shared.entry(k).or_insert_with(|| section.clone());
@@ -358,23 +387,33 @@ impl Light {
     /// The smallest form of packed light per block.
     pub fn packed(light: Box<[u8; 4096]>) -> Self {
         let first = light[0];
-        let (mut sky_varies, mut block_varies) = (false, false);
-        for &v in light.iter() {
-            let d = v ^ first;
-            sky_varies |= d & 0xF0 != 0;
-            block_varies |= d & 15 != 0;
-        }
-        let layer = |shift: u32| {
-            let mut layer = Box::new([0u8; 2048]);
-            for (out, pair) in layer.iter_mut().zip(light.as_chunks::<2>().0) {
-                *out = (pair[0] >> shift & 15) | (pair[1] >> shift & 15) << 4;
+        let mut diff = 0u8;
+        for chunk in light.as_chunks::<64>().0 {
+            for &v in chunk {
+                diff |= v ^ first;
             }
-            layer
-        };
+            if (diff & 0xF0) != 0 && (diff & 15) != 0 {
+                return Self::Full(light);
+            }
+        }
+        let sky_varies = diff & 0xF0 != 0;
+        let block_varies = diff & 15 != 0;
         match (sky_varies, block_varies) {
             (false, false) => Self::Uniform(first),
-            (true, false) => Self::Sky(layer(4), first & 15),
-            (false, true) => Self::Block(layer(0), first >> 4),
+            (true, false) => {
+                let mut layer = Box::new([0u8; 2048]);
+                for (out, &[a, b]) in layer.iter_mut().zip(light.as_chunks::<2>().0) {
+                    *out = (a >> 4) | (b & 0xF0);
+                }
+                Self::Sky(layer, first & 15)
+            }
+            (false, true) => {
+                let mut layer = Box::new([0u8; 2048]);
+                for (out, &[a, b]) in layer.iter_mut().zip(light.as_chunks::<2>().0) {
+                    *out = (a & 15) | (b << 4);
+                }
+                Self::Block(layer, first >> 4)
+            }
             (true, true) => Self::Full(light),
         }
     }
@@ -385,13 +424,45 @@ impl Light {
             Self::Uniform(v) => out.fill(*v),
             Self::Full(a) => out.copy_from_slice(&a[at..at + out.len()]),
             Self::Sky(layer, block) => {
-                for (k, o) in out.iter_mut().enumerate() {
-                    *o = nibble(layer, at + k) << 4 | block;
+                let block = *block;
+                let mut i = at;
+                let mut dst = out;
+                if (i & 1) != 0 && !dst.is_empty() {
+                    dst[0] = (layer[i >> 1] & 0xF0) | block;
+                    i += 1;
+                    dst = &mut dst[1..];
+                }
+                let (pairs, rem) = dst.as_chunks_mut::<2>();
+                let mut byte_idx = i >> 1;
+                for pair in pairs {
+                    let b = layer[byte_idx];
+                    pair[0] = (b << 4) | block;
+                    pair[1] = (b & 0xF0) | block;
+                    byte_idx += 1;
+                }
+                if !rem.is_empty() {
+                    rem[0] = (layer[byte_idx] << 4) | block;
                 }
             }
             Self::Block(layer, sky) => {
-                for (k, o) in out.iter_mut().enumerate() {
-                    *o = sky << 4 | nibble(layer, at + k);
+                let sky_hi = *sky << 4;
+                let mut i = at;
+                let mut dst = out;
+                if (i & 1) != 0 && !dst.is_empty() {
+                    dst[0] = sky_hi | (layer[i >> 1] >> 4);
+                    i += 1;
+                    dst = &mut dst[1..];
+                }
+                let (pairs, rem) = dst.as_chunks_mut::<2>();
+                let mut byte_idx = i >> 1;
+                for pair in pairs {
+                    let b = layer[byte_idx];
+                    pair[0] = sky_hi | (b & 15);
+                    pair[1] = sky_hi | (b >> 4);
+                    byte_idx += 1;
+                }
+                if !rem.is_empty() {
+                    rem[0] = sky_hi | (layer[byte_idx] & 15);
                 }
             }
         }
@@ -401,7 +472,11 @@ impl Light {
         match self {
             Self::Full(a) => a.clone(),
             Self::Uniform(v) => Box::new([*v; 4096]),
-            _ => Box::new(std::array::from_fn(|i| self.get(i))),
+            _ => {
+                let mut out = Box::new([0u8; 4096]);
+                self.copy_run(0, &mut *out);
+                out
+            }
         }
     }
     /// Whether any block's packed light has a bit of `mask` set.
@@ -421,7 +496,32 @@ impl Light {
         match self {
             Self::Uniform(u) => (u ^ v) & mask != 0,
             Self::Full(a) => a.iter().any(|u| (u ^ v) & mask != 0),
-            _ => (0..4096).any(|i| (self.get(i) ^ v) & mask != 0),
+            Self::Sky(layer, block) => {
+                if (*block ^ v) & (mask & 15) != 0 {
+                    return true;
+                }
+                let m = mask >> 4;
+                if m == 0 {
+                    return false;
+                }
+                let target = v >> 4;
+                let packed_v = target | (target << 4);
+                let packed_m = m | (m << 4);
+                layer.iter().any(|&b| (b ^ packed_v) & packed_m != 0)
+            }
+            Self::Block(layer, sky) => {
+                if ((*sky << 4) ^ v) & (mask & 0xF0) != 0 {
+                    return true;
+                }
+                let m = mask & 15;
+                if m == 0 {
+                    return false;
+                }
+                let target = v & 15;
+                let packed_v = target | (target << 4);
+                let packed_m = m | (m << 4);
+                layer.iter().any(|&b| (b ^ packed_v) & packed_m != 0)
+            }
         }
     }
     /// Heap bytes it holds.
@@ -597,14 +697,12 @@ impl Chunk {
         Self::with_layout(x, z, ColumnLayout::VANILLA)
     }
     pub fn with_layout(x: i32, z: i32, layout: ColumnLayout) -> Self {
-        let mut one = [Arc::new(Section::default())];
-        share_uniform(&mut one);
-        let [empty] = one;
+        let empty = shared_default_section();
         Self {
             x,
             z,
             min_y: layout.min_y(),
-            sections: (0..layout.sections()).map(|_| empty.clone()).collect(),
+            sections: vec![empty; layout.sections()],
             surface: OnceLock::new(),
             motion_blocking: OnceLock::new(),
             lit: false,
@@ -672,14 +770,20 @@ impl Chunk {
         let Some(s) = self.section_index(y) else {
             return v;
         };
-        let previous = Arc::make_mut(&mut self.sections[s]).set(index(x, y, z), v);
+        let idx = index(x, y, z);
+        let current = self.sections[s].get(idx);
+        if current == v {
+            return current;
+        }
+        let previous = Arc::make_mut(&mut self.sections[s]).set(idx, v);
         // `Heightmap.update`: a write two or more below a map's height can't
         // move it. Any other change rebuilds that map on the next read.
         if previous != v {
+            let col = column(x, z);
             for map in [&mut self.surface, &mut self.motion_blocking] {
                 if map
                     .get()
-                    .is_some_and(|heights| y >= i32::from(heights[column(x, z)]) - 1)
+                    .is_some_and(|heights| y >= i32::from(heights[col]) - 1)
                 {
                     *map = OnceLock::new();
                 }
@@ -716,26 +820,44 @@ impl Chunk {
     /// those of one state that doesn't count, until every column is found.
     fn prime(&self, counts: impl Fn(u32) -> bool) -> Box<[i16; 256]> {
         let mut surface = Box::new([self.min_y as i16; 256]);
-        let mut found = [false; 256];
-        let mut left = 256;
+        let mut rem: [u8; 256] = std::array::from_fn(|i| i as u8);
+        let mut left = 256usize;
         let mut values = [0u32; 4096];
         for (s, section) in self.sections.iter().enumerate().rev() {
             if left == 0 {
                 break;
             }
-            if section.blocks.uniform().is_some_and(|v| !counts(v)) {
+            let base = self.min_y + s as i32 * 16;
+            if let Some(v) = section.blocks.uniform() {
+                if counts(v) {
+                    let top = (base + 16) as i16;
+                    for &col in &rem[..left] {
+                        surface[usize::from(col)] = top;
+                    }
+                    break;
+                }
+                continue;
+            }
+            if !section.blocks.is_global() && !section.blocks.maybe_has(|v| counts(v)) {
                 continue;
             }
             section.unpack(&mut values);
-            let base = self.min_y + s as i32 * 16;
-            for i in 0..256 {
-                if found[i] {
-                    continue;
+            let mut k = 0;
+            while k < left {
+                let col = usize::from(rem[k]);
+                let mut found_y = None;
+                for dy in (0..16usize).rev() {
+                    if counts(values[(dy << 8) | col]) {
+                        found_y = Some(dy);
+                        break;
+                    }
                 }
-                if let Some(dy) = (0..16).rev().find(|&dy| counts(values[dy << 8 | i])) {
-                    surface[i] = (base + dy as i32 + 1) as i16;
-                    found[i] = true;
+                if let Some(dy) = found_y {
+                    surface[col] = (base + dy as i32 + 1) as i16;
                     left -= 1;
+                    rem[k] = rem[left];
+                } else {
+                    k += 1;
                 }
             }
         }
@@ -809,11 +931,13 @@ impl Chunk {
     }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
-        let section = Arc::make_mut(&mut self.sections[(qy >> 2) as usize]);
-        section.biomes.set(
-            ((qy & 3) << 4 | (qz & 3) << 2 | (qx & 3)) as usize,
-            u32::from(biome),
-        );
+        let sec = (qy >> 2) as usize;
+        let idx = ((qy & 3) << 4 | (qz & 3) << 2 | (qx & 3)) as usize;
+        let val = u32::from(biome);
+        if self.sections[sec].biomes.get(idx) == val {
+            return;
+        }
+        Arc::make_mut(&mut self.sections[sec]).biomes.set(idx, val);
     }
 }
 

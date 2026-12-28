@@ -31,7 +31,7 @@ use std::{
 /// The CEM models of the enabled packs, by model layer (`zombie#main`).
 #[derive(Default)]
 pub struct CemModels {
-    layers: HashMap<String, CemLayer>,
+    layers: crate::fast_hash::FxHashMap<String, CemLayer>,
 }
 
 /// A model layer as a `.jem` reshapes it.
@@ -103,7 +103,7 @@ impl CemModels {
         }
         // Each file parsed once, when a layer first tries it.
         let mut parsed: HashMap<&str, Option<EntityModel>> = HashMap::new();
-        let mut layers = HashMap::new();
+        let mut layers = crate::fast_hash::FxHashMap::default();
         // The species whose rules read the standing block, for the per-tick gate.
         let mut standing_species = Vec::new();
         for (key, mut candidates) in plan {
@@ -143,6 +143,7 @@ impl CemModels {
         (Self { layers }, standing_species)
     }
 
+    #[inline]
     pub fn layer(&self, key: &str) -> Option<&CemLayer> {
         self.layers.get(key)
     }
@@ -163,9 +164,11 @@ fn vanilla_layers(types: &HashMap<String, Arc<MobType>>) -> HashMap<&str, (&Arc<
 
 /// Replaces the species whose models carry `blocks.<n>` rules, as the packs change.
 fn set_rule_species(species: Vec<String>) {
+    let has = !species.is_empty();
     *RULE_SPECIES
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(species.into_iter().collect());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = has.then(|| species.into_iter().collect());
+    HAS_RULE_SPECIES.store(has, std::sync::atomic::Ordering::Release);
 }
 
 /// A pack file's text, None when it's missing or larger than a model may read: its size is
@@ -196,13 +199,19 @@ pub struct Rule {
 /// The species whose model rules read the standing block (`blocks.<n>`): only their mobs
 /// pay the per-tick lookup, and none does without a pack of rules. Keyed like
 /// `MobType::id` (`minecraft:cow`), from the rule-carrying layers' owners.
-static RULE_SPECIES: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
+static HAS_RULE_SPECIES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RULE_SPECIES: std::sync::RwLock<Option<crate::fast_hash::FxHashSet<String>>> =
     std::sync::RwLock::new(None);
 
 /// Whether the species' models carry `blocks.<n>` rules, which read the block under the
 /// mob's feet each tick (the window's remote tick keeps `standing_on` fresh; the server, which
 /// draws nothing, never looks).
+#[inline]
 pub fn tracks_standing(id: &str) -> bool {
+    if !HAS_RULE_SPECIES.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     RULE_SPECIES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -259,6 +268,7 @@ pub(super) fn parse_rules(text: &str) -> Vec<Rule> {
 /// One `nbt.<n>.<key>=<value>` condition against the mob's facts: only the keys Horizon
 /// tracks answer (a villager's `sleeping_pos`, a bee's `HasNectar`, a snow golem's
 /// `Pumpkin`); the rest never matches, as in EMF a rule only matches on data it can read.
+#[inline]
 fn nbt_matches(key: &str, value: &str, sleeping: bool, nectar: bool, pumpkin: bool) -> bool {
     match key {
         "sleeping_pos" => sleeping && value == "exists:true",
@@ -285,27 +295,31 @@ fn matching_rule_index(
     nectar: bool,
     pumpkin: bool,
 ) -> f32 {
-    rules
-        .iter()
-        .filter(|r| !r.blocks.is_empty() || !r.nbt.is_empty())
-        .filter(|r| {
-            (r.blocks.is_empty()
-                || standing.is_some_and(|s| {
-                    let s = s.strip_prefix("minecraft:").unwrap_or(s);
-                    r.blocks.iter().any(|b| b == s)
-                }))
-                && r.nbt
-                    .iter()
-                    .all(|(k, v)| nbt_matches(k, v, sleeping, nectar, pumpkin))
-        })
-        .map(|r| r.index)
-        .max()
-        .unwrap_or(0) as f32
+    let short_standing = standing.map(|s| s.strip_prefix("minecraft:").unwrap_or(s));
+    let mut best = 0u8;
+    for r in rules {
+        if r.index <= best || (r.blocks.is_empty() && r.nbt.is_empty()) {
+            continue;
+        }
+        if !r.blocks.is_empty()
+            && !short_standing.is_some_and(|s| r.blocks.iter().any(|b| b == s))
+        {
+            continue;
+        }
+        if r.nbt
+            .iter()
+            .all(|(k, v)| nbt_matches(k, v, sleeping, nectar, pumpkin))
+        {
+            best = r.index;
+        }
+    }
+    best as f32
 }
 
 /// The random-model rules' number for `m`: the block under its feet, whether a villager
 /// sleeps, a bee carries nectar, a snow golem was sheared of its pumpkin — a grazing
 /// Fresh Animations cow reads 2.
+#[inline]
 pub fn rule_index(rules: &[Rule], m: &Mob) -> f32 {
     matching_rule_index(
         rules,
@@ -359,6 +373,7 @@ fn layer_key(name: &str) -> String {
 }
 
 /// The layer of a model layer key: `wool` of `sheep#wool`.
+#[inline]
 fn layer_suffix(key: &str) -> &str {
     key.split_once('#').map_or(key, |(_, layer)| layer)
 }

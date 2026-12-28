@@ -9,6 +9,8 @@ pub(super) struct Weather {
     pub time_layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
+    last_time: [u8; 16],
+    time_valid: bool,
     vertices: wgpu::Buffer,
     capacity: usize,
     count: u32,
@@ -28,7 +30,7 @@ impl Weather {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: None,
+                    min_binding_size: wgpu::BufferSize::new(16),
                 },
                 count: None,
             }],
@@ -92,6 +94,8 @@ impl Weather {
             time_layout: bindings,
             group,
             uniform,
+            last_time: [0; 16],
+            time_valid: false,
             vertices: Self::buffer(device, 4),
             capacity: 4,
             count: 0,
@@ -122,7 +126,14 @@ impl Weather {
             self.vertices = Self::buffer(device, self.capacity);
         }
         uploads.buffer(encoder, &self.vertices, 0, bytemuck::cast_slice(vertices));
-        uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&time));
+        let time_bytes = bytemuck::bytes_of(&time);
+        if !self.time_valid || time_bytes != self.last_time.as_slice() {
+            uploads.buffer(encoder, &self.uniform, 0, time_bytes);
+            if time_bytes.len() == self.last_time.len() {
+                self.last_time.copy_from_slice(time_bytes);
+                self.time_valid = true;
+            }
+        }
     }
     /// The classic pipeline, for its layouts.
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
@@ -135,14 +146,15 @@ impl Weather {
         pipeline: &wgpu::RenderPipeline,
         entities: &wgpu::BindGroup,
     ) {
-        if self.count == 0 {
+        if self.count < 4 {
             return;
         }
+        let byte_len = u64::from(self.count) * std::mem::size_of::<Vertex>() as u64;
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, entities, &[]);
         pass.set_bind_group(1, &self.group, &[]);
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.draw_indexed(0..self.count / 4 * 6, 0, 0..1);
+        pass.set_vertex_buffer(0, self.vertices.slice(..byte_len));
+        pass.draw_indexed(0..(self.count >> 2) * 6, 0, 0..1);
     }
     /// Draws the streaks, through a native pack's weather stage when `native` is given (its
     /// pipeline and the pack's frame group).
@@ -152,9 +164,10 @@ impl Weather {
         entities: &wgpu::BindGroup,
         native: Option<(&wgpu::RenderPipeline, &wgpu::BindGroup)>,
     ) {
-        if self.count == 0 {
+        if self.count < 4 {
             return;
         }
+        let byte_len = u64::from(self.count) * std::mem::size_of::<Vertex>() as u64;
         match native {
             Some((pipeline, frame)) => {
                 pass.set_pipeline(pipeline);
@@ -164,9 +177,9 @@ impl Weather {
         }
         pass.set_bind_group(0, entities, &[]);
         pass.set_bind_group(1, &self.group, &[]);
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_vertex_buffer(0, self.vertices.slice(..byte_len));
         // The renderer binds the shared triangle-list quad indices.
-        pass.draw_indexed(0..self.count / 4 * 6, 0, 0..1);
+        pass.draw_indexed(0..(self.count >> 2) * 6, 0, 0..1);
     }
 }
 
@@ -207,7 +220,7 @@ struct HorizonWeatherOut {
     out.color = v.color;
     out.rect = rect;
     // entity_vertex's light: block in y, sky in x, 0..240.
-    out.light = min(vec2(f32(light.y), f32(light.x)) / 240.0, vec2(1.0));
+    out.light = min(vec2(f32(light.y), f32(light.x)) * (1.0 / 240.0), vec2(1.0));
     out.position = position;
     out.snow = snow;
     return out;

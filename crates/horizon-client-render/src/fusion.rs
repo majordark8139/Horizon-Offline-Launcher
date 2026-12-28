@@ -23,8 +23,8 @@ use horizon_optifine::fusion::{
 };
 use horizon_world::block_state_properties::BlockProperties;
 use horizon_world::registry::{BlockRegistry, BlockStateId};
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::HashMap,
     fs,
     num::NonZeroU16,
     path::{Path, PathBuf},
@@ -52,6 +52,7 @@ pub struct FusionTextures {
 }
 
 /// A model's reference to a texture or another model (`block/glass`), namespaced.
+#[inline]
 fn namespaced(reference: &str) -> String {
     horizon_optifine::matchers::namespaced(reference)
 }
@@ -88,7 +89,7 @@ fn connecting_model(root: &Path, name: &str) -> Vec<ModelFace> {
     }
     // Parents first, so a child's keys replace theirs.
     let mut connections = Connections::Textures;
-    let mut textures: HashMap<&str, &str> = HashMap::new();
+    let mut textures: FxHashMap<&str, &str> = FxHashMap::default();
     for model in chain.iter().rev() {
         match Connections::of(model) {
             Ok(own) => connections = own.inherit(&connections),
@@ -169,8 +170,8 @@ fn turned(face: Face, [x, y, _]: [u8; 3]) -> Face {
 }
 
 /// The connecting textures under `root`, by sprite name.
-fn connecting_textures(root: &Path) -> HashMap<String, Meta> {
-    let mut out = HashMap::new();
+fn connecting_textures(root: &Path) -> FxHashMap<String, Meta> {
+    let mut out = FxHashMap::default();
     let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
         return out;
     };
@@ -287,13 +288,13 @@ impl FusionTextures {
             return Self::default();
         }
         // The layers models show the sheets as: only their models are read.
-        let shown: std::collections::HashSet<u32> = textures
+        let shown: FxHashSet<u32> = textures
             .keys()
             .filter_map(|name| sprites.layers.get(name).copied())
             .collect();
-        let mut models: HashMap<String, Vec<ModelFace>> = HashMap::new();
+        let mut models: FxHashMap<String, Vec<ModelFace>> = FxHashMap::default();
         let mut sheets: Vec<(Sheet, Connection)> = Vec::new();
-        let mut by_name: HashMap<String, Option<usize>> = HashMap::new();
+        let mut by_name: FxHashMap<String, Option<usize>> = FxHashMap::default();
         let mut rules: Vec<(usize, Connection)> = Vec::new();
         for (variant, model) in catalog.models_mut() {
             if !model.faces.iter().any(|f| shown.contains(&f.layer)) {
@@ -315,11 +316,16 @@ impl FusionTextures {
                     continue;
                 };
                 // The sheet, cut into tiles on first use.
-                let sheet = *by_name.entry(sprite.clone()).or_insert_with(|| {
-                    let meta = textures.remove(sprite)?;
-                    sheets.push(sheet(root, sprites, sprite, meta)?);
-                    Some(sheets.len() - 1)
-                });
+                let sheet = if let Some(&existing) = by_name.get(sprite.as_str()) {
+                    existing
+                } else {
+                    let built = textures.remove(sprite).and_then(|meta| {
+                        sheets.push(sheet(root, sprites, sprite, meta)?);
+                        Some(sheets.len() - 1)
+                    });
+                    by_name.insert(sprite.clone(), built);
+                    built
+                };
                 let Some(sheet) = sheet else {
                     continue;
                 };
@@ -352,8 +358,8 @@ impl FusionTextures {
         states: impl Iterator<Item = Option<(&'a str, &'a BlockProperties)>>,
     ) -> Self {
         let states: Vec<_> = states.collect();
-        let mut block_states: HashMap<&str, Vec<u32>> = HashMap::new();
-        let mut names = HashMap::new();
+        let mut block_states: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+        let mut names = FxHashMap::default();
         let blocks = (0..states.len() as u32)
             .map(|id| match states[id as usize] {
                 Some((name, _)) => {

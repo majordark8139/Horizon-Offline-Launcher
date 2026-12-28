@@ -53,6 +53,7 @@ pub(in crate::game) enum Owner {
 }
 
 /// The standard equipment slots with existing whole-stack storage.
+#[inline]
 fn mob_stack_slot(key: &str) -> Option<usize> {
     use horizon_client::mobs::finalize;
     Some(match key {
@@ -68,7 +69,7 @@ fn mob_stack_slot(key: &str) -> Option<usize> {
 
 /// The player's slot names and the inventory index each addresses.
 fn player_slot_names() -> Vec<(String, usize)> {
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(72);
     for i in 0..36 {
         v.push((format!("container.{i}"), i));
     }
@@ -81,9 +82,12 @@ fn player_slot_names() -> Vec<(String, usize)> {
     v
 }
 /// `name` against a group: `container.*` matches every `container.N`.
+#[inline]
 fn matches_name(pattern: &str, name: &str) -> bool {
     match pattern.strip_suffix(".*") {
-        Some(prefix) => name.starts_with(&format!("{prefix}.")),
+        Some(prefix) => name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.')),
         None => pattern == name,
     }
 }

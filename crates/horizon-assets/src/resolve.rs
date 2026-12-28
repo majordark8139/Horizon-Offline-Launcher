@@ -4,6 +4,7 @@ use crate::{
     model::*,
     obj::{ObjModel, parse_mtl, parse_obj},
 };
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -57,14 +58,17 @@ pub struct ResolvedCuboidModel {
 }
 impl ResolvedCuboidModel {
     /// Geometry from a custom loader, baked after the elements.
+    #[inline]
     pub fn loader(&self) -> Option<&ResolvedLoader> {
         self.loader.as_ref()
     }
     /// Whether the top geometry is `builtin/generated`'s layer extrusion
     /// (no model closer to the leaf has elements of its own).
+    #[inline]
     pub fn uses_item_generator(&self) -> bool {
         self.generated
     }
+    #[inline]
     pub fn elements(&self) -> &[Option<Element>] {
         self.geometry
             .as_ref()
@@ -73,6 +77,7 @@ impl ResolvedCuboidModel {
     }
     /// Native slot lookup strips a single leading '#'. Non-reference names
     /// are still slot names, not direct sprite identifiers.
+    #[inline]
     pub fn material(&self, slot: &str) -> Result<Option<&Material>> {
         if slot.is_empty() {
             return Err(error("empty texture lookup"));
@@ -151,7 +156,7 @@ impl ModelLibrary {
     /// Every existing model is shared, not copied.
     pub fn overlaid(&self, extra: BTreeMap<String, CuboidModel>) -> Result<Self> {
         let mut models = self.models.clone();
-        let mut added = BTreeSet::new();
+        let mut added = FxHashSet::default();
         for (name, model) in extra {
             let name = identifier(&name)?;
             if !added.insert(name.clone()) {
@@ -179,19 +184,20 @@ impl ModelLibrary {
     /// Whether `name` and every parent it reaches are models of this library,
     /// with no cycle: `resolve` puts the missing model in for any other.
     pub fn resolves(&self, name: &str) -> bool {
-        let Ok(mut name) = identifier(name) else {
+        let Ok(first) = identifier(name) else {
             return false;
         };
-        let mut visited = BTreeSet::new();
+        let mut current = first.as_str();
+        let mut visited = FxHashSet::default();
         loop {
-            let Some(model) = self.models.get(&name) else {
+            let Some(model) = self.models.get(current) else {
                 return false;
             };
-            if !visited.insert(name.clone()) {
+            if !visited.insert(current) {
                 return false;
             }
             match &model.parent {
-                Some(parent) => name = parent.clone(),
+                Some(parent) => current = parent.as_str(),
                 None => return true,
             }
         }
@@ -234,7 +240,7 @@ impl ModelLibrary {
         if depth > MAX_LOADER_DEPTH {
             return Err(error("composite models nest too deeply"));
         }
-        let mut visited = BTreeSet::new();
+        let mut visited = FxHashSet::default();
         while let Some(name) = next.take() {
             if !visited.insert(name.clone()) {
                 return Err(error("cyclic model parent"));
@@ -272,13 +278,13 @@ impl ModelLibrary {
         };
         // Resolve aliases only after applying every child override. A reference
         // inherited from a parent binds to the child's final slot definition.
-        let mut slots: BTreeMap<String, &TextureSlot> =
-            fallback.iter().map(|(k, v)| (k.clone(), v)).collect();
+        let mut slots: FxHashMap<&str, &TextureSlot> =
+            fallback.iter().map(|(k, v)| (k.as_str(), v)).collect();
         for model in chain.iter().rev() {
-            slots.extend(model.textures.iter().map(|(k, v)| (k.clone(), v)));
+            slots.extend(model.textures.iter().map(|(k, v)| (k.as_str(), v)));
         }
         if let Some(child) = child {
-            slots.extend(child.iter().map(|(k, v)| (k.clone(), v)));
+            slots.extend(child.iter().map(|(k, v)| (k.as_str(), v)));
         }
         let loader = match chain.iter().find_map(|m| m.loader.as_ref()) {
             Some(Loader::Composite {
@@ -287,16 +293,17 @@ impl ModelLibrary {
             }) => {
                 let inherited: BTreeMap<String, TextureSlot> = slots
                     .iter()
-                    .map(|(k, v)| (k.clone(), (*v).clone()))
+                    .map(|(&k, &v)| (k.to_owned(), v.clone()))
                     .collect();
                 // A model closer to the leaf overrides the loader's own map.
-                let mut visibility = visibility.clone();
+                let mut visibility: FxHashMap<&str, bool> =
+                    visibility.iter().map(|(k, &v)| (k.as_str(), v)).collect();
                 for model in chain.iter().rev() {
-                    visibility.extend(model.visibility.iter().map(|(k, v)| (k.clone(), *v)));
+                    visibility.extend(model.visibility.iter().map(|(k, &v)| (k.as_str(), v)));
                 }
                 let mut resolved = Vec::new();
                 for (child_name, child_model) in children {
-                    if visibility.get(child_name) == Some(&false) {
+                    if visibility.get(child_name.as_str()) == Some(&false) {
                         continue;
                     }
                     resolved.push(self.resolve_chain(
@@ -317,9 +324,9 @@ impl ModelLibrary {
                 mtl_override,
             }) => {
                 // Leaf wins: a model closer to the leaf overrides its parents' entries.
-                let mut visibility = BTreeMap::new();
+                let mut visibility: FxHashMap<&str, bool> = FxHashMap::default();
                 for model in chain.iter().rev() {
-                    visibility.extend(model.visibility.iter().map(|(k, v)| (k.clone(), *v)));
+                    visibility.extend(model.visibility.iter().map(|(k, &v)| (k.as_str(), v)));
                 }
                 Some(ResolvedLoader::Obj {
                     model: self.load_obj(&names[0], model, mtl_override.as_deref()),
@@ -328,7 +335,7 @@ impl ModelLibrary {
                     hidden: visibility
                         .into_iter()
                         .filter(|(_, shown)| !shown)
-                        .map(|(name, _)| name)
+                        .map(|(name, _)| name.to_owned())
                         .collect(),
                 })
             }
@@ -336,9 +343,9 @@ impl ModelLibrary {
         };
         let mut textures = BTreeMap::<String, Material>::new();
         let mut unresolved_textures = BTreeSet::<String>::new();
-        for start in slots.keys() {
-            let mut current = start.as_str();
-            let mut seen = BTreeSet::new();
+        for &start in slots.keys() {
+            let mut current = start;
+            let mut seen = FxHashSet::default();
             let mut path = Vec::new();
             let material = loop {
                 if let Some(material) = textures.get(current) {

@@ -159,14 +159,15 @@ impl ZoomAim {
         {
             return true;
         }
-        let half = f64::from(size) / 2.0;
+        let half = f64::from(size) * 0.5;
         let cx = f64::from(ox) + half - f64::from(camera[0]);
         let cz = f64::from(oz) + half - f64::from(camera[1]);
-        let distance = (cx * cx + cz * cz).sqrt();
+        let dist_sq = cx * cx + cz * cz;
         let radius = half * std::f64::consts::SQRT_2;
-        if distance <= radius {
+        if dist_sq <= radius * radius {
             return true;
         }
+        let distance = dist_sq.sqrt();
         let dir = [
             f64::from(self.dir[0]) / 1000.0,
             f64::from(self.dir[1]) / 1000.0,
@@ -320,57 +321,163 @@ impl Column {
         if width == 1 {
             return columns[z * 16 + x].clone();
         }
-        let mut events = Vec::new();
-        for dz in z..z + width {
+        let first = &columns[z * 16 + x].spans;
+        let mut all_same = true;
+        'check: for dz in z..z + width {
+            let row = dz * 16;
             for dx in x..x + width {
-                for span in &columns[dz * 16 + dx].spans {
-                    let material = (span.state, span.biome, span.light);
-                    events.push((span.min, material, 1));
-                    events.push((span.max, material, -1));
+                if columns[row + dx].spans != *first {
+                    all_same = false;
+                    break 'check;
                 }
             }
         }
-        events.sort_unstable_by_key(|event| event.0);
-        let mut result = Self::default();
-        let mut votes = Vec::<((BlockStateId, u16), i32)>::new();
-        let mut sky = [0i32; 16];
-        let mut block = [0i32; 16];
-        let mut occupied = 0;
-        let mut bottom = MIN_Y as i16;
-        for (y, material, change) in events {
-            if bottom < y {
-                if occupied > 0
-                    && let Some(&((state, biome), _)) =
-                        votes.iter().max_by_key(|&(material, count)| {
-                            (*count, std::cmp::Reverse((material.0.0, material.1)))
-                        })
-                {
-                    // Lighting must not split votes for the same material.
-                    // Reduction can expose buried faces; retain the brightest
-                    // actual light in this occupied footprint, per channel.
-                    let light = (sky.iter().rposition(|&n| n > 0).unwrap_or(0) << 4)
-                        | (block.iter().rposition(|&n| n > 0).unwrap_or(0) << 12);
-                    result.push(Span {
-                        min: bottom,
-                        max: y,
-                        state,
-                        biome,
-                        light: light as u16,
-                    });
-                }
-                bottom = y;
+        if all_same {
+            if first.is_empty() {
+                return Self::default();
             }
-            occupied += change;
-            sky[usize::from((material.2 >> 4) & 15)] += change;
-            block[usize::from((material.2 >> 12) & 15)] += change;
-            let material = (material.0, material.1);
-            if let Some(vote) = votes.iter_mut().find(|vote| vote.0 == material) {
-                vote.1 += change;
-            } else {
-                votes.push((material, change));
+            let mut prev_max = MIN_Y as i16;
+            let mut clean = true;
+            for span in first.iter() {
+                if span.min < prev_max || span.min >= span.max || (span.light & !0xF0F0) != 0 {
+                    clean = false;
+                    break;
+                }
+                prev_max = span.max;
+            }
+            if clean {
+                let mut result = Self::default();
+                for &span in first.iter() {
+                    result.push(span);
+                }
+                return result;
             }
         }
-        result
+        #[derive(Clone, Copy)]
+        struct ReduceEvent {
+            y: i16,
+            biome: u16,
+            light: u16,
+            change: i8,
+            state: BlockStateId,
+        }
+        #[derive(Default)]
+        struct ReduceScratch {
+            events: Vec<ReduceEvent>,
+            votes: Vec<((BlockStateId, u16), i32)>,
+        }
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<ReduceScratch> =
+                std::cell::RefCell::new(ReduceScratch::default());
+        }
+        SCRATCH.with_borrow_mut(|scratch| {
+            let ReduceScratch { events, votes } = scratch;
+            events.clear();
+            votes.clear();
+            for dz in z..z + width {
+                let row = dz * 16;
+                for dx in x..x + width {
+                    for span in &columns[row + dx].spans {
+                        if span.min == span.max {
+                            continue;
+                        }
+                        events.push(ReduceEvent {
+                            y: span.min,
+                            biome: span.biome,
+                            light: span.light,
+                            change: 1,
+                            state: span.state,
+                        });
+                        events.push(ReduceEvent {
+                            y: span.max,
+                            biome: span.biome,
+                            light: span.light,
+                            change: -1,
+                            state: span.state,
+                        });
+                    }
+                }
+            }
+            if events.is_empty() {
+                return Self::default();
+            }
+            events.sort_unstable_by_key(|event| event.y);
+            let mut result = Self::default();
+            let mut sky = [0i32; 16];
+            let mut block = [0i32; 16];
+            let mut sky_mask = 0u16;
+            let mut block_mask = 0u16;
+            let mut occupied = 0i32;
+            let mut bottom = MIN_Y as i16;
+            for ev in events.iter() {
+                if bottom < ev.y {
+                    if occupied > 0
+                        && let Some(&((state, biome), _)) =
+                            votes.iter().max_by_key(|&(material, count)| {
+                                (*count, std::cmp::Reverse((material.0.0, material.1)))
+                            })
+                    {
+                        // Lighting must not split votes for the same material.
+                        // Reduction can expose buried faces; retain the brightest
+                        // actual light in this occupied footprint, per channel.
+                        let sky_lvl = if sky_mask == 0 {
+                            0
+                        } else {
+                            15 - sky_mask.leading_zeros() as u16
+                        };
+                        let blk_lvl = if block_mask == 0 {
+                            0
+                        } else {
+                            15 - block_mask.leading_zeros() as u16
+                        };
+                        result.push(Span {
+                            min: bottom,
+                            max: ev.y,
+                            state,
+                            biome,
+                            light: (sky_lvl << 4) | (blk_lvl << 12),
+                        });
+                    }
+                    bottom = ev.y;
+                }
+                let ch = i32::from(ev.change);
+                occupied += ch;
+                let s_idx = usize::from((ev.light >> 4) & 15);
+                sky[s_idx] += ch;
+                if sky[s_idx] > 0 {
+                    sky_mask |= 1u16 << s_idx;
+                } else {
+                    sky_mask &= !(1u16 << s_idx);
+                }
+                let b_idx = usize::from((ev.light >> 12) & 15);
+                block[b_idx] += ch;
+                if block[b_idx] > 0 {
+                    block_mask |= 1u16 << b_idx;
+                } else {
+                    block_mask &= !(1u16 << b_idx);
+                }
+                let key = (ev.state, ev.biome);
+                if let Some(pos) = votes.iter().position(|vote| vote.0 == key) {
+                    let next = votes[pos].1 + ch;
+                    if next == 0 {
+                        votes.swap_remove(pos);
+                    } else {
+                        votes[pos].1 = next;
+                    }
+                } else {
+                    votes.push((key, ch));
+                }
+            }
+            events.clear();
+            votes.clear();
+            if events.capacity() > 4096 {
+                events.shrink_to(4096);
+            }
+            if votes.capacity() > 256 {
+                votes.shrink_to(256);
+            }
+            result
+        })
     }
     pub fn from_surface(surface: Option<Surface>) -> Self {
         let mut column = Self {
@@ -413,6 +520,7 @@ impl Column {
     }
     /// `kinds`: `state_kinds`, per block state; `water`: `water_source(kinds)`,
     /// what blocks holding water (kelp, seagrass, waterlogged ones) are drawn as.
+    #[allow(dead_code)]
     fn from_chunk(
         chunk: &Chunk,
         kinds: &[u8],
@@ -506,10 +614,268 @@ impl Column {
 }
 /// A chunk's 256 columns (`Column::from_chunk`), on the far-terrain worker.
 pub(crate) fn summarize(chunk: &Chunk, kinds: &[u8]) -> Arc<[Column; 256]> {
+    #[inline(always)]
+    fn max_light(a: u8, b: u8) -> u8 {
+        (a & 0xf0).max(b & 0xf0) | (a & 15).max(b & 15)
+    }
+    struct SummarizeScratch {
+        blocks: Box<[u32; 4096]>,
+        light: Box<[u8; 4096]>,
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<SummarizeScratch> = std::cell::RefCell::new(
+            SummarizeScratch {
+                blocks: Box::new([0u32; 4096]),
+                light: Box::new([0u8; 4096]),
+            },
+        );
+    }
     let water = water_source(kinds);
-    Arc::new(std::array::from_fn(|i| {
-        Column::from_chunk(chunk, kinds, water, (i & 15) as i32, (i >> 4) as i32)
-    }))
+    let kind_of = |state: BlockStateId| kinds.get(state.0 as usize).copied().unwrap_or(0);
+    let mut cols: [Column; 256] = std::array::from_fn(|_| Column::default());
+    let num_sections = chunk.sections.len();
+    let chunk_min_y = chunk.min_y();
+    let mut below_light = [0u8; 256];
+    let mut above_light = [0u8; 256];
+    let mut sec_biomes = [0u16; 64];
+
+    SCRATCH.with_borrow_mut(|scratch| {
+        for (sy, section) in chunk.sections.iter().enumerate() {
+            let min = chunk_min_y + sy as i32 * 16;
+            let uniform_blocks = section.blocks.bits() == 0;
+            let mut uniform_state = BlockStateId(0);
+            let mut uniform_kind = 0u8;
+            if uniform_blocks {
+                uniform_state = BlockStateId(section.blocks.get(0));
+                uniform_kind = kind_of(uniform_state);
+                if uniform_kind & KEPT == 0 {
+                    continue;
+                }
+                if uniform_kind & WATERY != 0
+                    && let Some(w) = water
+                {
+                    uniform_state = w;
+                    uniform_kind = kinds[w.0 as usize];
+                }
+            }
+            if sy == 0 {
+                below_light.fill(chunk.light(0, min - 1, 0));
+            } else {
+                let prev = &chunk.sections[sy - 1];
+                match prev.light {
+                    crate::chunk::Light::Uniform(v) => below_light.fill(v),
+                    _ => {
+                        for lz in 0..16 {
+                            prev.light.copy_run(
+                                15 * 256 + lz * 16,
+                                &mut below_light[lz * 16..(lz + 1) * 16],
+                            );
+                        }
+                    }
+                }
+            }
+            if sy + 1 == num_sections {
+                above_light.fill(chunk.light(0, min + 16, 0));
+            } else {
+                let next = &chunk.sections[sy + 1];
+                match next.light {
+                    crate::chunk::Light::Uniform(v) => above_light.fill(v),
+                    _ => {
+                        for lz in 0..16 {
+                            next.light
+                                .copy_run(lz * 16, &mut above_light[lz * 16..(lz + 1) * 16]);
+                        }
+                    }
+                }
+            }
+            let uniform_biome = (section.biomes.bits() == 0).then(|| chunk.biome(0, min, 0));
+            let uniform_light = match section.light {
+                crate::chunk::Light::Uniform(v) => Some(v),
+                _ => None,
+            };
+            if uniform_blocks
+                && let (Some(biome), Some(v)) = (uniform_biome, uniform_light)
+            {
+                let emission = uniform_kind >> 4;
+                let v_packed = u16::from(v & 0xf0) | (u16::from((v & 15).max(emission)) << 12);
+                for col in 0..256 {
+                    let l0 = max_light(v, below_light[col]);
+                    let l15 = max_light(v, above_light[col]);
+                    if l0 == v && l15 == v {
+                        cols[col].push(Span {
+                            min: min as i16,
+                            max: (min + 16) as i16,
+                            state: uniform_state,
+                            biome,
+                            light: v_packed,
+                        });
+                    } else {
+                        let p0 = u16::from(l0 & 0xf0) | (u16::from((l0 & 15).max(emission)) << 12);
+                        let p15 =
+                            u16::from(l15 & 0xf0) | (u16::from((l15 & 15).max(emission)) << 12);
+                        cols[col].push(Span {
+                            min: min as i16,
+                            max: (min + 1) as i16,
+                            state: uniform_state,
+                            biome,
+                            light: p0,
+                        });
+                        cols[col].push(Span {
+                            min: (min + 1) as i16,
+                            max: (min + 15) as i16,
+                            state: uniform_state,
+                            biome,
+                            light: v_packed,
+                        });
+                        cols[col].push(Span {
+                            min: (min + 15) as i16,
+                            max: (min + 16) as i16,
+                            state: uniform_state,
+                            biome,
+                            light: p15,
+                        });
+                    }
+                }
+                continue;
+            }
+            if !uniform_blocks {
+                section.unpack(&mut scratch.blocks);
+            }
+            if uniform_biome.is_none() {
+                for qy in 0..4 {
+                    let wy = min + (qy as i32) * 4;
+                    for qz in 0..4 {
+                        let wz = (qz as i32) * 4;
+                        let base = (qy << 4) | (qz << 2);
+                        for qx in 0..4 {
+                            sec_biomes[base | qx] = chunk.biome((qx as i32) * 4, wy, wz);
+                        }
+                    }
+                }
+            }
+            if uniform_light.is_none() {
+                for row in 0..256 {
+                    section
+                        .light
+                        .copy_run(row * 16, &mut scratch.light[row * 16..(row + 1) * 16]);
+                }
+            }
+            for ly in 0..16usize {
+                let y = min + ly as i32;
+                let y_idx = ly << 8;
+                let qy_base = (ly >> 2) << 4;
+                for lz in 0..16usize {
+                    let yz_idx = y_idx | (lz << 4);
+                    let col_row = lz << 4;
+                    let qyz_base = qy_base | ((lz >> 2) << 2);
+                    for lx in 0..16usize {
+                        let idx = yz_idx | lx;
+                        let (state, k) = if uniform_blocks {
+                            (uniform_state, uniform_kind)
+                        } else {
+                            let mut s = BlockStateId(scratch.blocks[idx]);
+                            let mut k = kind_of(s);
+                            if k & KEPT == 0 {
+                                continue;
+                            }
+                            if k & WATERY != 0
+                                && let Some(w) = water
+                            {
+                                s = w;
+                                k = kinds[w.0 as usize];
+                            }
+                            (s, k)
+                        };
+                        let col = col_row | lx;
+                        let light = match uniform_light {
+                            Some(v) => {
+                                if ly == 0 {
+                                    max_light(v, below_light[col])
+                                } else if ly == 15 {
+                                    max_light(v, above_light[col])
+                                } else {
+                                    v
+                                }
+                            }
+                            None => {
+                                let mut l = scratch.light[idx];
+                                if lx > 0 {
+                                    l = max_light(l, scratch.light[idx - 1]);
+                                }
+                                if lx < 15 {
+                                    l = max_light(l, scratch.light[idx + 1]);
+                                }
+                                if lz > 0 {
+                                    l = max_light(l, scratch.light[idx - 16]);
+                                }
+                                if lz < 15 {
+                                    l = max_light(l, scratch.light[idx + 16]);
+                                }
+                                l = max_light(
+                                    l,
+                                    if ly > 0 {
+                                        scratch.light[idx - 256]
+                                    } else {
+                                        below_light[col]
+                                    },
+                                );
+                                max_light(
+                                    l,
+                                    if ly < 15 {
+                                        scratch.light[idx + 256]
+                                    } else {
+                                        above_light[col]
+                                    },
+                                )
+                            }
+                        };
+                        let biome =
+                            uniform_biome.unwrap_or_else(|| sec_biomes[qyz_base | (lx >> 2)]);
+                        cols[col].push(Span {
+                            min: y as i16,
+                            max: (y + 1) as i16,
+                            state,
+                            biome,
+                            light: u16::from(light & 0xf0)
+                                | (u16::from((light & 15).max(k >> 4)) << 12),
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let mut air_state: Option<BlockStateId> = None;
+    for (col_idx, column) in cols.iter_mut().enumerate() {
+        let mut water_top = None;
+        for span in column.spans.iter().rev() {
+            if kind_of(span.state) & FLUID != 0 {
+                water_top.get_or_insert((i32::from(span.max), span.state));
+            } else {
+                column.surface = Some(Surface {
+                    height: i32::from(span.max),
+                    state: span.state,
+                    water: water_top,
+                    biome: span.biome,
+                });
+                break;
+            }
+        }
+        if column.surface.is_none()
+            && let Some((height, state)) = water_top
+        {
+            let air = *air_state.get_or_insert_with(|| {
+                BlockStateId(kinds.iter().position(|&k| k & AIR != 0).unwrap_or(0) as u32)
+            });
+            column.surface = Some(Surface {
+                height: chunk_min_y,
+                state: air,
+                water: Some((height, state)),
+                biome: chunk.biome((col_idx & 15) as i32, height - 1, (col_idx >> 4) as i32),
+            });
+        }
+    }
+    Arc::new(cols)
 }
 /// The water source state: the first plain kept fluid without light
 /// (`minecraft:water` comes before lava, and its level 0 first).
@@ -584,12 +950,15 @@ fn forget_detail(
     mask: &mut [u64; 4],
     kept: impl Fn((i32, i32)) -> bool,
 ) {
+    if !key.overlaps(area) {
+        return;
+    }
     let [ox, _, oz] = key.origin();
-    let stride = key.size() / 16;
+    let stride = 1i32 << key.level;
     for index in 0..256 {
         let chunk = (
-            (ox + (index as i32 % 16) * stride).div_euclid(16),
-            (oz + (index as i32 / 16) * stride).div_euclid(16),
+            (ox + ((index & 15) as i32) * stride) >> 4,
+            (oz + ((index >> 4) as i32) * stride) >> 4,
         );
         let fine = TileKey {
             x: chunk.0,
@@ -597,7 +966,7 @@ fn forget_detail(
             level: 0,
         };
         if fine.overlaps(area) && !kept(chunk) {
-            mask[index / 64] &= !(1 << (index % 64));
+            mask[index >> 6] &= !(1u64 << (index & 63));
         }
     }
 }
@@ -611,30 +980,33 @@ fn resampled_over(
     pending: &FxHashSet<TileKey>,
     (cx, cz): (i32, i32),
 ) -> Vec<TileKey> {
-    (1..=MAX_LEVEL)
-        .filter_map(|level| {
-            let size = 16 << level;
-            let key = TileKey {
-                x: (cx * 16).div_euclid(size),
-                z: (cz * 16).div_euclid(size),
-                level,
-            };
-            let resample = match ready.get(&key) {
-                None => pending.contains(&key),
-                Some(samples) => {
-                    let stride = size / CELLS as i32;
-                    let [ox, _, oz] = key.origin();
-                    let cell = (cz * 16 - oz) / stride * CELLS as i32 + (cx * 16 - ox) / stride;
-                    stride > 16
-                        && (pending.contains(&key)
-                            || samples
-                                .get(cell as usize)
-                                .is_some_and(|c| *c == Column::default()))
-                }
-            };
-            resample.then_some(key)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for level in 1..=MAX_LEVEL {
+        let key = TileKey {
+            x: cx >> level,
+            z: cz >> level,
+            level,
+        };
+        let resample = match ready.get(&key) {
+            None => pending.contains(&key),
+            Some(samples) => {
+                level >= 5
+                    && (pending.contains(&key) || {
+                        let mask = (1i32 << level) - 1;
+                        let shift = level - 4;
+                        let cell = (((cz & mask) >> shift) * CELLS as i32
+                            + ((cx & mask) >> shift)) as usize;
+                        samples
+                            .get(cell)
+                            .is_some_and(|c| c.surface.is_none() && c.spans.is_empty())
+                    })
+            }
+        };
+        if resample {
+            out.push(key);
+        }
+    }
+    out
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TileKey {
@@ -643,56 +1015,88 @@ pub struct TileKey {
     pub level: u8,
 }
 impl TileKey {
+    #[inline(always)]
     pub fn size(self) -> i32 {
         16 << self.level
     }
+    #[inline(always)]
     pub fn origin(self) -> [i32; 3] {
-        [self.x * self.size(), 0, self.z * self.size()]
+        let size = self.size();
+        [self.x * size, 0, self.z * size]
     }
+    #[inline(always)]
     pub(crate) fn parent(self) -> Self {
         Self {
-            x: self.x.div_euclid(2),
-            z: self.z.div_euclid(2),
+            x: self.x >> 1,
+            z: self.z >> 1,
             level: self.level + 1,
         }
     }
+    #[inline(always)]
     fn children(self) -> [Self; 4] {
-        std::array::from_fn(|i| Self {
-            x: self.x * 2 + (i & 1) as i32,
-            z: self.z * 2 + (i >> 1) as i32,
-            level: self.level - 1,
-        })
+        let x2 = self.x * 2;
+        let z2 = self.z * 2;
+        let level = self.level - 1;
+        [
+            Self { x: x2, z: z2, level },
+            Self {
+                x: x2 + 1,
+                z: z2,
+                level,
+            },
+            Self {
+                x: x2,
+                z: z2 + 1,
+                level,
+            },
+            Self {
+                x: x2 + 1,
+                z: z2 + 1,
+                level,
+            },
+        ]
     }
     /// The squared horizontal distance from `camera` to the tile's nearest point.
+    #[inline]
     fn reach(self, camera: [i32; 2]) -> i64 {
-        let [x, _, z] = self.origin();
-        let gap = |c: i32, lo: i32| i64::from((lo - c).max(c - lo - self.size()).max(0));
-        gap(camera[0], x).pow(2) + gap(camera[1], z).pow(2)
+        let size = self.size();
+        let x = self.x * size;
+        let z = self.z * size;
+        let dx = i64::from((x - camera[0]).max(camera[0] - x - size).max(0));
+        let dz = i64::from((z - camera[1]).max(camera[1] - z - size).max(0));
+        dx * dx + dz * dz
     }
     /// Whether the tile covers any of the blocks `[x0, z0, x1, z1)`.
+    #[inline]
     fn overlaps(self, [x0, z0, x1, z1]: [i32; 4]) -> bool {
-        let [ox, _, oz] = self.origin();
         let size = self.size();
+        let ox = self.x * size;
+        let oz = self.z * size;
         ox < x1 && oz < z1 && ox + size > x0 && oz + size > z0
     }
     /// Whether new data for `area` drawn in cells `widths` wide changes the
     /// tile's samples: its cells are that wide, and it covers `area` or the
     /// blocks around it a cell's depth reads (`bluemap::SKIRT`: a block
     /// around a chunk, the next cells' middles past one).
+    #[inline]
     fn refreshed_by(self, area: [i32; 4], widths: (i32, i32)) -> bool {
-        let cell = self.size() / CELLS as i32;
+        let cell = 1i32 << self.level;
         (widths.0..=widths.1).contains(&cell) && self.overlaps(Self::around(area, cell))
     }
+    #[inline]
     fn around([x0, z0, x1, z1]: [i32; 4], cell: i32) -> [i32; 4] {
         let m = if cell <= 16 { 1 } else { cell };
         [x0 - m, z0 - m, x1 + m, z1 + m]
     }
+    #[inline]
     fn distance(self, camera: [i32; 2]) -> i32 {
-        let [x, _, z] = self.origin();
+        let size = self.size();
+        let x = self.x * size;
+        let z = self.z * size;
         (x - camera[0])
-            .max(camera[0] - x - self.size())
+            .max(camera[0] - x - size)
             .max(z - camera[1])
-            .max(camera[1] - z - self.size())
+            .max(camera[1] - z - size)
             .max(0)
     }
 }
@@ -742,7 +1146,9 @@ impl Plan {
         while (16 << level) < range {
             level += 1;
         }
-        let size = 16 << level;
+        let shift = 4 + level;
+        let range_sq = i64::from(range) * i64::from(range);
+        let detail_bound = i64::from(detail) * 16 + 16;
         let mut result = Self {
             elevation,
             camera,
@@ -751,11 +1157,11 @@ impl Plan {
             aim,
             ..Self::default()
         };
-        for z in (camera[1] - range).div_euclid(size)..=(camera[1] + range).div_euclid(size) {
-            for x in (camera[0] - range).div_euclid(size)..=(camera[0] + range).div_euclid(size) {
+        for z in (camera[1] - range) >> shift..=(camera[1] + range) >> shift {
+            for x in (camera[0] - range) >> shift..=(camera[0] + range) >> shift {
                 let key = TileKey { x, z, level };
                 result.roots.push(key);
-                result.visit(key, camera, detail, range, previous, reduced);
+                result.visit(key, camera, detail_bound, range_sq, previous, reduced);
             }
         }
         result
@@ -764,26 +1170,30 @@ impl Plan {
         &mut self,
         key: TileKey,
         camera: [i32; 2],
-        detail: i32,
-        range: i32,
+        detail_bound: i64,
+        range_sq: i64,
         previous: &Self,
         reduced: bool,
     ) {
         // The range is a circle, as the renderer's: a tile leaves it, and
         // fades out (gfx/lod.rs), as the player moves.
-        if key.reach(camera) > i64::from(range) * i64::from(range) {
+        if key.reach(camera) > range_sq {
             return;
         }
         if self.nodes.insert(key) {
             self.by_level[key.level as usize].push(key);
         }
+        if key.level == 0 {
+            return;
+        }
         // Keep distant cells small on screen; finest tiles retain individual
         // blocks. Reduced keeps them twice as large (a quarter of the cells).
         let held = previous.split.contains(&key);
         let split = if held { 10 } else { 8 };
+        let dist = key.distance(camera);
         // Beyond the old 1024-chunk limit the cells are as large as `reduced`'s:
         // the whole world is 22 levels, not all of them worth full cells.
-        let world = key.distance(camera) >= WORLD_START;
+        let world = dist >= WORLD_START;
         // A zoomed view magnifies the tiles its cone covers, so those split
         // further; every other tile keeps the plan it would have had
         // ([`ZoomAim`]). The world-wide threshold is boosted too: the horizon is
@@ -813,15 +1223,14 @@ impl Plan {
                 bound
             }
         };
-        let distance = i64::from(key.distance(camera));
-        if key.level > 0
-            && (distance < hold(i64::from(detail) * 16 + 16)
-                || distance.max(i64::from(self.elevation))
-                    < if world { hold(threshold) } else { threshold })
+        let distance = i64::from(dist);
+        if distance < hold(detail_bound)
+            || distance.max(i64::from(self.elevation))
+                < if world { hold(threshold) } else { threshold }
         {
             self.split.insert(key);
             for child in key.children() {
-                self.visit(child, camera, detail, range, previous, reduced);
+                self.visit(child, camera, detail_bound, range_sq, previous, reduced);
             }
         }
     }
@@ -860,6 +1269,7 @@ impl Plan {
     }
     /// Whether a split tile may draw for its missing children: only away
     /// from the near chunks, where its cells are small on screen.
+    #[inline]
     fn stands_in(&self, key: TileKey) -> bool {
         key.reach(self.camera) >= self.near
     }
@@ -889,8 +1299,8 @@ impl Plan {
     ) -> bool {
         let Some(key) = (0..=MAX_LEVEL)
             .map(|level| TileKey {
-                x: (x * 16).div_euclid(16 << level),
-                z: (z * 16).div_euclid(16 << level),
+                x: x >> level,
+                z: z >> level,
                 level,
             })
             .find(|key| self.nodes.contains(key))
@@ -916,7 +1326,8 @@ fn wanted_tiles(
     stale: &FxHashSet<TileKey>,
     camera: [i32; 2],
 ) -> impl Iterator<Item = Wanted> {
-    let sampled = |key: &TileKey| ready.contains_key(key) && !stale.contains(key);
+    let has_stale = !stale.is_empty();
+    let sampled = |key: &TileKey| ready.contains_key(key) && (!has_stale || !stale.contains(key));
     let wanted = |class, key: TileKey| Wanted {
         class,
         distance: i64::from(key.distance(camera)),
@@ -925,21 +1336,24 @@ fn wanted_tiles(
         level: key.level,
     };
     let mut backdrop = FxHashSet::default();
-    let mut tiles: Vec<_> = plan
-        .nodes
-        .iter()
-        .filter(|key| !plan.split.contains(key) && !sampled(key))
-        .map(|&key| {
-            if !ready.contains_key(&key)
-                && let Some(coarse) = plan.backdrop(key)
-                && !sampled(&coarse)
-            {
-                backdrop.insert(coarse);
-            }
-            let first = key.reach(camera) < plan.first;
-            wanted(if first { SEAM } else { REST }, key)
-        })
-        .collect();
+    let mut tiles = Vec::new();
+    for &key in &plan.nodes {
+        if plan.split.contains(&key) {
+            continue;
+        }
+        let is_ready = ready.contains_key(&key);
+        if is_ready && (!has_stale || !stale.contains(&key)) {
+            continue;
+        }
+        if !is_ready
+            && let Some(coarse) = plan.backdrop(key)
+            && !sampled(&coarse)
+        {
+            backdrop.insert(coarse);
+        }
+        let first = key.reach(camera) < plan.first;
+        tiles.push(wanted(if first { SEAM } else { REST }, key));
+    }
     tiles.extend(backdrop.into_iter().map(|key| wanted(BACKDROP, key)));
     tiles.into_iter()
 }
@@ -1017,14 +1431,15 @@ struct ReducedColumns {
 impl MeshInput {
     /// The column of every cell: the tile's own samples unless the snapshot
     /// has actual visited detail there.
+    #[allow(dead_code)]
     fn columns(&self) -> Vec<&Column> {
-        let mut columns: Vec<&Column> = self.base.iter().collect();
-        for (index, source) in self.overrides.iter().enumerate() {
-            if let Some(source) = source {
-                columns[index] = source.get();
-            }
-        }
-        columns
+        self.columns_array().into()
+    }
+    fn columns_array(&self) -> [&Column; CELLS * CELLS] {
+        std::array::from_fn(|index| match &self.overrides[index] {
+            Some(source) => source.get(),
+            None => &self.base[index],
+        })
     }
     fn edges(&self) -> [Vec<mesh::EdgeColumn<'_>>; 4] {
         std::array::from_fn(|side| {
@@ -1403,7 +1818,7 @@ impl Lod {
                                 step_behind(&shared, &mut behind);
                                 let keep_finer = !job.finer.is_empty();
                                 let input = job.snapshot.mesh_input(job.key, job.finer);
-                                let columns = input.columns();
+                                let columns = input.columns_array();
                                 let edges = input.edges();
                                 let mut mesh = mesher.mesh(
                                     job.key,
@@ -1415,14 +1830,33 @@ impl Lod {
                                     &input.finer,
                                 );
                                 mesh.sort_solid();
-                                let [ox, _, oz] = job.key.origin();
-                                let size = job.key.size();
                                 mesh.keep = keep_finer
-                                    || job.covered.iter().any(|&(cx, cz)| {
-                                        let x = cx * 16;
-                                        let z = cz * 16;
-                                        x < ox + size && x + 16 > ox && z < oz + size && z + 16 > oz
-                                    });
+                                    || (!job.covered.is_empty()
+                                        && job.bounds.is_none_or(|b| job.key.overlaps(b))
+                                        && {
+                                            let chunks = 1i32 << job.key.level;
+                                            let tile_chunks =
+                                                u64::from(chunks as u32) * u64::from(chunks as u32);
+                                            if tile_chunks < job.covered.len() as u64 {
+                                                let cx0 = job.key.x << job.key.level;
+                                                let cz0 = job.key.z << job.key.level;
+                                                (cz0..cz0 + chunks).any(|cz| {
+                                                    (cx0..cx0 + chunks)
+                                                        .any(|cx| job.covered.contains(&(cx, cz)))
+                                                })
+                                            } else {
+                                                let [ox, _, oz] = job.key.origin();
+                                                let size = job.key.size();
+                                                job.covered.iter().any(|&(cx, cz)| {
+                                                    let x = cx * 16;
+                                                    let z = cz * 16;
+                                                    x < ox + size
+                                                        && x + 16 > ox
+                                                        && z < oz + size
+                                                        && z + 16 > oz
+                                                })
+                                            }
+                                        });
                                 if job.canceled.load(Ordering::Acquire) {
                                     if tx
                                         .send(Done::MeshCanceled {
@@ -1683,16 +2117,16 @@ impl Lod {
     /// passes it.
     pub fn ground(&self, x: i32, z: i32) -> Option<(i32, BlockStateId)> {
         (0..=MAX_LEVEL).find_map(|level| {
-            let size = 16 << level;
+            let shift = 4 + level;
             let key = TileKey {
-                x: x.div_euclid(size),
-                z: z.div_euclid(size),
+                x: x >> shift,
+                z: z >> shift,
                 level,
             };
             let columns = self.ready.get(&key).filter(|c| c.len() == CELLS * CELLS)?;
-            let cell = size / CELLS as i32;
-            let (cx, cz) = ((x - key.x * size) / cell, (z - key.z * size) / cell);
-            let surface = columns[cz as usize * CELLS + cx as usize].surface?;
+            let cx = ((x >> level) & 15) as usize;
+            let cz = ((z >> level) & 15) as usize;
+            let surface = columns[cz * CELLS + cx].surface?;
             Some((surface.height, surface.state))
         })
     }
@@ -1891,26 +2325,40 @@ impl Lod {
             }
         }
     }
+    fn empty_tile() -> Arc<Vec<Column>> {
+        static EMPTY: std::sync::OnceLock<Arc<Vec<Column>>> = std::sync::OnceLock::new();
+        EMPTY
+            .get_or_init(|| Arc::new(vec![Column::default(); CELLS * CELLS]))
+            .clone()
+    }
     /// `Plan::select` as a cached state: a node is complete when its ready
     /// subtree can stand alone, and active when its own mesh is drawn.
-    fn evaluate(&self, key: TileKey) -> (bool, bool) {
-        let present = self.ready.contains_key(&key);
+    fn evaluate_node(
+        plan: &Plan,
+        ready_map: &FxHashMap<TileKey, Arc<Vec<Column>>>,
+        covered: &FxHashSet<(i32, i32)>,
+        complete_map: &FxHashMap<TileKey, bool>,
+        key: TileKey,
+    ) -> (bool, bool) {
+        let present = ready_map.contains_key(&key);
         // Covered level-0 stand-ins complete their parent but are never drawn.
-        let ready = present && !(key.level == 0 && self.covered.contains(&(key.x, key.z)));
+        let ready = present && !(key.level == 0 && covered.contains(&(key.x, key.z)));
         // Mirrors `Plan::select`: a ready split tile away from the seam is a
         // complete stand-in even while its children are still incomplete,
         // so no second fallback is drawn above it.
-        let (complete, active) = if self.plan.split.contains(&key) {
+        if plan.split.contains(&key) {
             let children = key.children().into_iter().all(|child| {
-                !self.plan.nodes.contains(&child)
-                    || self.complete.get(&child).copied().unwrap_or(false)
+                !plan.nodes.contains(&child)
+                    || complete_map.get(&child).copied().unwrap_or(false)
             });
-            let ready = ready && self.plan.stands_in(key);
+            let ready = ready && plan.stands_in(key);
             (children || ready, ready && !children)
         } else {
             (present, ready)
-        };
-        (complete, active)
+        }
+    }
+    fn evaluate(&self, key: TileKey) -> (bool, bool) {
+        Self::evaluate_node(&self.plan, &self.ready, &self.covered, &self.complete, key)
     }
     /// Re-evaluates `key` and its ancestors after its readiness or coverage
     /// changed. Work is O(tree depth), not O(plan), per finished sample.
@@ -1961,23 +2409,29 @@ impl Lod {
         }
     }
     pub fn invalidate_chunk(&mut self, x: i32, z: i32) {
-        // The tiles touching the chunk: a few per level, not every active one.
+        if self.active.is_empty() {
+            return;
+        }
+        // Exact tile range whose footprint touches chunk [x, x+1] x [z, z+1]:
+        // (kx + 1) * L >= x  <=>  kx >= (x - 1) >> level
+        // kx * L <= x + 1    <=>  kx <= (x + 1) >> level
+        let x_lo = x.saturating_sub(1);
+        let x_hi = x.saturating_add(1);
+        let z_lo = z.saturating_sub(1);
+        let z_hi = z.saturating_add(1);
         for level in 0..=MAX_LEVEL {
-            let size = 16 << level;
-            for kz in (z * 16).div_euclid(size) - 1..=((z + 1) * 16).div_euclid(size) {
-                for kx in (x * 16).div_euclid(size) - 1..=((x + 1) * 16).div_euclid(size) {
+            let kx0 = x_lo >> level;
+            let kx1 = x_hi >> level;
+            let kz0 = z_lo >> level;
+            let kz1 = z_hi >> level;
+            for kz in kz0..=kz1 {
+                for kx in kx0..=kx1 {
                     let key = TileKey {
                         x: kx,
                         z: kz,
                         level,
                     };
-                    let [ox, _, oz] = key.origin();
-                    if x * 16 <= ox + size
-                        && (x + 1) * 16 >= ox
-                        && z * 16 <= oz + size
-                        && (z + 1) * 16 >= oz
-                        && self.active.contains(&key)
-                    {
+                    if self.active.contains(&key) {
                         self.mark_mesh(key);
                     }
                 }
@@ -2149,58 +2603,75 @@ impl Lod {
     }
     fn apply_detail(&mut self, (cx, cz): (i32, i32), columns: &ReducedColumns) {
         self.apply_fine((cx, cz), &columns.columns);
-        let mut modified = Vec::new();
+        let mut modified = [TileKey {
+            x: 0,
+            z: 0,
+            level: 0,
+        }; 4];
+        let mut modified_len = 0usize;
         // A single generated chunk cannot describe a larger cell's area
-        // (strides over 16 blocks, levels over 4); at each level up to that,
-        // only the tile holding the chunk overlaps it.
-        for level in 0..=4u8 {
-            let size = 16 << level;
+        // (strides over 16 blocks, levels over 4); level 0 was applied by
+        // `apply_fine` above, and at levels 1..=4 only the tile holding the
+        // chunk overlaps it.
+        for level in 1..=4u8 {
             let key = TileKey {
-                x: (cx * 16).div_euclid(size),
-                z: (cz * 16).div_euclid(size),
+                x: cx >> level,
+                z: cz >> level,
                 level,
             };
             let Some(samples) = self.ready.get_mut(&key) else {
                 continue;
             };
-            let [ox, _, oz] = key.origin();
-            let stride = key.size() / 16;
             // What the far terrain thread should have ready next time.
-            if stride > 1 {
+            let width_bit = 1u8 << (level - 1);
+            if self.shared.detail_widths.load(Ordering::Relaxed) & width_bit == 0 {
                 self.shared
                     .detail_widths
-                    .fetch_or(1 << (stride.trailing_zeros() - 1), Ordering::Relaxed);
+                    .fetch_or(width_bit, Ordering::Relaxed);
             }
-            let x0 = ((cx * 16 - ox + stride - 1).div_euclid(stride)).clamp(0, 16);
-            let x1 = (((cx + 1) * 16 - ox + stride - 1).div_euclid(stride)).clamp(0, 16);
-            let z0 = ((cz * 16 - oz + stride - 1).div_euclid(stride)).clamp(0, 16);
-            let z1 = (((cz + 1) * 16 - oz + stride - 1).div_euclid(stride)).clamp(0, 16);
-            if x0 == x1 || z0 == z1 {
-                continue;
-            }
+            let cells = 16usize >> level;
+            let chunk_mask = (1i32 << level) - 1;
+            let x0 = ((cx & chunk_mask) as usize) * cells;
+            let z0 = ((cz & chunk_mask) as usize) * cells;
+            let reduced = columns.level((level - 1) as usize);
             let mask = self.detail_masks.entry(key).or_default();
+            let row_bits = (1u64 << cells) - 1;
             let mut changed = false;
-            for z in z0..z1 {
-                for x in x0..x1 {
-                    let index = (z * 16 + x) as usize;
-                    let column = columns.get(
-                        (ox + x * stride).rem_euclid(16) as usize,
-                        (oz + z * stride).rem_euclid(16) as usize,
-                        stride as usize,
-                    );
-                    // Copied (from a mesh job's snapshot) only to change it.
-                    if samples[index] != *column {
-                        Arc::make_mut(samples)[index] = column.clone();
+            'scan: for rz in 0..cells {
+                let row_base = (z0 + rz) * 16 + x0;
+                let red_row = rz * cells;
+                for rx in 0..cells {
+                    if samples[row_base + rx] != reduced[red_row + rx] {
                         changed = true;
+                        break 'scan;
                     }
-                    mask[index / 64] |= 1 << (index % 64);
                 }
             }
             if changed {
-                modified.push(key);
+                // Copied (from a mesh job's snapshot) once, only when changed.
+                let dst = Arc::make_mut(samples);
+                for rz in 0..cells {
+                    let row_base = (z0 + rz) * 16 + x0;
+                    let red_row = rz * cells;
+                    for rx in 0..cells {
+                        let index = row_base + rx;
+                        let column = &reduced[red_row + rx];
+                        if dst[index] != *column {
+                            dst[index] = column.clone();
+                        }
+                    }
+                    mask[row_base >> 6] |= row_bits << (row_base & 63);
+                }
+                modified[modified_len] = key;
+                modified_len += 1;
+            } else {
+                for rz in 0..cells {
+                    let row_base = (z0 + rz) * 16 + x0;
+                    mask[row_base >> 6] |= row_bits << (row_base & 63);
+                }
             }
         }
-        for key in modified {
+        for &key in &modified[..modified_len] {
             self.mark_data_changed(key);
         }
     }
@@ -2246,8 +2717,12 @@ impl Lod {
         if self.plan.nodes.contains(&key) {
             let mut samples = samples;
             if let (Some(old), Some(mask)) = (self.ready.get(&key), self.detail_masks.get(&key)) {
-                for i in 0..256 {
-                    if mask[i / 64] & (1 << (i % 64)) != 0 {
+                for (w, &bits) in mask.iter().enumerate() {
+                    let mut bits = bits;
+                    let base = w << 6;
+                    while bits != 0 {
+                        let i = base + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
                         samples[i] = old[i].clone();
                     }
                 }
@@ -2371,29 +2846,49 @@ impl Lod {
             &self.saved,
             &self.detail_masks,
         ));
+        if keys.is_empty() {
+            return;
+        }
         keys.sort_unstable_by_key(|key| (key.distance(camera), *key));
         let mut chunks = FxHashSet::default();
         for key in keys {
             let [ox, _, oz] = key.origin();
-            let stride = key.size() / 16;
+            let stride = 1i32 << key.level;
             let mask = self.detail_masks.get(&key).copied().unwrap_or_default();
-            for index in 0..256 {
-                if mask[index / 64] & (1 << (index % 64)) == 0 {
+            let mut filled_bits = [0u64; 4];
+            let mut any_filled = false;
+            for (w, &bits) in mask.iter().enumerate() {
+                let mut missing = !bits;
+                let base = w << 6;
+                while missing != 0 {
+                    let bit = missing.trailing_zeros() as usize;
+                    missing &= missing - 1;
+                    let index = base + bit;
                     let chunk = (
-                        (ox + (index as i32 % 16) * stride).div_euclid(16),
-                        (oz + (index as i32 / 16) * stride).div_euclid(16),
+                        (ox + ((index & 15) as i32) * stride) >> 4,
+                        (oz + ((index >> 4) as i32) * stride) >> 4,
                     );
                     // A retiring column's tile is drawn soon: it needs its detail.
                     if self.full.contains(&chunk) {
-                        self.detail_masks.entry(key).or_default()[index / 64] |= 1 << (index % 64);
+                        filled_bits[w] |= 1u64 << bit;
+                        any_filled = true;
                     } else {
                         chunks.insert(chunk);
                     }
                 }
             }
+            if any_filled {
+                let entry = self.detail_masks.entry(key).or_default();
+                for w in 0..4 {
+                    entry[w] |= filled_bits[w];
+                }
+            }
             if chunks.len() >= DETAIL_REQUEST {
                 break;
             }
+        }
+        if chunks.is_empty() {
+            return;
         }
         let mut chunks: Vec<_> = chunks.into_iter().collect();
         chunks.sort_unstable_by_key(|&(x, z)| {
@@ -2402,19 +2897,17 @@ impl Lod {
             dx * dx + dz * dz
         });
         chunks.truncate(DETAIL_REQUEST);
-        if !chunks.is_empty() {
-            self.detail_request_pending = true;
-            self.shared
-                .jobs
-                .lock()
-                .unwrap()
-                .push_back(Job::RequestDetail {
-                    chunks,
-                    center: camera,
-                    refreshes: self.refreshes,
-                });
-            self.shared.wake.notify_all();
-        }
+        self.detail_request_pending = true;
+        self.shared
+            .jobs
+            .lock()
+            .unwrap()
+            .push_back(Job::RequestDetail {
+                chunks,
+                center: camera,
+                refreshes: self.refreshes,
+            });
+        self.shared.wake.notify_all();
     }
     /// `aim` asks the tiles a zoomed view magnifies for finer detail
     /// ([`ZoomAim`]); `None` plans exactly as before.
@@ -2434,7 +2927,7 @@ impl Lod {
         // `ZoomAim` rounds its yaw, so a zoom held still keeps one area and the
         // quadtree is not rebuilt as the player nudges the mouse.
         let area = (
-            [camera[0].div_euclid(16), camera[1].div_euclid(16)],
+            [camera[0] >> 4, camera[1] >> 4],
             detail,
             distance,
             elevation,
@@ -2453,7 +2946,9 @@ impl Lod {
         // Uploaded over frames in this order (`Renderer::upload_lods`): a
         // tile is meshed clipped around its finer ones, so they go first,
         // and the nearest first, where far terrain meets the near chunks.
-        meshes.sort_by_key(|(key, _)| (key.level, key.distance(camera)));
+        if meshes.len() > 1 {
+            meshes.sort_by_key(|(key, _)| (key.level, key.distance(camera)));
+        }
         crate::spans::time("lod_covered", || self.cover(covered));
         if std::mem::take(&mut self.reselect) {
             self.rebuild_selection();
@@ -2509,8 +3004,7 @@ impl Lod {
         let mut standins = Vec::new();
         for &key in &self.plan.by_level[0] {
             if self.covered.contains(&(key.x, key.z)) && !self.ready.contains_key(&key) {
-                self.ready
-                    .insert(key, Arc::new(vec![Column::default(); CELLS * CELLS]));
+                self.ready.insert(key, Self::empty_tile());
                 standins.push(key);
             }
         }
@@ -2528,20 +3022,40 @@ impl Lod {
         self.reselect = false;
         let old = std::mem::take(&mut self.active);
         self.complete.clear();
+        self.complete.reserve(self.plan.nodes.len());
         // The plan indexes nodes by level, children before parents. Plans
         // built by tests may not; sort those once.
-        let keys: Vec<TileKey> = if self.plan.by_level.iter().any(|level| !level.is_empty()) {
-            self.plan.by_level.iter().flatten().copied().collect()
+        if self.plan.by_level.iter().any(|level| !level.is_empty()) {
+            for level in &self.plan.by_level {
+                for &key in level {
+                    let (complete, active) = Self::evaluate_node(
+                        &self.plan,
+                        &self.ready,
+                        &self.covered,
+                        &self.complete,
+                        key,
+                    );
+                    self.complete.insert(key, complete);
+                    if active {
+                        self.active.insert(key);
+                    }
+                }
+            }
         } else {
             let mut keys: Vec<_> = self.plan.nodes.iter().copied().collect();
             keys.sort_unstable_by_key(|key| (key.level, key.x, key.z));
-            keys
-        };
-        for key in keys {
-            let (complete, active) = self.evaluate(key);
-            self.complete.insert(key, complete);
-            if active {
-                self.active.insert(key);
+            for key in keys {
+                let (complete, active) = Self::evaluate_node(
+                    &self.plan,
+                    &self.ready,
+                    &self.covered,
+                    &self.complete,
+                    key,
+                );
+                self.complete.insert(key, complete);
+                if active {
+                    self.active.insert(key);
+                }
             }
         }
         self.mesh_version.retain(|key, _| self.active.contains(key));
@@ -2550,14 +3064,16 @@ impl Lod {
         self.dirty.retain(|key, _| self.active.contains(key));
         self.meshed.retain(|key| self.active.contains(key));
         self.unmeshed.retain(|key| self.active.contains(key));
-        let inactive_waiting: Vec<_> = self
-            .cutout_waiting
-            .iter()
-            .copied()
-            .filter(|key| !self.active.contains(key))
-            .collect();
-        for key in inactive_waiting {
-            self.transfer_cutout_wait(key);
+        if !self.cutout_waiting.is_empty() {
+            let inactive_waiting: Vec<_> = self
+                .cutout_waiting
+                .iter()
+                .copied()
+                .filter(|key| !self.active.contains(key))
+                .collect();
+            for key in inactive_waiting {
+                self.transfer_cutout_wait(key);
+            }
         }
         self.removed_pending
             .retain(|key| !self.active.contains(key));
@@ -2566,33 +3082,49 @@ impl Lod {
             if old.contains(&key) && !self.active.contains(&key) {
                 self.cancel_mesh(key);
                 self.removed_pending.insert(key);
-                self.meshed.remove(&key);
-                self.dirty.remove(&key);
             }
             self.mark_selection_changed(key);
         }
         self.wanted_stale = true;
     }
     fn receive(&mut self, meshes: &mut Vec<(TileKey, SectionMesh)>) {
-        let started = std::time::Instant::now();
+        let mut started: Option<std::time::Instant> = None;
+        let mut within_budget = true;
         // What an earlier frame left, before anything new: a chunk's detail
         // must not overtake the detail of a chunk that arrived before it.
-        while started.elapsed() < DETAIL_BUDGET {
-            let Some(summary) = self.detail_backlog.pop_front() else {
-                break;
-            };
-            self.apply_summary(summary);
+        if !self.detail_backlog.is_empty() {
+            let t0 = std::time::Instant::now();
+            started = Some(t0);
+            while t0.elapsed() < DETAIL_BUDGET {
+                let Some(summary) = self.detail_backlog.pop_front() else {
+                    break;
+                };
+                self.apply_summary(summary);
+            }
+            if !self.detail_backlog.is_empty() {
+                within_budget = false;
+            }
         }
         while let Ok(done) = self.results.try_recv() {
             match done {
-                Done::Detail(key, columns, asked) => self.take_summary(
-                    Summary::Detail(key, columns, asked),
-                    started.elapsed() < DETAIL_BUDGET,
-                ),
-                Done::Observed(key, columns) => self.take_summary(
-                    Summary::Observed(key, columns),
-                    started.elapsed() < DETAIL_BUDGET,
-                ),
+                Done::Detail(key, columns, asked) => {
+                    if within_budget {
+                        let t0 = *started.get_or_insert_with(std::time::Instant::now);
+                        if t0.elapsed() >= DETAIL_BUDGET {
+                            within_budget = false;
+                        }
+                    }
+                    self.take_summary(Summary::Detail(key, columns, asked), within_budget);
+                }
+                Done::Observed(key, columns) => {
+                    if within_budget {
+                        let t0 = *started.get_or_insert_with(std::time::Instant::now);
+                        if t0.elapsed() >= DETAIL_BUDGET {
+                            within_budget = false;
+                        }
+                    }
+                    self.take_summary(Summary::Observed(key, columns), within_budget);
+                }
                 Done::DetailRequested => self.detail_request_pending = false,
                 Done::Sample {
                     key,
@@ -2691,20 +3223,15 @@ impl Lod {
         if self.retiring.is_empty() {
             return;
         }
+        let before = self.retiring.len();
         let (plan, ready, masks) = (&self.plan, &self.ready, &self.detail_masks);
-        let keep: FxHashSet<_> = self
-            .retiring
-            .iter()
-            .copied()
-            .filter(|&column| {
-                // A saved summary alone is not detail: the tile may still be
-                // the empty covered stand-in. Only a completed mask proves
-                // its columns replaced the full-detail mesh.
-                !plan.replaces(column, ready, |key| masks.get(&key) == Some(&[u64::MAX; 4]))
-            })
-            .collect();
-        if keep.len() != self.retiring.len() {
-            self.retiring = keep;
+        self.retiring.retain(|&column| {
+            // A saved summary alone is not detail: the tile may still be
+            // the empty covered stand-in. Only a completed mask proves
+            // its columns replaced the full-detail mesh.
+            !plan.replaces(column, ready, |key| masks.get(&key) == Some(&[u64::MAX; 4]))
+        });
+        if self.retiring.len() != before {
             self.leave_out();
         }
     }
@@ -2738,8 +3265,7 @@ impl Lod {
         for &(x, z) in &added {
             let key = TileKey { x, z, level: 0 };
             if self.plan.nodes.contains(&key) && !self.ready.contains_key(&key) {
-                self.ready
-                    .insert(key, Arc::new(vec![Column::default(); CELLS * CELLS]));
+                self.ready.insert(key, Self::empty_tile());
                 standins.push(key);
             }
         }
@@ -2787,47 +3313,59 @@ impl Lod {
     }
     /// Releases tiles whose every overlapping replacement already has a mesh.
     /// Quadtree tiles are nested or disjoint, so blocking is an ancestor test:
-    /// O(pending + unm meshed active) tree walks, not pending x active.
+    /// O(pending + unmeshed active) tree walks, not pending x active.
     fn release_removed(&mut self) {
         if self.removed_pending.is_empty() {
             return;
         }
-        let mut blocked = FxHashSet::default();
-        for &removed in &self.removed_pending {
-            let mut node = removed;
-            loop {
-                if self.active.contains(&node) && !self.meshed.contains(&node) {
-                    blocked.insert(removed);
-                    break;
-                }
-                if node.level >= MAX_LEVEL {
-                    break;
-                }
-                node = node.parent();
-            }
+        thread_local! {
+            static BLOCKED_SCRATCH: std::cell::RefCell<FxHashSet<TileKey>> =
+                std::cell::RefCell::new(FxHashSet::default());
         }
-        for &active in &self.unmeshed {
-            let mut node = active;
-            loop {
-                if self.removed_pending.contains(&node) {
-                    blocked.insert(node);
+        BLOCKED_SCRATCH.with_borrow_mut(|blocked| {
+            blocked.clear();
+            for &removed in &self.removed_pending {
+                let mut node = removed;
+                loop {
+                    if self.active.contains(&node) && !self.meshed.contains(&node) {
+                        blocked.insert(removed);
+                        break;
+                    }
+                    if node.level >= MAX_LEVEL {
+                        break;
+                    }
+                    node = node.parent();
                 }
-                if node.level >= MAX_LEVEL {
-                    break;
+            }
+            for &active in &self.unmeshed {
+                let mut node = active;
+                loop {
+                    if self.removed_pending.contains(&node) {
+                        blocked.insert(node);
+                    }
+                    if node.level >= MAX_LEVEL {
+                        break;
+                    }
+                    node = node.parent();
                 }
-                node = node.parent();
             }
-        }
-        let pending: Vec<_> = self.removed_pending.iter().copied().collect();
-        for key in pending {
-            if self.active.contains(&key) || blocked.contains(&key) {
-                continue;
+            let active = &self.active;
+            let removed = &mut self.removed;
+            self.removed_pending.retain(|&key| {
+                if active.contains(&key) {
+                    return false;
+                }
+                if blocked.contains(&key) {
+                    return true;
+                }
+                removed.push(key);
+                false
+            });
+            blocked.clear();
+            if blocked.capacity() > 1024 {
+                blocked.shrink_to(1024);
             }
-            self.removed_pending.remove(&key);
-            self.removed.push(key);
-        }
-        self.removed_pending
-            .retain(|key| !self.active.contains(key));
+        });
     }
     /// Queues every dirty active tile with a shared immutable snapshot. One
     /// batch used to clone all maps and serialize the whole view on one worker.
@@ -2848,12 +3386,15 @@ impl Lod {
         if keys.is_empty() {
             return;
         }
+        let mut samples = FxHashMap::default();
+        samples.reserve(self.active.len());
+        for &key in &self.active {
+            if let Some(columns) = self.ready.get(&key) {
+                samples.insert(key, columns.clone());
+            }
+        }
         let snapshot = Arc::new(Snapshot {
-            samples: self
-                .active
-                .iter()
-                .filter_map(|key| self.ready.get(key).map(|columns| (*key, columns.clone())))
-                .collect(),
+            samples,
             saved: self.saved.clone(),
             reduced: self.reduced.clone(),
             nodes: self.plan.nodes.clone(),
@@ -2867,7 +3408,7 @@ impl Lod {
             let canceled = Arc::new(AtomicBool::new(false));
             self.mesh_cancel.insert(key, canceled.clone());
             // Screen-space urgency: nearer blocks cost more pixels per work.
-            let priority = i64::from(key.distance(camera)) * 16 / i64::from(key.size());
+            let priority = i64::from(key.distance(camera)) >> key.level;
             queued.push(MeshQueued {
                 priority,
                 order: version,
@@ -2909,7 +3450,8 @@ impl Lod {
     }
     fn request_samples(&mut self, camera: [i32; 2]) {
         // Every sample slot busy: no tile can be requested this frame.
-        let free = if self.held() {
+        let held = self.held();
+        let free = if held {
             usize::from(
                 self.pending.is_empty() && self.held_sample_at.elapsed() >= HELD_SAMPLE_STEP,
             )
@@ -2926,25 +3468,33 @@ impl Lod {
         if free == 0 {
             return;
         }
-        let now = std::time::Instant::now();
-        if self.held() {
-            self.held_sample_at = now;
-        }
-        // A tile whose sampling failed waits out `RETRY`; once it has, the
-        // queue is rebuilt so the tile is asked again.
-        let retrying = self.retry.len();
-        self.retry.retain(|_, at| *at > now);
-        if self.retry.len() != retrying {
-            self.wanted_stale = true;
+        if held || !self.retry.is_empty() {
+            let now = std::time::Instant::now();
+            if held {
+                self.held_sample_at = now;
+            }
+            // A tile whose sampling failed waits out `RETRY`; once it has, the
+            // queue is rebuilt so the tile is asked again.
+            if !self.retry.is_empty() {
+                let retrying = self.retry.len();
+                self.retry.retain(|_, at| *at > now);
+                if self.retry.len() != retrying {
+                    self.wanted_stale = true;
+                }
+            }
         }
         // The queue is rebuilt when the view moves a chunk, not scanned and
         // sorted on every frame.
-        let view = [camera[0].div_euclid(16), camera[1].div_euclid(16)];
+        let view = [camera[0] >> 4, camera[1] >> 4];
         if self.wanted_stale || self.wanted_at != Some(view) {
             self.rebuild_wanted(camera);
             self.wanted_at = Some(view);
             self.wanted_stale = false;
         }
+        if self.wanted.is_empty() {
+            return;
+        }
+        let has_retry = !self.retry.is_empty();
         let mut issued = 0;
         let mut jobs = self.shared.jobs.lock().unwrap();
         while issued < free {
@@ -2961,7 +3511,7 @@ impl Lod {
                 || self.sampled(key)
                 || (self.plan.split.contains(&key) && wanted.class != BACKDROP)
                 || !self.plan.nodes.contains(&key)
-                || self.retry.contains_key(&key)
+                || (has_retry && self.retry.contains_key(&key))
             {
                 continue;
             }
@@ -2981,18 +3531,24 @@ impl Lod {
     fn rebuild_wanted(&mut self, camera: [i32; 2]) {
         self.wanted.clear();
         // A failed tile waits out its retry delay (`retry`) before it is asked again.
-        let retry = &self.retry;
-        self.wanted.extend(
-            wanted_tiles(&self.plan, &self.ready, &self.stale, camera)
-                .filter(|w| {
-                    !retry.contains_key(&TileKey {
-                        x: w.x,
-                        z: w.z,
-                        level: w.level,
+        if self.retry.is_empty() {
+            self.wanted.extend(
+                wanted_tiles(&self.plan, &self.ready, &self.stale, camera).map(std::cmp::Reverse),
+            );
+        } else {
+            let retry = &self.retry;
+            self.wanted.extend(
+                wanted_tiles(&self.plan, &self.ready, &self.stale, camera)
+                    .filter(|w| {
+                        !retry.contains_key(&TileKey {
+                            x: w.x,
+                            z: w.z,
+                            level: w.level,
+                        })
                     })
-                })
-                .map(std::cmp::Reverse),
-        );
+                    .map(std::cmp::Reverse),
+            );
+        }
     }
 
     #[cfg(test)]
@@ -3029,50 +3585,55 @@ impl Lod {
 impl Snapshot {
     /// Actual visited columns at this cell, when a saved/observed chunk has
     /// them. Sampled stand-ins are coarser.
+    #[inline]
     fn visited_source(&self, wx: i32, wz: i32, width: i32) -> Option<ColumnSource> {
-        let key = (wx.div_euclid(16), wz.div_euclid(16));
+        if width > 16 {
+            return None;
+        }
         if width == 1 {
+            if self.saved.is_empty() {
+                return None;
+            }
+            let key = (wx >> 4, wz >> 4);
             self.saved.get(&key).map(|columns| {
-                ColumnSource::Saved(
-                    columns.clone(),
-                    (wz.rem_euclid(16) * 16 + wx.rem_euclid(16)) as u16,
-                )
-            })
-        } else if width <= 16 {
-            self.reduced.get(&key).map(|columns| {
-                ColumnSource::Reduced(
-                    columns.clone(),
-                    width as u8,
-                    wx.rem_euclid(16) as u16,
-                    wz.rem_euclid(16) as u16,
-                )
+                ColumnSource::Saved(columns.clone(), (((wz & 15) << 4) | (wx & 15)) as u16)
             })
         } else {
-            None
+            if self.reduced.is_empty() {
+                return None;
+            }
+            let key = (wx >> 4, wz >> 4);
+            self.reduced.get(&key).map(|columns| {
+                ColumnSource::Reduced(columns.clone(), width as u8, (wx & 15) as u16, (wz & 15) as u16)
+            })
         }
     }
     fn neighbor_source(&self, wx: i32, wz: i32) -> Option<(ColumnSource, i32)> {
+        if self.samples.is_empty() {
+            return None;
+        }
         for level in 0..=MAX_LEVEL {
-            let size = 16 << level;
+            let shift = 4 + level;
             let key = TileKey {
-                x: wx.div_euclid(size),
-                z: wz.div_euclid(size),
+                x: wx >> shift,
+                z: wz >> shift,
                 level,
             };
             // `samples` holds exactly the active tiles.
             let Some(columns) = self.samples.get(&key) else {
                 continue;
             };
-            let stride = 1 << level;
-            let [ox, _, oz] = key.origin();
-            let x = (wx - ox) / stride;
-            let z = (wz - oz) / stride;
-            let (sx, sz) = (ox + x * stride, oz + z * stride);
-            if let Some(column) = self.visited_source(sx, sz, stride) {
-                return Some((column, stride));
+            let stride = 1i32 << level;
+            let x = (wx >> level) & 15;
+            let z = (wz >> level) & 15;
+            if stride <= 16 {
+                let mask = !(stride - 1);
+                if let Some(column) = self.visited_source(wx & mask, wz & mask, stride) {
+                    return Some((column, stride));
+                }
             }
             return Some((
-                ColumnSource::Tile(columns.clone(), (z * CELLS as i32 + x) as u16),
+                ColumnSource::Tile(columns.clone(), ((z << 4) | x) as u16),
                 stride,
             ));
         }
@@ -3085,10 +3646,10 @@ impl Snapshot {
     fn planned_leaf(&self, wx: i32, wz: i32) -> bool {
         (0..=MAX_LEVEL)
             .map(|level| {
-                let size = 16 << level;
+                let shift = 4 + level;
                 TileKey {
-                    x: wx.div_euclid(size),
-                    z: wz.div_euclid(size),
+                    x: wx >> shift,
+                    z: wz >> shift,
                     level,
                 }
             })
@@ -3096,27 +3657,57 @@ impl Snapshot {
             .is_some_and(|key| !self.split.contains(&key))
     }
     fn mesh_input(&self, key: TileKey, finer: Vec<TileKey>) -> MeshInput {
-        let stride = key.size() / CELLS as i32;
+        let size = key.size();
+        let stride = 1i32 << key.level;
         let [ox, _, oz] = key.origin();
         let base = self
             .samples
             .get(&key)
             .cloned()
-            .unwrap_or_else(|| Arc::new(vec![Column::default(); CELLS * CELLS]));
-        let overrides = std::array::from_fn(|index| {
-            let x = index % CELLS;
-            let z = index / CELLS;
-            self.visited_source(ox + x as i32 * stride, oz + z as i32 * stride, stride)
-        });
+            .unwrap_or_else(Lod::empty_tile);
+        let overrides = if stride > 16 {
+            [const { None }; CELLS * CELLS]
+        } else if stride == 1 {
+            if let Some(columns) = self.saved.get(&(key.x, key.z)) {
+                std::array::from_fn(|index| Some(ColumnSource::Saved(columns.clone(), index as u16)))
+            } else {
+                [const { None }; CELLS * CELLS]
+            }
+        } else if self.reduced.is_empty() {
+            [const { None }; CELLS * CELLS]
+        } else {
+            let mut last_chunk: Option<((i32, i32), Option<&Arc<ReducedColumns>>)> = None;
+            std::array::from_fn(|index| {
+                let wx = ox + ((index & 15) as i32) * stride;
+                let wz = oz + ((index >> 4) as i32) * stride;
+                let ck = (wx >> 4, wz >> 4);
+                let entry = match last_chunk {
+                    Some((k, v)) if k == ck => v,
+                    _ => {
+                        let v = self.reduced.get(&ck);
+                        last_chunk = Some((ck, v));
+                        v
+                    }
+                };
+                entry.map(|columns| {
+                    ColumnSource::Reduced(
+                        columns.clone(),
+                        stride as u8,
+                        (wx & 15) as u16,
+                        (wz & 15) as u16,
+                    )
+                })
+            })
+        };
         let neighbors = std::array::from_fn(|direction| {
-            let mut edge = Vec::new();
+            let mut edge = Vec::with_capacity(CELLS);
             let mut offset = 0;
-            while offset < key.size() {
+            while offset < size {
                 let (wx, wz) = match direction {
                     0 => (ox - 1, oz + offset),
-                    1 => (ox + key.size(), oz + offset),
+                    1 => (ox + size, oz + offset),
                     2 => (ox + offset, oz - 1),
-                    _ => (ox + offset, oz + key.size()),
+                    _ => (ox + offset, oz + size),
                 };
                 // Nothing drawn across the edge: still to come when planned,
                 // so no wall is drawn against it; empty past the plan.
@@ -3125,8 +3716,8 @@ impl Snapshot {
                     None => (ColumnSource::Empty, stride, self.planned_leaf(wx, wz)),
                 };
                 let coordinate = if direction < 2 { wz } else { wx };
-                let width = (neighbor_stride - coordinate.rem_euclid(neighbor_stride))
-                    .min(key.size() - offset);
+                let width = (neighbor_stride - (coordinate & (neighbor_stride - 1)))
+                    .min(size - offset);
                 edge.push(EdgeSource {
                     start: offset,
                     end: offset + width,

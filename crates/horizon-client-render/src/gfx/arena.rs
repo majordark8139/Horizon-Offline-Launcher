@@ -26,15 +26,42 @@ impl FreeList {
         Self(BTreeMap::from([(0, capacity)]))
     }
     /// First fit.
+    #[cfg(test)]
     fn take(&mut self, len: u64) -> Option<u64> {
-        let (&start, &free) = self.0.iter().find(|(_, l)| **l >= len)?;
+        let mut hint = u64::MAX;
+        self.take_with_hint(len, &mut hint)
+    }
+    /// First fit using a sound upper bound (`max_free_hint`) on the largest
+    /// contiguous free range so full or fragmented pages reject in O(1).
+    fn take_with_hint(&mut self, len: u64, max_free_hint: &mut u64) -> Option<u64> {
+        if len > *max_free_hint {
+            return None;
+        }
+        let mut max_seen = 0u64;
+        let mut found = None;
+        for (&start, &free) in &self.0 {
+            if free >= len {
+                found = Some((start, free));
+                break;
+            }
+            if free > max_seen {
+                max_seen = free;
+            }
+        }
+        let Some((start, free)) = found else {
+            *max_free_hint = max_seen;
+            return None;
+        };
         self.0.remove(&start);
         if free > len {
             self.0.insert(start + len, free - len);
+        } else if self.0.is_empty() {
+            *max_free_hint = 0;
         }
         Some(start)
     }
-    fn give(&mut self, start: u64, len: u64) {
+    /// Returns the length of the resulting coalesced free range.
+    fn give(&mut self, start: u64, len: u64) -> u64 {
         let (mut start, mut len) = (start, len);
         if let Some((&prev, &prev_len)) = self.0.range(..start).next_back()
             && prev + prev_len == start
@@ -47,20 +74,26 @@ impl FreeList {
             len += next_len;
         }
         self.0.insert(start, len);
+        len
     }
     /// `give` for many ranges: one merge of the sorted ranges into the list,
     /// where giving them one by one costs a few tree lookups each.
-    fn give_all(&mut self, mut ranges: Vec<(u64, u64)>) {
+    /// Returns `(max_len, exact)` where `exact` is true when `max_len` is the
+    /// exact maximum across the whole free list.
+    fn give_all(&mut self, mut ranges: Vec<(u64, u64)>) -> (u64, bool) {
         if ranges.len() < 64 {
+            let mut max_merged = 0u64;
             for (start, len) in ranges {
-                self.give(start, len);
+                max_merged = max_merged.max(self.give(start, len));
             }
-            return;
+            return (max_merged, false);
         }
         ranges.sort_unstable();
+        let existing_len = self.0.len();
         let mut free = std::mem::take(&mut self.0).into_iter().peekable();
         let mut given = ranges.into_iter().peekable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(existing_len + given.len());
+        let mut max_len = 0u64;
         loop {
             let next = match (free.peek(), given.peek()) {
                 (Some(a), Some(b)) if a.0 <= b.0 => free.next(),
@@ -70,12 +103,23 @@ impl FreeList {
             };
             let (start, len) = next.expect("peeked");
             match merged.last_mut() {
-                Some(last) if last.0 + last.1 == start => last.1 += len,
-                _ => merged.push((start, len)),
+                Some(last) if last.0 + last.1 == start => {
+                    last.1 += len;
+                    if last.1 > max_len {
+                        max_len = last.1;
+                    }
+                }
+                _ => {
+                    if len > max_len {
+                        max_len = len;
+                    }
+                    merged.push((start, len));
+                }
             }
         }
         // Sorted: the tree is built in one pass.
         self.0 = merged.into_iter().collect();
+        (max_len, true)
     }
 }
 
@@ -85,21 +129,59 @@ struct Page {
     /// Capacity in vertices.
     capacity: u64,
     free: FreeList,
+    /// Cached sum of `free.0.values()` for O(1) usage/compaction checks.
+    free_vertices: u64,
+    /// Sound upper bound on the largest contiguous range in `free`.
+    max_free_hint: u64,
     /// The buffer went to system memory (`Arena::create`'s fallback): meshes
     /// are never moved into it, and it is the first to empty.
     host: bool,
 }
 
 impl Page {
+    fn new(buffer: wgpu::Buffer, capacity: u64, host: bool) -> Self {
+        Self {
+            buffer,
+            capacity,
+            free: FreeList::new(capacity),
+            free_vertices: capacity,
+            max_free_hint: capacity,
+            host,
+        }
+    }
     /// Vertices in the page's free ranges.
+    #[inline]
     fn free_vertices(&self) -> u64 {
-        self.free.0.values().sum()
+        self.free_vertices
+    }
+    #[inline]
+    fn take(&mut self, len: u64) -> Option<u64> {
+        let start = self.free.take_with_hint(len, &mut self.max_free_hint)?;
+        self.free_vertices -= len;
+        Some(start)
+    }
+    #[inline]
+    fn give(&mut self, start: u64, len: u64) {
+        let merged = self.free.give(start, len);
+        self.free_vertices += len;
+        if merged > self.max_free_hint {
+            self.max_free_hint = merged;
+        }
+    }
+    fn give_all(&mut self, ranges: Vec<(u64, u64)>, given: u64) {
+        let (max_len, exact) = self.free.give_all(ranges);
+        self.free_vertices += given;
+        if exact {
+            self.max_free_hint = max_len;
+        } else if max_len > self.max_free_hint {
+            self.max_free_hint = max_len;
+        }
     }
 }
 
 /// An arena with this many bytes in free ranges, at least half of its pages,
 /// has a page worth emptying (`Arena::sparsest`).
-const COMPACT_MIN_FREE: u64 = 128 << 20;
+const COMPACT_MIN_FREE: u64 = 64 << 20;
 /// A page of at least this many bytes shrinks (`Arena::oversized`) when a page
 /// of its ranges in use halves it or is `PAGE_BYTES` smaller.
 const SHRINK_MIN_BYTES: u64 = 64 << 20;
@@ -244,6 +326,7 @@ impl Arena {
         })
     }
     /// The rounded length a request of `vertices` occupies.
+    #[inline]
     pub fn span(vertices: u64) -> u64 {
         vertices.max(1).next_multiple_of(GRAIN)
     }
@@ -252,21 +335,28 @@ impl Arena {
         self.pages.iter().flatten().map(|p| p.capacity).sum::<u64>() * self.stride
     }
     /// The most vertices a page holds.
+    #[inline]
     pub fn page_vertices(&self) -> u64 {
         self.page_limit
     }
     /// `page`'s buffer up to the end of its last range in use, as draws bind it:
     /// wgpu clears what a binding covers and nothing wrote yet when the frame is
     /// submitted, most of a page just made or grown.
+    #[inline]
     pub fn binding(&self, page: u32) -> wgpu::BufferSlice<'_> {
         let p = self.pages[page as usize].as_ref().expect("live arena page");
-        let end = match p.free.0.last_key_value() {
-            Some((&start, &len)) if start + len == p.capacity => start,
-            _ => p.capacity,
+        let end = if p.free_vertices == 0 {
+            p.capacity
+        } else {
+            match p.free.0.last_key_value() {
+                Some((&start, &len)) if start + len == p.capacity => start,
+                _ => p.capacity,
+            }
         };
         // A page a draw names holds a range; wgpu refuses an empty slice.
         p.buffer.slice(..end.max(GRAIN) * self.stride)
     }
+    #[inline]
     pub fn has_page(&self, page: u32) -> bool {
         self.pages.get(page as usize).is_some_and(Option::is_some)
     }
@@ -275,6 +365,7 @@ impl Arena {
         let pages = self.pages.iter().enumerate();
         pages.filter_map(|(i, p)| Some((i as u32, &p.as_ref()?.buffer)))
     }
+    #[inline]
     pub fn buffer(&self, page: u32) -> &wgpu::Buffer {
         &self.pages[page as usize]
             .as_ref()
@@ -282,10 +373,12 @@ impl Arena {
             .buffer
     }
     /// Bytes of one vertex (or index).
+    #[inline]
     pub fn stride(&self) -> u64 {
         self.stride
     }
     /// Vertices in `page`'s ranges in use (as `span` rounds them).
+    #[inline]
     pub fn used(&self, page: u32) -> u64 {
         let page = self.pages[page as usize].as_ref().expect("live arena page");
         page.capacity - page.free_vertices()
@@ -314,7 +407,7 @@ impl Arena {
             let grown = self.grown(current, len);
             if (grown - current >= len || grown == self.page_limit)
                 && self.grow(device, encoder, last, grown)
-                && let Some(start) = self.pages[last].as_mut().unwrap().free.take(len)
+                && let Some(start) = self.pages[last].as_mut().unwrap().take(len)
             {
                 return Some((last as u32, start));
             }
@@ -332,14 +425,8 @@ impl Arena {
             None if capacity > len => (self.create(device, len, true)?, len),
             None => return None,
         };
-        let mut free = FreeList::new(capacity);
-        let start = free.take(len).expect("a new page fits one section");
-        let page = Page {
-            buffer,
-            capacity,
-            free,
-            host,
-        };
+        let mut page = Page::new(buffer, capacity, host);
+        let start = page.take(len).expect("a new page fits one section");
         let index = self
             .pages
             .iter()
@@ -360,7 +447,7 @@ impl Arena {
             .iter_mut()
             .enumerate()
             .filter(|(i, _)| closing != Some(*i as u32))
-            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)))
+            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.take(len)?)))
     }
     /// `alloc_existing` for a mesh moved off the closing page: only pages in
     /// video memory, so compaction never pushes terrain into system memory.
@@ -371,7 +458,7 @@ impl Arena {
             .iter_mut()
             .enumerate()
             .filter(|(i, p)| closing != Some(*i as u32) && p.as_ref().is_some_and(|p| !p.host))
-            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)))
+            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.take(len)?)))
     }
     /// The page to empty when much of the arena is free ranges (video memory
     /// that fragmentation keeps: a page goes back only once all of it is free):
@@ -386,26 +473,28 @@ impl Arena {
         if self.closing.is_some() {
             return None;
         }
-        let pages = || {
-            self.pages
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| Some((i, p.as_ref()?)))
-        };
-        let free: u64 = pages().map(|(_, p)| p.free_vertices()).sum();
-        let capacity: u64 = pages().map(|(_, p)| p.capacity).sum();
+        let mut free = 0u64;
+        let mut capacity = 0u64;
+        let mut local_free = 0u64;
+        for p in self.pages.iter().flatten() {
+            let f = p.free_vertices();
+            free += f;
+            capacity += p.capacity;
+            if !p.host {
+                local_free += f;
+            }
+        }
         if free * self.stride < min_free || free * 2 < capacity {
             return None;
         }
-        // Moves only go to video-memory pages (`alloc_moved`).
-        let local_free: u64 = pages()
-            .filter(|(_, p)| !p.host)
-            .map(|(_, p)| p.free_vertices())
-            .sum();
-        pages()
+        self.pages
+            .iter()
+            .enumerate()
             .filter_map(|(i, p)| {
-                let used = p.capacity - p.free_vertices();
-                let own = if p.host { 0 } else { p.free_vertices() };
+                let p = p.as_ref()?;
+                let f = p.free_vertices();
+                let used = p.capacity - f;
+                let own = if p.host { 0 } else { f };
                 // The room elsewhere, less a quarter for first fit's gaps.
                 let elsewhere = (local_free - own) / 4 * 3;
                 // A page in system memory is emptied first.
@@ -448,13 +537,7 @@ impl Arena {
         let Some((buffer, host)) = self.create(device, capacity, false) else {
             return false;
         };
-        let free = FreeList::new(capacity);
-        self.pages.push(Some(Page {
-            buffer,
-            capacity,
-            free,
-            host,
-        }));
+        self.pages.push(Some(Page::new(buffer, capacity, host)));
         true
     }
     /// Stops placing vertices in `page` until `reopen`.
@@ -489,7 +572,6 @@ impl Arena {
         self.pages[page as usize]
             .as_mut()
             .expect("live arena page")
-            .free
             .give(start, len);
     }
     /// `release` for many ranges (page, start, vertices) at once.
@@ -512,8 +594,10 @@ impl Arena {
             let given: u64 = ranges.iter().map(|r| r.1).sum();
             if page.free_vertices() + given == page.capacity {
                 page.free = FreeList::new(page.capacity);
+                page.free_vertices = page.capacity;
+                page.max_free_hint = page.capacity;
             } else {
-                page.free.give_all(ranges);
+                page.give_all(ranges, given);
             }
         }
     }
@@ -547,7 +631,7 @@ impl Arena {
         old.buffer = buffer;
         old.host = host;
         old.capacity = capacity;
-        old.free.give(previous, capacity - previous);
+        old.give(previous, capacity - previous);
         true
     }
     /// Reclaim after an upload batch, so replacing a section can reuse its range. Gives back
@@ -555,10 +639,11 @@ impl Arena {
     pub fn trim(&mut self) -> Vec<wgpu::Buffer> {
         let mut released = Vec::new();
         for page in &mut self.pages {
-            if page
-                .as_ref()
-                .is_some_and(|p| p.free.0.len() == 1 && p.free.0.get(&0) == Some(&p.capacity))
-                && let Some(p) = page.take()
+            if page.as_ref().is_some_and(|p| {
+                p.free_vertices == p.capacity
+                    && p.free.0.len() == 1
+                    && p.free.0.get(&0) == Some(&p.capacity)
+            }) && let Some(p) = page.take()
             {
                 released.push(p.buffer);
             }
@@ -589,12 +674,14 @@ const GRAVE_FRAMES: usize = 4;
 /// that frame 8-14 ms of CPU (Mesa's lavapipe), when flight or a teleport emptied a page.
 pub struct Graveyard<T> {
     graves: VecDeque<Vec<T>>,
+    live: usize,
 }
 
 impl<T> Default for Graveyard<T> {
     fn default() -> Self {
         Self {
             graves: VecDeque::new(),
+            live: 0,
         }
     }
 }
@@ -602,18 +689,30 @@ impl<T> Default for Graveyard<T> {
 impl<T> Graveyard<T> {
     /// Released this frame.
     pub fn add(&mut self, items: impl IntoIterator<Item = T>) {
+        let mut iter = items.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
         if self.graves.is_empty() {
             self.graves.push_back(Vec::new());
         }
         if let Some(grave) = self.graves.back_mut() {
-            grave.extend(items);
+            let before = grave.len();
+            grave.extend(iter);
+            self.live += grave.len() - before;
         }
     }
     /// A frame went by: what was released `GRAVE_FRAMES` frames ago, to free.
     pub fn advance(&mut self) -> Vec<T> {
+        if self.live == 0 {
+            self.graves.clear();
+            return Vec::new();
+        }
         self.graves.push_back(Vec::new());
         if self.graves.len() > GRAVE_FRAMES {
-            self.graves.pop_front().unwrap_or_default()
+            let freed = self.graves.pop_front().unwrap_or_default();
+            self.live -= freed.len();
+            freed
         } else {
             Vec::new()
         }
@@ -628,7 +727,10 @@ pub fn free_later<T: Send + 'static>(items: Vec<T>) {
     }
     let _ = std::thread::Builder::new()
         .name("Buffer freeing".into())
-        .spawn(move || drop(items));
+        .spawn(move || {
+            horizon_threads::behind_server();
+            drop(items);
+        });
 }
 
 /// `create_buffer` with an out-of-memory failure returned instead of raised
@@ -1435,10 +1537,13 @@ mod tests {
         let mut shrinks = |capacity: u64, used: u64, host: bool| {
             let free = FreeList(BTreeMap::from([(used, capacity - used)]));
             let buffer = buffer.clone();
+            let free_vertices = capacity - used;
             arena.pages = vec![Some(Page {
                 buffer,
                 capacity,
                 free,
+                free_vertices,
+                max_free_hint: free_vertices,
                 host,
             })];
             arena.oversized().map(|(_, to)| to)

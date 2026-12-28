@@ -33,6 +33,7 @@ impl Colour {
         Colour::Magenta,
         Colour::Black,
     ];
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Colour::Inverted => "inverted",
@@ -69,6 +70,7 @@ impl Colour {
         )
     }
     /// Opaque ARGB; white for `Inverted` (the blend makes it the inverse).
+    #[inline]
     pub fn argb(self) -> u32 {
         match self {
             Colour::Inverted | Colour::White => 0xFFFF_FFFF,
@@ -93,11 +95,13 @@ impl Colour {
         step(&Self::ALL[1..], self, back)
     }
     /// The colour at `percent` opacity, as ARGB.
+    #[inline]
     pub fn with_opacity(self, percent: u8) -> u32 {
         self.argb() & 0x00FF_FFFF | alpha(percent) << 24
     }
 }
 /// `percent` of 255, rounded.
+#[inline]
 fn alpha(percent: u8) -> u32 {
     (u32::from(percent.min(100)) * 255 + 50) / 100
 }
@@ -144,6 +148,7 @@ impl Shape {
         Shape::Square,
         Shape::Dot,
     ];
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Shape::Cross => "cross",
@@ -190,6 +195,7 @@ impl ViewTime {
         ViewTime::Sunset,
         ViewTime::Midnight,
     ];
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             ViewTime::Morning => "morning",
@@ -207,6 +213,7 @@ impl ViewTime {
         }
     }
     /// The time of day it shows, as `/time set` takes it.
+    #[inline]
     pub fn day_time(self) -> i64 {
         match self {
             ViewTime::Morning => 1000,
@@ -231,6 +238,7 @@ pub enum ViewWeather {
 }
 impl ViewWeather {
     pub const ALL: [ViewWeather; 3] = [ViewWeather::Clear, ViewWeather::Rain, ViewWeather::Thunder];
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             ViewWeather::Clear => "clear",
@@ -246,6 +254,7 @@ impl ViewWeather {
         }
     }
     /// `Level.getRainLevel` and `getThunderLevel` as `/weather` leaves them.
+    #[inline]
     pub fn levels(self) -> (f32, f32) {
         match self {
             ViewWeather::Clear => (0.0, 0.0),
@@ -265,6 +274,7 @@ impl ViewWeather {
 }
 /// The day time this player sees with `fixed` set: the same day (the moon's phase follows the
 /// world's), at that time.
+#[inline]
 pub fn view_day_time(world: i64, fixed: Option<ViewTime>) -> i64 {
     match fixed {
         Some(t) => world.div_euclid(24000) * 24000 + t.day_time(),
@@ -316,6 +326,7 @@ impl Default for Crosshair {
 pub struct Mask(pub [u64; 64]);
 pub const MASK_CENTRE: i32 = 32;
 impl Mask {
+    #[inline]
     fn set(&mut self, x: i32, y: i32) {
         let (gx, gy) = (x + MASK_CENTRE, y + MASK_CENTRE);
         if (0..64).contains(&gx) && (0..64).contains(&gy) {
@@ -329,6 +340,7 @@ impl Mask {
             }
         }
     }
+    #[inline]
     pub fn get(&self, x: i32, y: i32) -> bool {
         let (gx, gy) = (x + MASK_CENTRE, y + MASK_CENTRE);
         (0..64).contains(&gx) && (0..64).contains(&gy) && self.0[gy as usize] >> gx & 1 == 1
@@ -483,6 +495,7 @@ impl Default for Outline {
 }
 impl Outline {
     /// The stroke's ARGB and its width as a multiple of vanilla's; none for vanilla's.
+    #[inline]
     pub fn stroke(&self) -> Option<(u32, f32)> {
         self.custom.then(|| {
             (
@@ -492,6 +505,7 @@ impl Outline {
         })
     }
     /// The fill's ARGB, when there is one.
+    #[inline]
     pub fn fill(&self) -> Option<u32> {
         self.fill
             .filter(|_| self.custom)
@@ -519,6 +533,7 @@ impl Default for Hit {
 impl Hit {
     /// The overlay texel as RGBA bytes in a little-endian u32 (WGSL's `unpack4x8unorm`), its alpha
     /// what of the entity's own colour stays (`entity.fsh` mixes by it); 0 for vanilla's texel.
+    #[inline]
     pub fn texel(&self) -> u32 {
         if !self.custom {
             return 0;
@@ -540,6 +555,7 @@ pub struct Frame {
     pub glint: u32,
 }
 impl Pvp {
+    #[inline]
     pub fn frame(&self) -> Frame {
         Frame {
             outline: self.outline.stroke(),
@@ -604,23 +620,21 @@ pub struct Hud {
 }
 impl Hud {
     /// Whether any widget is on: with none, the HUD draws nothing and reads nothing.
+    #[inline]
     pub fn any(&self) -> bool {
-        [
-            self.armour,
-            self.effects,
-            self.held,
-            self.ping,
-            self.coords,
-            self.server,
-            self.combo,
-            self.fps,
-            self.cps,
-            self.keys,
-            self.clock,
-            self.reach,
-            self.speed,
-        ]
-        .contains(&true)
+        self.armour
+            || self.effects
+            || self.held
+            || self.ping
+            || self.coords
+            || self.server
+            || self.combo
+            || self.fps
+            || self.cps
+            || self.keys
+            || self.clock
+            || self.reach
+            || self.speed
     }
 }
 impl Default for Hud {
@@ -666,6 +680,7 @@ pub const HUD_OPACITY: u8 = 47;
 pub const HUD_OPACITIES: (u8, u8) = (0, 100);
 impl Hud {
     /// The boxes' colour, ARGB.
+    #[inline]
     pub fn background_argb(&self) -> u32 {
         alpha(self.opacity) << 24
     }
@@ -721,6 +736,7 @@ pub const TOTEM_SIZES: (u8, u8) = (25, 100);
 impl Tweaks {
     /// `colour` as the glint shaders read it: `0` for vanilla's, else `0xFF` alpha over RGB in
     /// little-endian bytes (`unpack4x8unorm`'s order).
+    #[inline]
     pub fn glint_texel(&self) -> u32 {
         self.glint.map_or(0, |c| {
             let [_, r, g, b] = c.argb().to_be_bytes();
@@ -743,6 +759,7 @@ pub struct ChatOptions {
 }
 impl ChatOptions {
     /// What `chat::Chat` lays its lines out with.
+    #[inline]
     pub fn qol(&self) -> crate::chat::ChatQol {
         crate::chat::ChatQol {
             timestamps: self.timestamps,
@@ -770,12 +787,14 @@ impl Combat {
     /// Whether this client leaves out sound `name` a server sent: under Legacy with its
     /// sounds, the `entity.player.attack.*` family (strong, weak, crit, sweep, knockback,
     /// nodamage), which 1.9 brought with the attack cooldown.
+    #[inline]
     pub fn mutes_sound(&self, name: &str) -> bool {
         let name = name.strip_prefix("minecraft:").unwrap_or(name);
         self.legacy && self.sounds && name.starts_with("entity.player.attack.")
     }
     /// Whether this client leaves out particles of `ty` a server sent: under Legacy, the
     /// sweep and the damage hearts, which 1.9 brought (1.8.9's hits show crits only).
+    #[inline]
     pub fn hides_particle(&self, ty: crate::particles::ParticleType) -> bool {
         use crate::particles::ParticleType as T;
         self.legacy && matches!(ty, T::SweepAttack | T::DamageIndicator)
@@ -1415,10 +1434,19 @@ impl Opt {
         let corner = |c: Corner| step(&Corner::ALL, c, back);
         // Off, then every solid colour.
         let solid_or_off = |v: Option<Colour>| {
-            let all = [None]
-                .into_iter()
-                .chain(Colour::ALL[1..].iter().copied().map(Some));
-            step(&all.collect::<Vec<_>>(), v, back)
+            let all = [
+                None,
+                Some(Colour::ALL[1]),
+                Some(Colour::ALL[2]),
+                Some(Colour::ALL[3]),
+                Some(Colour::ALL[4]),
+                Some(Colour::ALL[5]),
+                Some(Colour::ALL[6]),
+                Some(Colour::ALL[7]),
+                Some(Colour::ALL[8]),
+                Some(Colour::ALL[9]),
+            ];
+            step(&all, v, back)
         };
         match self {
             Opt::Crosshair => c.custom = !c.custom,
@@ -1433,9 +1461,19 @@ impl Opt {
             Opt::CrosshairDot => c.dot = !c.dot,
             Opt::CrosshairHover => {
                 // Off, then every colour.
-                let all: Vec<Option<Colour>> = std::iter::once(None)
-                    .chain(Colour::ALL.into_iter().map(Some))
-                    .collect();
+                let all = [
+                    None,
+                    Some(Colour::ALL[0]),
+                    Some(Colour::ALL[1]),
+                    Some(Colour::ALL[2]),
+                    Some(Colour::ALL[3]),
+                    Some(Colour::ALL[4]),
+                    Some(Colour::ALL[5]),
+                    Some(Colour::ALL[6]),
+                    Some(Colour::ALL[7]),
+                    Some(Colour::ALL[8]),
+                    Some(Colour::ALL[9]),
+                ];
                 c.hover = step(&all, c.hover, back);
             }
             Opt::Outline => o.custom = !o.custom,
@@ -1489,9 +1527,13 @@ impl Opt {
             Opt::ClearWater => t.clear_water = !t.clear_water,
             Opt::ClearLava => t.clear_lava = !t.clear_lava,
             Opt::ViewTime => {
-                let all: Vec<_> = std::iter::once(None)
-                    .chain(ViewTime::ALL.map(Some))
-                    .collect();
+                let all = [
+                    None,
+                    Some(ViewTime::ALL[0]),
+                    Some(ViewTime::ALL[1]),
+                    Some(ViewTime::ALL[2]),
+                    Some(ViewTime::ALL[3]),
+                ];
                 t.time = step(&all, t.time, back);
             }
             Opt::ChatTimestamps => p.chat.timestamps = !p.chat.timestamps,
@@ -1503,9 +1545,12 @@ impl Opt {
             Opt::CombatSounds => p.combat.sounds = !p.combat.sounds,
             Opt::CombatRules => p.combat.rules = !p.combat.rules,
             Opt::ViewWeather => {
-                let all: Vec<_> = std::iter::once(None)
-                    .chain(ViewWeather::ALL.map(Some))
-                    .collect();
+                let all = [
+                    None,
+                    Some(ViewWeather::ALL[0]),
+                    Some(ViewWeather::ALL[1]),
+                    Some(ViewWeather::ALL[2]),
+                ];
                 t.weather = step(&all, t.weather, back);
             }
         }

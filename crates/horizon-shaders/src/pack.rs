@@ -2,6 +2,8 @@
 //! the root (licences, readmes, decoy folders) is ignored (spec 1.1). Every path a pack uses is
 //! relative to that `shaders` folder, written with `/`.
 
+use horizon_core::fast_hash::FxHashMap;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -31,7 +33,7 @@ enum Files {
     /// The archive and its entries under `shaders/`, by their path inside that folder.
     Zip {
         archive: ZipArchive<Cursor<Arc<[u8]>>>,
-        entries: BTreeMap<String, usize>,
+        entries: FxHashMap<String, usize>,
     },
 }
 
@@ -96,14 +98,17 @@ impl Pack {
     fn zip_files(bytes: Vec<u8>) -> Result<Files, PackError> {
         let archive = ZipArchive::new(Cursor::new(Arc::from(bytes)))
             .map_err(|e| PackError::Zip(e.to_string()))?;
-        let mut entries = BTreeMap::new();
+        let mut entries = FxHashMap::default();
         for i in 0..archive.len() {
             let Some(name) = archive.name_for_index(i) else {
                 continue;
             };
-            let name = name
-                .map_err(|e| PackError::Zip(e.to_string()))?
-                .replace('\\', "/");
+            let raw = name.map_err(|e| PackError::Zip(e.to_string()))?;
+            let name: Cow<'_, str> = if raw.contains('\\') {
+                Cow::Owned(raw.replace('\\', "/"))
+            } else {
+                Cow::Borrowed(raw)
+            };
             if let Some(inner) = name.strip_prefix(ROOT).and_then(|n| n.strip_prefix('/'))
                 && !inner.is_empty()
                 && !inner.ends_with('/')
@@ -130,6 +135,7 @@ impl Pack {
     }
 
     /// The folder or file name the pack was opened from (`BSL.zip`).
+    #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -145,13 +151,13 @@ impl Pack {
     /// nothing is allocated from the declared size, and the inflated bytes stop one past `cap`, so
     /// a deflate bomb in a downloaded pack (1.5 GiB of spaces zip to 1.5 MiB) can't abort the game.
     fn read_capped(&self, path: &str, cap: u64) -> Option<Vec<u8>> {
-        let path = normalize(path)?;
+        let path = normalize_cow(path)?;
         match &self.files {
-            Files::Folder(root) => fs::read(root.join(&path)).ok(),
+            Files::Folder(root) => fs::read(root.join(path.as_ref())).ok(),
             Files::Zip { archive, entries } => {
                 // A clone shares the bytes and the central directory; reading needs `&mut`.
                 let mut archive = archive.clone();
-                let mut entry = archive.by_index(*entries.get(&path)?).ok()?;
+                let mut entry = archive.by_index(*entries.get(path.as_ref())?).ok()?;
                 if entry.size() > cap {
                     return None;
                 }
@@ -166,34 +172,45 @@ impl Pack {
     /// the chosen option values in its sources.
     pub fn read_text(&self, path: &str) -> Option<String> {
         let bytes = self.read(path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let source = !path.ends_with(".properties") && !path.ends_with(".lang");
-        Some(if source && !self.chosen.is_empty() {
-            crate::options::apply(text, &self.chosen)
-        } else {
-            text.to_owned()
+        if source && !self.chosen.is_empty() {
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            return Some(crate::options::apply(text, &self.chosen));
+        }
+        Some(match String::from_utf8(bytes) {
+            Ok(mut text) => {
+                if let Some(rest) = text.strip_prefix('\u{feff}') {
+                    let len = rest.len();
+                    text.drain(..text.len() - len);
+                }
+                text
+            }
+            Err(err) => {
+                let text = String::from_utf8_lossy(err.as_bytes());
+                text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned()
+            }
         })
     }
 
     pub fn exists(&self, path: &str) -> bool {
-        let Some(path) = normalize(path) else {
+        let Some(path) = normalize_cow(path) else {
             return false;
         };
         match &self.files {
-            Files::Folder(root) => root.join(path).is_file(),
-            Files::Zip { entries, .. } => entries.contains_key(&path),
+            Files::Folder(root) => root.join(path.as_ref()).is_file(),
+            Files::Zip { entries, .. } => entries.contains_key(path.as_ref()),
         }
     }
 
     /// The names of the files directly inside a folder of the pack (`""` for `shaders` itself),
     /// sorted.
     pub fn list(&self, dir: &str) -> Vec<String> {
-        let Some(dir) = normalize(dir) else {
+        let Some(dir) = normalize_cow(dir) else {
             return Vec::new();
         };
         let mut names: Vec<String> = match &self.files {
-            Files::Folder(root) => fs::read_dir(root.join(&dir))
+            Files::Folder(root) => fs::read_dir(root.join(dir.as_ref()))
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -253,7 +270,18 @@ impl Pack {
 }
 
 /// `a/./b/../c` → `a/c`; `None` for a path that climbs out of `shaders`.
-pub(crate) fn normalize(path: &str) -> Option<String> {
+fn normalize_cow(path: &str) -> Option<Cow<'_, str>> {
+    if !path.is_empty()
+        && !path.contains('\\')
+        && !path.contains("..")
+        && !path.contains("//")
+        && !path.contains("/.")
+        && !path.starts_with('/')
+        && !path.starts_with('.')
+        && !path.ends_with('/')
+    {
+        return Some(Cow::Borrowed(path));
+    }
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split(['/', '\\']) {
         match part {
@@ -264,7 +292,11 @@ pub(crate) fn normalize(path: &str) -> Option<String> {
             _ => parts.push(part),
         }
     }
-    Some(parts.join("/"))
+    Some(Cow::Owned(parts.join("/")))
+}
+
+pub(crate) fn normalize(path: &str) -> Option<String> {
+    normalize_cow(path).map(Cow::into_owned)
 }
 
 #[cfg(test)]

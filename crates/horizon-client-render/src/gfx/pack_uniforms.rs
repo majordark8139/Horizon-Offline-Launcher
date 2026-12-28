@@ -125,6 +125,7 @@ impl FrameTiming {
 /// (`EnvironmentAttributes.CLOUD_HEIGHT`, 192.33 where the dimension doesn't set it), whether or
 /// not it has clouds. ShaderDoc says NaN for a dimension without clouds, but Iris 1.11.7 reads
 /// 192.33 in the Nether and the End, in every program kind our probe packs read it from.
+#[inline]
 pub fn cloud_height(sky: &crate::environment::Sky) -> f32 {
     sky.cloud_height
 }
@@ -166,11 +167,13 @@ pub enum Value {
 }
 
 impl Value {
+    #[inline]
     fn f(v: &[f32]) -> Self {
         let mut a = [0.0; 16];
         a[..v.len()].copy_from_slice(v);
         Value::F(a)
     }
+    #[inline]
     fn i(v: &[i32]) -> Self {
         let mut a = [0; 3];
         a[..v.len()].copy_from_slice(v);
@@ -204,42 +207,65 @@ impl Value {
 
     /// Writes the value as the type the pack declared, at `offset` of a std140 block.
     pub fn write(&self, ty: &str, out: &mut [u8], offset: usize) {
-        let ints = matches!(ty, "int" | "bool" | "uint") || ty.starts_with(['i', 'u']);
-        let (floats, integers): ([f32; 16], [i32; 16]) = match *self {
-            Value::F(f) => (f, f.map(|v| v as i32)),
-            Value::I(i) => {
-                let mut f = [0.0; 16];
-                let mut v = [0; 16];
-                for k in 0..3 {
-                    f[k] = i[k] as f32;
-                    v[k] = i[k];
+        if ty == "mat3" {
+            // std140: three columns, each padded to a vec4, from the mat4's upper left.
+            let floats = match *self {
+                Value::F(ref f) => f,
+                Value::I(i) => {
+                    let mut cols = [[0.0f32; 3]; 3];
+                    cols[0] = [i[0] as f32, i[1] as f32, i[2] as f32];
+                    for (c, column) in cols.iter().enumerate() {
+                        put(out, offset + c * 16, bytemuck::cast_slice(column));
+                    }
+                    return;
                 }
-                (f, v)
+            };
+            for c in 0..3 {
+                let column: [f32; 3] = [floats[c * 4], floats[c * 4 + 1], floats[c * 4 + 2]];
+                put(out, offset + c * 16, bytemuck::cast_slice(&column));
             }
-        };
-        let count = match ty {
-            "mat4" => 16,
-            "mat3" => {
-                // std140: three columns, each padded to a vec4, from the mat4's upper left.
-                for c in 0..3 {
-                    let column: [f32; 3] = std::array::from_fn(|r| floats[c * 4 + r]);
-                    put(out, offset + c * 16, bytemuck::cast_slice(&column));
-                }
-                return;
-            }
-            t => match t.as_bytes().last() {
-                Some(n @ b'2'..=b'4') if t.contains("vec") => (n - b'0') as usize,
-                _ => 1,
-            },
-        };
-        if ints {
-            put(out, offset, bytemuck::cast_slice(&integers[..count]));
+            return;
+        }
+        let count = if ty == "mat4" {
+            16
         } else {
-            put(out, offset, bytemuck::cast_slice(&floats[..count]));
+            match ty.as_bytes().last() {
+                Some(n @ b'2'..=b'4') if ty.contains("vec") => (n - b'0') as usize,
+                _ => 1,
+            }
+        };
+        let ints = ty == "bool" || ty.starts_with(['i', 'u']);
+        if ints {
+            let mut buf = [0i32; 16];
+            match *self {
+                Value::F(ref f) => {
+                    for k in 0..count {
+                        buf[k] = f[k] as i32;
+                    }
+                }
+                Value::I(i) => {
+                    let n = count.min(3);
+                    buf[..n].copy_from_slice(&i[..n]);
+                }
+            }
+            put(out, offset, bytemuck::cast_slice(&buf[..count]));
+        } else {
+            match *self {
+                Value::F(ref f) => put(out, offset, bytemuck::cast_slice(&f[..count])),
+                Value::I(i) => {
+                    let mut buf = [0.0f32; 16];
+                    let n = count.min(3);
+                    for k in 0..n {
+                        buf[k] = i[k] as f32;
+                    }
+                    put(out, offset, bytemuck::cast_slice(&buf[..count]));
+                }
+            }
         }
     }
 }
 
+#[inline]
 fn put(out: &mut [u8], offset: usize, bytes: &[u8]) {
     if let Some(dst) = out.get_mut(offset..offset + bytes.len()) {
         dst.copy_from_slice(bytes);
@@ -763,11 +789,9 @@ impl FrameUniforms {
         // The player's, not the camera's: in a third-person view the camera is behind (or in
         // front of, turned around) the eye the pack lights from.
         let [yaw, pitch] = frame.eye_rotation.map(f32::to_radians);
-        let look = Vec3::new(
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        );
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        let look = Vec3::new(-sy * cp, -sp, cy * cp);
 
         let to_view = |v: Vec3| view.transform_vector3(v);
         let sun_angle = day_fraction(frame.sky.sun_angle);
@@ -952,16 +976,26 @@ impl FrameUniforms {
     /// Its density is `fogDensity`'s (0): Iris 1.11.7 gave `gl_Fog.density` 0, not 1, in every
     /// program kind our probe pack read it in (gbuffers_terrain and deferred, in a cave and in
     /// the Nether), where `fogDensity` read 0 too.
+    #[inline]
     pub fn fog(&self) -> [Vec4; 2] {
-        let get = |name| match index(name).and_then(|i| self.values.get(i)) {
+        static IDS: std::sync::LazyLock<[Option<usize>; 4]> = std::sync::LazyLock::new(|| {
+            [
+                index("fogColor"),
+                index("fogStart"),
+                index("fogEnd"),
+                index("fogDensity"),
+            ]
+        });
+        let [i_color, i_start, i_end, i_density] = *IDS;
+        let get = |idx: Option<usize>| match idx.and_then(|i| self.values.get(i)) {
             Some(Value::F(f)) => *f,
             _ => [0.0; 16],
         };
-        let (color, start, end) = (get("fogColor"), get("fogStart")[0], get("fogEnd")[0]);
+        let (color, start, end) = (get(i_color), get(i_start)[0], get(i_end)[0]);
         [
             Vec4::new(color[0], color[1], color[2], 1.0),
             Vec4::new(
-                get("fogDensity")[0],
+                get(i_density)[0],
                 start,
                 end,
                 1.0 / (end - start).max(1e-3),
@@ -987,7 +1021,9 @@ impl FrameUniforms {
                 Value::I(i) => horizon_shaders::Val::vector(&i.map(f64::from)[..n.min(3)]),
             })
         };
-        let dt = match index("frameTime").and_then(|i| values.get(i)) {
+        static FRAME_TIME: std::sync::LazyLock<Option<usize>> =
+            std::sync::LazyLock::new(|| index("frameTime"));
+        let dt = match FRAME_TIME.and_then(|i| values.get(i)) {
             Some(Value::F(f)) => f64::from(f[0]),
             _ => 0.0,
         };
@@ -1072,13 +1108,24 @@ pub fn zero(name: &str) -> Option<horizon_shaders::Val> {
 }
 
 /// The position of `name` in [`NAMES`].
+#[inline]
 pub fn index(name: &str) -> Option<usize> {
-    NAMES.iter().position(|n| *n == name)
+    static INDEX: std::sync::LazyLock<crate::fast_hash::FxHashMap<&'static str, usize>> =
+        std::sync::LazyLock::new(|| {
+            let mut map =
+                crate::fast_hash::FxHashMap::with_capacity_and_hasher(NAMES.len(), Default::default());
+            for (i, &n) in NAMES.iter().enumerate() {
+                map.entry(n).or_insert(i);
+            }
+            map
+        });
+    INDEX.get(name).copied()
 }
 
 /// The position in [`NAMES`] of the value a program reads as `name`; `geometry`: the program
 /// draws the game's geometry (gbuffers, shadow), which reads its own fog mode and shape and no
 /// centre depth.
+#[inline]
 pub fn index_in(name: &str, geometry: bool) -> Option<usize> {
     match name {
         "fogMode" if geometry => index(GBUFFERS_FOG_MODE),

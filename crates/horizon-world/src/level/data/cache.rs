@@ -158,7 +158,7 @@ fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
     hasher.update(sources_digest(root)?);
     // The registry argument may be modified independently of facts.json.
     hasher.update((registry.len() as u64).to_le_bytes());
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = horizon_core::fast_hash::FxHashSet::default();
     for index in 0..registry.len() {
         let state = registry
             .state(BlockStateId(index as u32))
@@ -238,6 +238,7 @@ fn paths_digest(root: &Path, paths: &[PathBuf]) -> io::Result<[u8; 32]> {
     Ok(digest)
 }
 
+#[inline]
 fn hash_str(hasher: &mut Sha256, text: &str) {
     hasher.update((text.len() as u64).to_le_bytes());
     hasher.update(text.as_bytes());

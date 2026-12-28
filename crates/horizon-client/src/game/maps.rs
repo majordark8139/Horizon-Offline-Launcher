@@ -84,8 +84,9 @@ pub(super) struct MapBanner {
 }
 impl MapBanner {
     /// `MapBanner.getDecoration`: the marker of the banner's colour.
+    #[inline]
     fn sprite(&self) -> &'static str {
-        decoration_sprite(&format!("banner_{}", self.color)).unwrap_or(BANNER_WHITE)
+        banner_sprite(&self.color).unwrap_or(BANNER_WHITE)
     }
     /// `MapBanner.CODEC`.
     fn to_nbt(&self) -> Tag {
@@ -101,7 +102,7 @@ impl MapBanner {
     fn from_nbt(tag: &Tag) -> Option<Self> {
         // DyeColor.CODEC is read leniently: white when missing or unknown.
         let color = horizon_client::save::text(tag.get("color"))
-            .filter(|c| decoration_sprite(&format!("banner_{c}")).is_some())
+            .filter(|c| banner_sprite(c).is_some())
             .unwrap_or_else(|| "white".to_owned());
         Some(Self {
             pos: block_pos(tag.get("pos"))?,
@@ -161,6 +162,7 @@ struct Framed {
 }
 /// `Direction.get2DDataValue` of a 3D data value: south 0, west 1, north 2,
 /// east 3, and -1 for up and down.
+#[inline]
 fn direction_2d(facing: u8) -> i32 {
     match facing {
         3 => 0,
@@ -665,15 +667,27 @@ impl MapData {
             texture_dirty: true,
         };
         // The constructor adds each marker without a level: no Nether spin.
-        for b in map.banners.clone() {
+        let banners = std::mem::take(&mut map.banners);
+        for b in &banners {
             let (x, z) = (f64::from(b.pos[0]), f64::from(b.pos[2]));
-            map.add_decoration(b.sprite(), None, Key::Banner(b.pos), x, z, 180.0, b.name);
+            map.add_decoration(
+                b.sprite(),
+                None,
+                Key::Banner(b.pos),
+                x,
+                z,
+                180.0,
+                b.name.clone(),
+            );
         }
-        for f in map.frames.clone() {
+        map.banners = banners;
+        let frames = std::mem::take(&mut map.frames);
+        for &f in &frames {
             let (x, z) = (f64::from(f.pos[0]), f64::from(f.pos[2]));
             let rotation = f64::from(f.rotation);
             map.add_decoration(FRAME, None, Key::Frame(f.entity_id), x, z, rotation, None);
         }
+        map.frames = frames;
         Some(map)
     }
 }
@@ -696,6 +710,7 @@ impl Default for Maps {
     }
 }
 /// `MapColor.getColorFromPackedId` as RGBA bytes (NONE is transparent).
+#[inline]
 fn packed_rgba(packed: u8) -> [u8; 4] {
     let id = usize::from(packed >> 2);
     if id == 0 || id >= MAP_COLORS.len() {
@@ -708,6 +723,7 @@ fn packed_rgba(packed: u8) -> [u8; 4] {
 }
 /// `get(DataComponents.MAP_ID)`: the map id any stack carries. Filled maps
 /// (explorer maps included) carry one; a command can give it to any item.
+#[inline]
 pub(super) fn map_id(stack: &ItemStack) -> Option<i32> {
     stack.data().and_then(|d| d.map_id)
 }
@@ -757,10 +773,12 @@ const DECORATION_TYPES: [(&str, &str); 40] = [
 /// `MapDecorationType.showOnItemFrame` is false for the player arrows and the two markers.
 /// `MapRenderer.render`'s pose for decoration `d` in map pixels (0..128,
 /// y down) at depth `z`: its quad is (-1, -1) to (1, 1) under it.
+#[inline]
 pub(super) fn decoration_pose(d: &Decoration, z: f32) -> glam::Mat4 {
     decoration_pose_at(d.x, d.y, d.rot, z)
 }
 /// [`decoration_pose`] for a decoration at `x`, `y` (half map pixels) turned `rot`.
+#[inline]
 pub(super) fn decoration_pose_at(x: i8, y: i8, rot: u8, z: f32) -> glam::Mat4 {
     glam::Mat4::from_translation(glam::Vec3::new(
         f32::from(x) / 2.0 + 64.0,
@@ -770,6 +788,7 @@ pub(super) fn decoration_pose_at(x: i8, y: i8, rot: u8, z: f32) -> glam::Mat4 {
         * glam::Mat4::from_scale(glam::Vec3::splat(4.0))
         * glam::Mat4::from_translation(glam::Vec3::new(-0.125, 0.125, 0.0))
 }
+#[inline]
 pub(super) fn shown_on_frame(sprite: &str) -> bool {
     !matches!(
         decoration_type(sprite),
@@ -778,6 +797,7 @@ pub(super) fn shown_on_frame(sprite: &str) -> bool {
 }
 /// `MapDecorationType.trackCount`: the players' arrows, the markers, the
 /// frames and the banners count toward a map's limit, the structures do not.
+#[inline]
 fn tracks_count(sprite: &str) -> bool {
     decoration_type(sprite).is_some_and(|t| {
         t.starts_with("banner_")
@@ -794,6 +814,7 @@ fn tracks_count(sprite: &str) -> bool {
 }
 /// The sprite of a decoration type that a `minecraft:map_decorations`
 /// entry or a server's packet names.
+#[inline]
 fn decoration_sprite(id: &str) -> Option<&'static str> {
     let name = id.strip_prefix("minecraft:").unwrap_or(id);
     DECORATION_TYPES
@@ -802,11 +823,35 @@ fn decoration_sprite(id: &str) -> Option<&'static str> {
         .map(|(_, sprite)| *sprite)
 }
 /// The type a decoration's sprite stands for, as its registry names it.
+#[inline]
 fn decoration_type(sprite: &str) -> Option<&'static str> {
     DECORATION_TYPES
         .iter()
         .find(|(_, s)| *s == sprite)
         .map(|(name, _)| *name)
+}
+/// Zero-allocation lookup for `banner_<color>` sprites.
+#[inline]
+fn banner_sprite(color: &str) -> Option<&'static str> {
+    Some(match color {
+        "white" => "map/decorations/white_banner",
+        "orange" => "map/decorations/orange_banner",
+        "magenta" => "map/decorations/magenta_banner",
+        "light_blue" => "map/decorations/light_blue_banner",
+        "yellow" => "map/decorations/yellow_banner",
+        "lime" => "map/decorations/lime_banner",
+        "pink" => "map/decorations/pink_banner",
+        "gray" => "map/decorations/gray_banner",
+        "light_gray" => "map/decorations/light_gray_banner",
+        "cyan" => "map/decorations/cyan_banner",
+        "purple" => "map/decorations/purple_banner",
+        "blue" => "map/decorations/blue_banner",
+        "brown" => "map/decorations/brown_banner",
+        "green" => "map/decorations/green_banner",
+        "red" => "map/decorations/red_banner",
+        "black" => "map/decorations/black_banner",
+        _ => return None,
+    })
 }
 /// A named `minecraft:map_decorations` entry: key, sprite, x, z, rotation.
 type StaticDecoration = (JavaString, &'static str, f64, f64, f32);
@@ -858,6 +903,7 @@ fn target_decoration(decoration: &str, at: [i32; 3]) -> Tag {
     )])
 }
 /// `MapItemSavedData.clampMapCoordinate`.
+#[inline]
 fn clamp_map_coordinate(d: f32) -> i8 {
     if d <= -63.0 {
         -128
@@ -868,6 +914,7 @@ fn clamp_map_coordinate(d: f32) -> i8 {
     }
 }
 /// `MapItemSavedData.calculateRotation`: spinning in the Nether.
+#[inline]
 fn decoration_rotation(nether: bool, game_time: i64, y_rot: f64) -> u8 {
     if nether {
         let s = (game_time / 10) as i32;
@@ -886,6 +933,7 @@ fn decoration_rotation(nether: bool, game_time: i64, y_rot: f64) -> u8 {
     }
 }
 impl Game<'_> {
+    #[inline]
     fn dimension_id(&self) -> &'static str {
         match self.dim {
             super::Dim::Nether => "minecraft:the_nether",
@@ -1358,11 +1406,14 @@ impl Game<'_> {
                 self.inventory[i] = keep.then_some(item);
             }
         }
-        let held: Vec<i32> = [Some(self.selected), Some(super::shield::OFFHAND_SLOT)]
-            .into_iter()
-            .flatten()
-            .filter_map(|i| self.stack_in(i).and_then(map_id))
-            .collect();
+        let mut held = [0i32; 2];
+        let mut held_len = 0usize;
+        for slot in [self.selected, super::shield::OFFHAND_SLOT] {
+            if let Some(id) = self.stack_in(slot).and_then(map_id) {
+                held[held_len] = id;
+                held_len += 1;
+            }
+        }
         let carried: Vec<(i32, Vec<StaticDecoration>)> = self
             .inventory
             .iter()
@@ -1398,7 +1449,7 @@ impl Game<'_> {
             m.hide_invisible(me);
             m.add_item_decorations(targets, game_time);
         }
-        for id in held {
+        for &id in &held[..held_len] {
             self.update_map(id);
         }
     }
@@ -1523,6 +1574,7 @@ impl Game<'_> {
         if m.locked || m.dimension != dim {
             return;
         }
+        let has_banners = !m.banners.is_empty();
         let scale = 1i32 << m.scale;
         let [cx, cz] = m.center;
         let px = (p.x - f64::from(cx)).floor() as i32 / scale + 64;
@@ -1534,6 +1586,8 @@ impl Game<'_> {
         let h = m.holder(self.lan_acting.unwrap_or(HOST));
         h.step += 1;
         let step = h.step;
+        let min_y = self.world.bottom_y();
+        let mut counts: Vec<(u8, u32)> = Vec::new();
         let mut changes: Vec<(i32, i32, u8)> = Vec::new();
         let mut consecutive = false;
         for img_x in px - radius + 1..px + radius {
@@ -1553,7 +1607,7 @@ impl Game<'_> {
                 if !self.world.chunks.contains_key(&(min_x >> 4, min_z >> 4)) {
                     continue;
                 }
-                let mut counts: Vec<(u8, u32)> = Vec::new();
+                counts.clear();
                 let mut add = |c: u8, n: u32| match counts.iter_mut().find(|e| e.0 == c) {
                     Some(e) => e.1 += n,
                     None => counts.push((c, n)),
@@ -1578,25 +1632,24 @@ impl Game<'_> {
                         for dz in 0..scale {
                             let (x, z) = (min_x + dx, min_z + dz);
                             let mut y = self.world_surface(x, z);
-                            let min_y = self.world.bottom_y();
                             let mut color;
                             if y <= min_y {
                                 color = 11;
                             } else {
+                                let facts = self.res.facts();
+                                let mut f;
                                 loop {
                                     y -= 1;
-                                    color =
-                                        self.res.facts().get(self.world.block(x, y, z)).map_color;
+                                    f = facts.get(self.world.block(x, y, z));
+                                    color = f.map_color;
                                     if color != 0 || y <= min_y {
                                         break;
                                     }
                                 }
-                                let f = self.res.facts().get(self.world.block(x, y, z));
                                 if y > min_y && f.fluid != Fluid::None {
                                     let mut solid = y - 1;
                                     loop {
-                                        let below =
-                                            self.res.facts().get(self.world.block(x, solid, z));
+                                        let below = facts.get(self.world.block(x, solid, z));
                                         solid -= 1;
                                         water_depth += 1;
                                         if solid <= min_y || below.fluid == Fluid::None {
@@ -1609,7 +1662,9 @@ impl Game<'_> {
                                     }
                                 }
                             }
-                            self.check_banners(id, x, z);
+                            if has_banners {
+                                self.check_banners(id, x, z);
+                            }
                             height += f64::from(y) / f64::from(scale * scale);
                             add(color, 1);
                         }
@@ -1706,7 +1761,10 @@ impl Game<'_> {
         let m = self.maps.data.get_mut(&id)?;
         if m.texture_dirty {
             m.texture_dirty = false;
-            let rgba: Vec<u8> = m.colors.iter().flat_map(|&c| packed_rgba(c)).collect();
+            let mut rgba = Vec::with_capacity(m.colors.len() * 4);
+            for &c in &m.colors {
+                rgba.extend_from_slice(&packed_rgba(c));
+            }
             let (w, h) = (self.gui.atlas.width as f32, self.gui.atlas.height as f32);
             self.map_patches.push(horizon_client::font::Patch {
                 x: (rect.u0 * w).round() as u32,

@@ -7,6 +7,7 @@
 //! Vanilla glyph metrics (ascent, oversampling, advances, bold/shadow
 //! offsets), styled drawing and StringSplitter-style line wrapping.
 use crate::{
+    fast_hash::FxHashMap,
     hud::Rect,
     text::{Span, Style, Text, legacy_format},
     zip::Zip,
@@ -14,7 +15,7 @@ use crate::{
 use ab_glyph::{Font as _, ScaleFont as _};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -85,7 +86,7 @@ enum BitmapGlyph {
 /// `TrueTypeGlyphProvider`.
 struct TrueType {
     font: ab_glyph::FontVec,
-    ids: HashMap<char, ab_glyph::GlyphId>,
+    ids: FxHashMap<char, ab_glyph::GlyphId>,
     /// FT_Set_Pixel_Sizes: `size * oversample` pixels to the em.
     scale: ab_glyph::PxScale,
     oversample: f32,
@@ -93,22 +94,69 @@ struct TrueType {
     shift: (f32, f32),
 }
 enum Provider {
-    Space(HashMap<char, f32>),
-    Bitmap(Filter, HashMap<char, BitmapGlyph>),
+    Space(FxHashMap<char, f32>),
+    Bitmap(Filter, FxHashMap<char, BitmapGlyph>),
     /// The definition, and its glyphs once read.
-    Unihex(Filter, serde_json::Value, Option<HashMap<u32, HexGlyph>>),
+    Unihex(Filter, serde_json::Value, Option<FxHashMap<u32, HexGlyph>>),
     TrueType(Filter, Box<TrueType>),
 }
 /// One font (`FontSet`): its providers and the glyphs resolved so far.
 struct FontSet {
     providers: Vec<Provider>,
-    /// Every char drawn looks up here, so the hasher is Fx, not SipHash.
-    glyphs: crate::fast_hash::FxHashMap<char, Glyph>,
+    /// Direct lookup table for ASCII characters (`0..128`), guarded by `ascii_mask`.
+    ascii: Box<[Glyph; 128]>,
+    ascii_mask: [u64; 2],
+    /// Non-ASCII characters resolved so far.
+    glyphs: FxHashMap<char, Glyph>,
     /// `SelectedGlyphs.nonFishy` of the characters whose first glyph has a fishy advance (the
-    /// others use `glyphs`): what obfuscated text draws.
-    non_fishy: crate::fast_hash::FxHashMap<char, Glyph>,
+    /// others use `ascii`/`glyphs`): what obfuscated text draws.
+    non_fishy: FxHashMap<char, Glyph>,
     /// `glyphsByWidth` for obfuscated text (built on first use), by `ceil(advance)`.
-    by_width: Option<HashMap<i32, Vec<char>>>,
+    by_width: Option<FxHashMap<i32, Vec<char>>>,
+}
+impl FontSet {
+    fn new(providers: Vec<Provider>) -> Self {
+        Self {
+            providers,
+            ascii: Box::new([Glyph::default(); 128]),
+            ascii_mask: [0; 2],
+            glyphs: FxHashMap::default(),
+            non_fishy: FxHashMap::default(),
+            by_width: None,
+        }
+    }
+    #[inline(always)]
+    fn get_cached(&self, c: char) -> Option<Glyph> {
+        let code = c as u32;
+        if code < 128 {
+            let word = (code >> 6) as usize;
+            let bit = 1u64 << (code & 63);
+            if (self.ascii_mask[word] & bit) != 0 {
+                return Some(self.ascii[code as usize]);
+            }
+            None
+        } else {
+            self.glyphs.get(&c).copied()
+        }
+    }
+    #[inline(always)]
+    fn insert_cached(&mut self, c: char, glyph: Glyph) {
+        let code = c as u32;
+        if code < 128 {
+            let word = (code >> 6) as usize;
+            let bit = 1u64 << (code & 63);
+            self.ascii[code as usize] = glyph;
+            self.ascii_mask[word] |= bit;
+        } else {
+            self.glyphs.insert(c, glyph);
+        }
+    }
+    fn clear_cache(&mut self) {
+        self.ascii_mask = [0; 2];
+        self.glyphs.clear();
+        self.non_fishy.clear();
+        self.by_width = None;
+    }
 }
 /// The atlas region glyphs are rasterized into, filled in rows.
 struct Region {
@@ -121,13 +169,15 @@ struct Region {
 struct Cache {
     /// Every font by id, the default one first (the common lookup).
     sets: Vec<(String, FontSet)>,
+    /// Whether `sets[0]` is `DEFAULT`, avoiding per-char string comparisons.
+    has_default: bool,
     region: Region,
     /// `Font.random`: picks obfuscated glyphs.
     random: horizon_core::random::LegacyRandom,
 }
 pub struct Font {
     /// The atlas rects of the sheets under `textures/font`.
-    sheets: HashMap<String, Rect>,
+    sheets: FxHashMap<String, Rect>,
     missing: Glyph,
     white: Rect,
     root: PathBuf,
@@ -136,6 +186,8 @@ pub struct Font {
     region: (u32, u32),
     metrics_only: bool,
     cache: RefCell<Cache>,
+    /// Whether `cache.region.pending` has any patches waiting for `take_patches`.
+    has_patches: std::cell::Cell<bool>,
     /// Set anew for each font and each `reset_cache` (see `epoch`).
     generation: std::cell::Cell<u64>,
     /// "Force Unicode Font": the `uniform` filter option.
@@ -143,26 +195,40 @@ pub struct Font {
     /// "Japanese Glyph Variants": the `jp` filter option.
     pub japanese: bool,
 }
+#[inline(always)]
 fn parse_hex_digit(b: u8) -> Option<u32> {
-    (b as char).to_digit(16)
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
 }
 /// UnihexProvider.readFromStream over one `.hex` file.
-fn parse_hex(text: &[u8], out: &mut HashMap<u32, HexGlyph>) {
-    for line in text.split(|b| *b == b'\n') {
+fn parse_hex<S: std::hash::BuildHasher>(text: &[u8], out: &mut HashMap<u32, HexGlyph, S>) {
+    for line in text.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(colon) = line.iter().position(|b| *b == b':') else {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
         let (code, data) = (&line[..colon], &line[colon + 1..]);
         if !(4..=6).contains(&code.len()) {
             continue;
         }
-        let Some(codepoint) = code
-            .iter()
-            .try_fold(0u32, |a, b| parse_hex_digit(*b).map(|d| a << 4 | d))
-        else {
+        let mut codepoint = 0u32;
+        let mut valid = true;
+        for &b in code {
+            match parse_hex_digit(b) {
+                Some(d) => codepoint = (codepoint << 4) | d,
+                None => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
             continue;
-        };
+        }
         let digits_per_row = match data.len() {
             32 => 2,
             64 => 4,
@@ -171,21 +237,28 @@ fn parse_hex(text: &[u8], out: &mut HashMap<u32, HexGlyph>) {
             _ => continue,
         };
         let bit_width = digits_per_row as u32 * 4;
+        let shift = 32 - bit_width;
         let mut rows = [0u32; 16];
         let mut mask = 0u32;
         let mut ok = true;
         for (r, row) in rows.iter_mut().enumerate() {
             let chunk = &data[r * digits_per_row..(r + 1) * digits_per_row];
-            match chunk
-                .iter()
-                .try_fold(0u32, |a, b| parse_hex_digit(*b).map(|d| a << 4 | d))
-            {
-                Some(v) => {
-                    *row = v << (32 - bit_width);
-                    mask |= *row;
+            let mut v = 0u32;
+            for &b in chunk {
+                match parse_hex_digit(b) {
+                    Some(d) => v = (v << 4) | d,
+                    None => {
+                        ok = false;
+                        break;
+                    }
                 }
-                None => ok = false,
             }
+            if !ok {
+                break;
+            }
+            let shifted = v << shift;
+            *row = shifted;
+            mask |= shifted;
         }
         if !ok {
             continue;
@@ -282,12 +355,12 @@ fn hex_advance(h: &HexGlyph) -> f32 {
 fn load_bitmap(
     root: &Path,
     p: &serde_json::Value,
-    sheets: &HashMap<String, Rect>,
+    sheets: &FxHashMap<String, Rect>,
     pixels: &[u8],
     atlas: (u32, u32),
     metrics_only: bool,
-) -> HashMap<char, BitmapGlyph> {
-    let mut out = HashMap::new();
+) -> FxHashMap<char, BitmapGlyph> {
+    let mut out = FxHashMap::default();
     let file = p["file"].as_str().unwrap_or("");
     let (ns, name) = file.split_once(':').unwrap_or(("minecraft", file));
     let in_atlas = (ns == "minecraft")
@@ -410,9 +483,9 @@ fn load_true_type(root: &Path, p: &serde_json::Value) -> Option<TrueType> {
             .collect(),
         _ => Vec::new(),
     };
-    let ids = font
+    let ids: FxHashMap<char, ab_glyph::GlyphId> = font
         .codepoint_ids()
-        .filter(|(id, c)| id.0 != 0 && !skip.contains(c))
+        .filter(|(id, c)| id.0 != 0 && (skip.is_empty() || !skip.contains(c)))
         .map(|(id, c)| (c, id))
         .collect();
     let pixels_per_em = (size * oversample).round();
@@ -430,6 +503,7 @@ fn load_true_type(root: &Path, p: &serde_json::Value) -> Option<TrueType> {
 impl TrueType {
     /// The advance in GUI pixels: hinted FreeType advances are whole
     /// oversampled pixels.
+    #[inline]
     fn advance(&self, id: ab_glyph::GlyphId) -> f32 {
         self.font.as_scaled(self.scale).h_advance(id).round() / self.oversample
     }
@@ -457,28 +531,28 @@ impl TrueType {
             return (empty, None);
         }
         let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let w_usize = w as usize;
         outline.draw(|x, y, coverage| {
-            let v = if coverage < 0.1 {
-                0
-            } else {
-                (coverage.min(1.0) * 255.0).round() as u8
-            };
-            let i = ((y * w + x) * 4) as usize;
+            if coverage < 0.1 {
+                return;
+            }
+            let v = (coverage.min(1.0) * 255.0).round() as u8;
+            let i = (y as usize * w_usize + x as usize) * 4;
             if let Some(px) = rgba.get_mut(i..i + 4) {
-                px.copy_from_slice(&[v; 4]);
+                px.fill(v);
             }
         });
-        let os = self.oversample;
+        let inv_os = 1.0 / self.oversample;
         // GlyphBitmap: bitmap_left / bitmap_top over the oversampling, and
         // top = 7 - bearingTop.
-        let (left, top) = (bounds.min.x / os, 7.0 + bounds.min.y / os);
+        let (left, top) = (bounds.min.x * inv_os, 7.0 + bounds.min.y * inv_os);
         (
             Glyph {
                 rect: None,
                 left,
                 top,
-                right: left + w as f32 / os,
-                bottom: top + h as f32 / os,
+                right: left + w as f32 * inv_os,
+                bottom: top + h as f32 * inv_os,
                 advance,
                 offset: 1.0,
             },
@@ -486,8 +560,8 @@ impl TrueType {
         )
     }
 }
-fn load_hex(root: &Path, p: &serde_json::Value) -> HashMap<u32, HexGlyph> {
-    let mut glyphs = HashMap::new();
+fn load_hex(root: &Path, p: &serde_json::Value) -> FxHashMap<u32, HexGlyph> {
+    let mut glyphs = FxHashMap::default();
     let Some(file) = p["hex_file"].as_str() else {
         return glyphs;
     };
@@ -627,7 +701,7 @@ impl Font {
         white: Rect,
         metrics_only: bool,
     ) -> Self {
-        let sheets = sprites
+        let sheets: FxHashMap<String, Rect> = sprites
             .iter()
             .filter(|(k, _)| k.starts_with("font/"))
             .map(|(k, v)| (k.clone(), *v))
@@ -650,6 +724,7 @@ impl Font {
             metrics_only,
             cache: RefCell::new(Cache {
                 sets: Vec::new(),
+                has_default: false,
                 region: Region {
                     cursor: (0, 0),
                     row: 0,
@@ -662,6 +737,7 @@ impl Font {
                         .map_or(0, |d| d.as_nanos() as i64),
                 ),
             }),
+            has_patches: std::cell::Cell::new(false),
             generation: std::cell::Cell::new(next_generation()),
             uniform: false,
             japanese: false,
@@ -669,14 +745,19 @@ impl Font {
         // FontManager.prepare: every font definition of the resources.
         let mut ids = font_ids(root);
         ids.sort_by_key(|id| id != DEFAULT);
-        let sets = ids
+        let sets: Vec<(String, FontSet)> = ids
             .into_iter()
             .map(|id| {
                 let set = font.load_set(&id, pixels);
                 (id, set)
             })
             .collect();
-        font.cache.borrow_mut().sets = sets;
+        let has_default = sets.first().is_some_and(|(id, _)| id == DEFAULT);
+        {
+            let mut cache = font.cache.borrow_mut();
+            cache.sets = sets;
+            cache.has_default = has_default;
+        }
         font
     }
     /// `FontManager`: a font's providers with references expanded.
@@ -713,20 +794,13 @@ impl Font {
                 _ => None,
             })
             .collect();
-        FontSet {
-            providers,
-            glyphs: Default::default(),
-            non_fishy: Default::default(),
-            by_width: None,
-        }
+        FontSet::new(providers)
     }
     /// Forget rasterized glyphs (after changing font options).
     pub fn reset_cache(&self) {
         let mut cache = self.cache.borrow_mut();
         for (_, set) in &mut cache.sets {
-            set.glyphs.clear();
-            set.non_fishy.clear();
-            set.by_width = None;
+            set.clear_cache();
         }
         cache.region.cursor = (0, 0);
         cache.region.row = 0;
@@ -746,38 +820,19 @@ impl Font {
     /// Changes whenever a glyph may come out different: another font, a
     /// cache reset (glyphs move in the atlas) or other font options. Text laid
     /// out under one epoch can be kept until it changes.
+    #[inline]
     pub fn epoch(&self) -> u64 {
         self.generation.get() << 2 | u64::from(self.uniform) << 1 | u64::from(self.japanese)
     }
-    /// The glyph for a character in the default font (FontSet.getGlyph).
-    pub fn glyph(&self, c: char) -> Glyph {
-        self.glyph_of(DEFAULT, c)
-    }
-    /// The glyph for a character drawn in `style`'s font (its id is
-    /// already complete, see `text::font_id`).
-    pub fn glyph_styled(&self, c: char, style: &Style) -> Glyph {
-        self.glyph_of(style.font.as_deref().unwrap_or(DEFAULT), c)
-    }
-    /// The glyph for a character in the font `id` (`alt` is `minecraft:alt`).
-    pub fn glyph_in(&self, id: &str, c: char) -> Glyph {
-        if id.contains(':') {
-            self.glyph_of(id, c)
-        } else {
-            self.glyph_of(&format!("minecraft:{id}"), c)
+    #[inline]
+    fn glyph_in_set(&self, set: &mut FontSet, region: &mut Region, c: char) -> Glyph {
+        if let Some(g) = set.get_cached(c) {
+            return g;
         }
+        self.glyph_in_set_slow(set, region, c)
     }
-    /// The first active provider's glyph, else the missing glyph.
-    fn glyph_of(&self, id: &str, c: char) -> Glyph {
-        let mut cache = self.cache.borrow_mut();
-        let Cache { sets, region, .. } = &mut *cache;
-        // FontManager.getFontSetRaw: a font that doesn't exist draws every
-        // character as the missing glyph.
-        let Some((_, set)) = sets.iter_mut().find(|(k, _)| k == id) else {
-            return self.missing;
-        };
-        if let Some(g) = set.glyphs.get(&c) {
-            return *g;
-        }
+    #[cold]
+    fn glyph_in_set_slow(&self, set: &mut FontSet, region: &mut Region, c: char) -> Glyph {
         let was_full = std::mem::replace(&mut region.full, false);
         let found = self.resolve(set, region, c, false);
         // No room: the missing glyph for now, not remembered, so the
@@ -788,8 +843,71 @@ impl Font {
             return self.missing;
         }
         let glyph = found.unwrap_or(self.missing);
-        set.glyphs.insert(c, glyph);
+        set.insert_cached(c, glyph);
         glyph
+    }
+    /// The glyph for a character in the default font (FontSet.getGlyph).
+    #[inline]
+    pub fn glyph(&self, c: char) -> Glyph {
+        let mut cache = self.cache.borrow_mut();
+        if !cache.has_default {
+            return self.missing;
+        }
+        let Cache { sets, region, .. } = &mut *cache;
+        self.glyph_in_set(&mut sets[0].1, region, c)
+    }
+    /// The glyph for a character drawn in `style`'s font (its id is
+    /// already complete, see `text::font_id`).
+    #[inline]
+    pub fn glyph_styled(&self, c: char, style: &Style) -> Glyph {
+        match style.font.as_deref() {
+            None | Some(DEFAULT) => self.glyph(c),
+            Some(id) => self.glyph_of(id, c),
+        }
+    }
+    /// The glyph for a character in the font `id` (`alt` is `minecraft:alt`).
+    pub fn glyph_in(&self, id: &str, c: char) -> Glyph {
+        if id.contains(':') {
+            return self.glyph_of(id, c);
+        }
+        if id == "default" {
+            return self.glyph(c);
+        }
+        let mut cache = self.cache.borrow_mut();
+        let Cache { sets, region, .. } = &mut *cache;
+        let Some((_, set)) = sets
+            .iter_mut()
+            .find(|(k, _)| k.strip_prefix("minecraft:") == Some(id))
+        else {
+            return self.missing;
+        };
+        self.glyph_in_set(set, region, c)
+    }
+    /// The first active provider's glyph, else the missing glyph.
+    #[inline]
+    fn glyph_of(&self, id: &str, c: char) -> Glyph {
+        let mut cache = self.cache.borrow_mut();
+        let Cache {
+            sets,
+            has_default,
+            region,
+            ..
+        } = &mut *cache;
+        // FontManager.getFontSetRaw: a font that doesn't exist draws every
+        // character as the missing glyph.
+        let set = if id == DEFAULT {
+            if *has_default {
+                &mut sets[0].1
+            } else {
+                return self.missing;
+            }
+        } else {
+            match sets.iter_mut().find(|(k, _)| k == id) {
+                Some((_, set)) => set,
+                None => return self.missing,
+            }
+        };
+        self.glyph_in_set(set, region, c)
     }
     /// `FontSet.getRandomGlyph`'s `SelectedGlyphs.nonFishy`: the glyph of the first provider whose
     /// advance is not fishy, else the missing glyph. A character whose first glyph is fine has
@@ -800,9 +918,23 @@ impl Font {
             return any;
         }
         let mut cache = self.cache.borrow_mut();
-        let Cache { sets, region, .. } = &mut *cache;
-        let Some((_, set)) = sets.iter_mut().find(|(k, _)| k == id) else {
-            return self.missing;
+        let Cache {
+            sets,
+            has_default,
+            region,
+            ..
+        } = &mut *cache;
+        let set = if id == DEFAULT {
+            if *has_default {
+                &mut sets[0].1
+            } else {
+                return self.missing;
+            }
+        } else {
+            match sets.iter_mut().find(|(k, _)| k == id) {
+                Some((_, set)) => set,
+                None => return self.missing,
+            }
         };
         if let Some(g) = set.non_fishy.get(&c) {
             return *g;
@@ -851,14 +983,16 @@ impl Font {
                         Some(BitmapGlyph::Sheet(cell))
                             if !(non_fishy && fishy_advance(cell.glyph.advance)) =>
                         {
-                            let (stride, pixels) = (&cell.sheet.0, &cell.sheet.1);
+                            let (stride, pixels) = (cell.sheet.0, &cell.sheet.1);
                             let mut rgba = Vec::with_capacity((cell.w * cell.h * 4) as usize);
+                            let row_bytes = (cell.w * 4) as usize;
                             for y in cell.y..cell.y + cell.h {
                                 let at = ((y * stride + cell.x) * 4) as usize;
-                                rgba.extend_from_slice(&pixels[at..at + (cell.w * 4) as usize]);
+                                rgba.extend_from_slice(&pixels[at..at + row_bytes]);
                             }
                             let (x, y) =
                                 region.place(cell.w, cell.h, rgba, self.atlas, self.region)?;
+                            self.has_patches.set(true);
                             return Some(Glyph {
                                 rect: Some(glyph_rect(x, y, cell.w, cell.h, self.atlas)),
                                 ..cell.glyph
@@ -891,6 +1025,7 @@ impl Font {
                         return match bitmap {
                             Some((w, h, rgba)) => {
                                 let (x, y) = region.place(w, h, rgba, self.atlas, self.region)?;
+                                self.has_patches.set(true);
                                 Some(Glyph {
                                     rect: Some(glyph_rect(x, y, w, h, self.atlas)),
                                     ..glyph
@@ -912,25 +1047,33 @@ impl Font {
                 rect: None,
                 left: 0.0,
                 top: 0.0,
-                right: width as f32 / 2.0,
+                right: width as f32 * 0.5,
                 bottom: 8.0,
                 advance: hex_advance(&h),
                 offset: 0.5,
             });
         }
-        let mut rgba = Vec::with_capacity((width * 16 * 4) as usize);
-        for row in h.rows {
-            for bit in h.left..=h.right {
-                let set = bit < 32 && (row >> (31 - bit)) & 1 != 0;
-                rgba.extend(if set { [255; 4] } else { [0; 4] });
+        let mut rgba = vec![0u8; (width * 16 * 4) as usize];
+        let row_stride = width as usize * 4;
+        for (row_idx, row) in h.rows.into_iter().enumerate() {
+            if row == 0 {
+                continue;
+            }
+            let row_off = row_idx * row_stride;
+            for (col, bit) in (h.left..=h.right).enumerate() {
+                if bit < 32 && ((row >> (31 - bit)) & 1) != 0 {
+                    let at = row_off + col * 4;
+                    rgba[at..at + 4].fill(255);
+                }
             }
         }
         let (x, y) = region.place(width, 16, rgba, self.atlas, self.region)?;
+        self.has_patches.set(true);
         Some(Glyph {
             rect: Some(glyph_rect(x, y, width, 16, self.atlas)),
             left: 0.0,
             top: 0.0,
-            right: width as f32 / 2.0,
+            right: width as f32 * 0.5,
             bottom: 8.0,
             advance: hex_advance(&h),
             offset: 0.5,
@@ -956,9 +1099,23 @@ impl Font {
         let width = advance.ceil() as i32;
         let pick = {
             let mut cache = self.cache.borrow_mut();
-            let Cache { sets, random, .. } = &mut *cache;
-            let Some((_, set)) = sets.iter_mut().find(|(k, _)| k == id) else {
-                return self.missing;
+            let Cache {
+                sets,
+                has_default,
+                random,
+                ..
+            } = &mut *cache;
+            let set = if id == DEFAULT {
+                if *has_default {
+                    &mut sets[0].1
+                } else {
+                    return self.missing;
+                }
+            } else {
+                match sets.iter_mut().find(|(k, _)| k == id) {
+                    Some((_, set)) => set,
+                    None => return self.missing,
+                }
             };
             if set.by_width.is_none() {
                 set.by_width = Some(self.glyphs_by_width(set));
@@ -973,7 +1130,7 @@ impl Font {
         };
         pick.map_or(self.missing, |c| self.glyph_non_fishy(id, c))
     }
-    fn glyphs_by_width(&self, set: &mut FontSet) -> HashMap<i32, Vec<char>> {
+    fn glyphs_by_width(&self, set: &mut FontSet) -> FxHashMap<i32, Vec<char>> {
         let (uniform, japanese) = (self.uniform, self.japanese);
         let mut chars = std::collections::BTreeSet::new();
         let mut in_atlas = false;
@@ -995,7 +1152,7 @@ impl Font {
             // Nothing in the atlas: the glyphs below U+0250, rasterized as used.
             chars.extend((0..0x250u32).filter_map(char::from_u32));
         }
-        let mut out: HashMap<i32, Vec<char>> = HashMap::new();
+        let mut out: FxHashMap<i32, Vec<char>> = FxHashMap::default();
         for c in chars {
             if let Some(advance) = self.provider_advance(set, c) {
                 out.entry(advance.ceil() as i32).or_default().push(c);
@@ -1042,9 +1199,40 @@ impl Font {
         None
     }
     /// Atlas pixels rasterized since the last call.
+    #[inline]
     pub fn take_patches(&self) -> Vec<Patch> {
+        if !self.has_patches.replace(false) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.cache.borrow_mut().region.pending)
     }
+    #[inline]
+    fn advance_in_cache(&self, cache: &mut Cache, c: char, style: &Style) -> f32 {
+        if c == '\u{fffc}' && style.inline_object.is_some() {
+            return 8.0;
+        }
+        let id = style.font.as_deref().unwrap_or(DEFAULT);
+        let Cache {
+            sets,
+            has_default,
+            region,
+            ..
+        } = cache;
+        let g = if id == DEFAULT {
+            if *has_default {
+                self.glyph_in_set(&mut sets[0].1, region, c)
+            } else {
+                self.missing
+            }
+        } else {
+            match sets.iter_mut().find(|(k, _)| k == id) {
+                Some((_, set)) => self.glyph_in_set(set, region, c),
+                None => self.missing,
+            }
+        };
+        g.advance + if style.is_bold() { g.offset } else { 0.0 }
+    }
+    #[inline]
     pub fn advance(&self, c: char, style: &Style) -> f32 {
         if c == '\u{fffc}' && style.inline_object.is_some() {
             return 8.0;
@@ -1054,34 +1242,126 @@ impl Font {
     }
     /// Font.width of plain text (legacy codes are formatting, not glyphs).
     pub fn width(&self, s: &str) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        if s.is_ascii() {
+            let mut cache = self.cache.borrow_mut();
+            if !cache.has_default {
+                return (s.len() as f32 * self.missing.advance).ceil();
+            }
+            let Cache { sets, region, .. } = &mut *cache;
+            let set = &mut sets[0].1;
+            let mut total = 0.0f32;
+            for b in s.bytes() {
+                total += self.glyph_in_set(set, region, b as char).advance;
+            }
+            return total.ceil();
+        }
         if s.contains('§') {
             return self.width_text(&Text::legacy(s));
         }
-        crate::bidi::visual_str(s)
-            .chars()
-            .map(|c| self.glyph(c).advance)
-            .sum::<f32>()
-            .ceil()
+        let visual = crate::bidi::visual_str(s);
+        let mut cache = self.cache.borrow_mut();
+        if !cache.has_default {
+            return (visual.chars().count() as f32 * self.missing.advance).ceil();
+        }
+        let Cache { sets, region, .. } = &mut *cache;
+        let set = &mut sets[0].1;
+        let mut total = 0.0f32;
+        for c in visual.chars() {
+            total += self.glyph_in_set(set, region, c).advance;
+        }
+        total.ceil()
+    }
+    fn width_spans(&self, spans: &[Span]) -> f32 {
+        let mut cache = self.cache.borrow_mut();
+        let Cache {
+            sets,
+            has_default,
+            region,
+            ..
+        } = &mut *cache;
+        let mut total = 0.0f32;
+        for span in spans {
+            if span.text.is_empty() {
+                continue;
+            }
+            let style = &span.style;
+            let bold = style.is_bold();
+            let has_obj = style.inline_object.is_some();
+            let id = style.font.as_deref().unwrap_or(DEFAULT);
+            let set = if id == DEFAULT {
+                if *has_default {
+                    Some(&mut sets[0].1)
+                } else {
+                    None
+                }
+            } else {
+                sets.iter_mut().find(|(k, _)| k == id).map(|(_, s)| s)
+            };
+            match set {
+                Some(set) => {
+                    if span.text.is_ascii() {
+                        for b in span.text.bytes() {
+                            let g = self.glyph_in_set(set, region, b as char);
+                            total += g.advance + if bold { g.offset } else { 0.0 };
+                        }
+                    } else {
+                        for c in span.text.chars() {
+                            if has_obj && c == '\u{fffc}' {
+                                total += 8.0;
+                            } else {
+                                let g = self.glyph_in_set(set, region, c);
+                                total += g.advance + if bold { g.offset } else { 0.0 };
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let missing_adv =
+                        self.missing.advance + if bold { self.missing.offset } else { 0.0 };
+                    if span.text.is_ascii() {
+                        total += span.text.len() as f32 * missing_adv;
+                    } else {
+                        for c in span.text.chars() {
+                            total += if has_obj && c == '\u{fffc}' {
+                                8.0
+                            } else {
+                                missing_adv
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        total.ceil()
     }
     /// Font.width of a component: `§` codes in the spans are formatting,
     /// not glyphs. Right-to-left text is measured as it is drawn, shaped.
     pub fn width_text(&self, t: &Text) -> f32 {
+        if t.spans.is_empty() {
+            return 0.0;
+        }
+        if t.spans.iter().all(|s| s.text.is_ascii()) {
+            return self.width_spans(&t.spans);
+        }
         let t = t.resolved();
-        crate::bidi::visual(&t)
-            .chars()
-            .map(|(c, s)| self.advance(c, s))
-            .sum::<f32>()
-            .ceil()
+        let v = crate::bidi::visual(&t);
+        self.width_spans(&v.spans)
     }
     /// `Font.width(FormattedCharSequence)` of a sequence a component built
     /// with `FormattedCharSequence.forward`: every character is a glyph, a
     /// `§` included (`StringDecomposer.iterate`, not `iterateFormatted`).
     pub fn width_drawn(&self, t: &Text) -> f32 {
-        crate::bidi::visual(t)
-            .chars()
-            .map(|(c, s)| self.advance(c, s))
-            .sum::<f32>()
-            .ceil()
+        if t.spans.is_empty() {
+            return 0.0;
+        }
+        if t.spans.iter().all(|s| s.text.is_ascii()) {
+            return self.width_spans(&t.spans);
+        }
+        let v = crate::bidi::visual(t);
+        self.width_spans(&v.spans)
     }
     /// `StringSplitter.splitLines`: each line and whether it continues a
     /// wrapped one. A line breaks at a `\n`, or once a character overflows
@@ -1093,6 +1373,7 @@ impl Font {
         let n = chars.len();
         let mut out = Vec::new();
         let (mut start, mut wrapped, mut force_new_line) = (0, false, false);
+        let mut cache = self.cache.borrow_mut();
         loop {
             // LineBreakFinder over what is left.
             let (mut width, mut had_visible, mut last_space) = (0.0f32, false, None);
@@ -1105,7 +1386,7 @@ impl Font {
                 if c == ' ' {
                     last_space = Some(i);
                 }
-                let advance = self.advance(c, style);
+                let advance = self.advance_in_cache(&mut cache, c, style);
                 width += advance;
                 if !had_visible || width <= max_width {
                     had_visible |= advance != 0.0;
@@ -1122,6 +1403,7 @@ impl Font {
             wrapped = !new_line;
             start = at + skip;
         }
+        drop(cache);
         if start < n {
             out.push((t.slice(start, n), wrapped));
         } else if force_new_line {
@@ -1135,23 +1417,20 @@ impl Font {
     /// goes on in the style at the break. Lines keep their codes for drawing.
     pub fn split_formatted(&self, t: &Text, max_width: f32) -> Vec<Text> {
         let max_width = max_width.max(1.0);
-        let mut parts: Vec<(Vec<char>, Style)> = t
+        let mut parts: VecDeque<(Vec<char>, Style)> = t
             .spans
             .iter()
             .filter(|s| !s.text.is_empty())
             .map(|s| (s.text.chars().collect(), s.style.clone()))
             .collect();
-        let mut flat: Vec<char> = parts.iter().flat_map(|p| p.0.iter().copied()).collect();
         let mut out = Vec::new();
         let mut force_new_line = false;
         // One LineBreakFinder per line, over the parts left.
-        while let Some((at, split_style)) = self.line_break(&parts, max_width) {
-            let tail = flat[at];
+        while let Some((at, tail, split_style)) = self.line_break(&parts, max_width) {
             let new_line = tail == '\n';
             let skip = usize::from(new_line || tail == ' ');
             force_new_line = new_line;
             out.push(split_at(&mut parts, at, skip, &split_style));
-            flat.drain(..at + skip);
         }
         if !parts.is_empty() {
             let mut rest = Text::default();
@@ -1169,10 +1448,15 @@ impl Font {
         out
     }
     /// `StringSplitter.LineBreakFinder` fed by `StringDecomposer.iterateFormatted`:
-    /// where the parts break (a character index) and the style there.
-    fn line_break(&self, parts: &[(Vec<char>, Style)], max_width: f32) -> Option<(usize, Style)> {
+    /// where the parts break (a character index), the character there, and the style there.
+    fn line_break(
+        &self,
+        parts: &VecDeque<(Vec<char>, Style)>,
+        max_width: f32,
+    ) -> Option<(usize, char, Style)> {
         let (mut width, mut had_visible, mut last_space) = (0.0f32, false, None);
         let mut offset = 0;
+        let mut cache = self.cache.borrow_mut();
         for (contents, part_style) in parts {
             let mut style = part_style.clone();
             let mut i = 0;
@@ -1189,15 +1473,15 @@ impl Font {
                 }
                 let at = offset + i;
                 if c == '\n' {
-                    return Some((at, style));
+                    return Some((at, '\n', style));
                 }
                 if c == ' ' {
-                    last_space = Some((at, style.clone()));
+                    last_space = Some((at, ' ', style.clone()));
                 }
-                let advance = self.advance(c, &style);
+                let advance = self.advance_in_cache(&mut cache, c, &style);
                 width += advance;
                 if had_visible && width > max_width {
-                    return Some(last_space.unwrap_or((at, style)));
+                    return Some(last_space.unwrap_or((at, c, style)));
                 }
                 had_visible |= advance != 0.0;
                 i += 1;
@@ -1229,24 +1513,25 @@ impl Font {
     /// StringSplitter.splitLines: wrap at the last space that fits (or
     /// mid-word when none does); `\n` always breaks. Styles are kept.
     pub fn split(&self, t: &Text, max_width: f32) -> Vec<Text> {
-        let chars: Vec<(char, Style)> = t.chars().map(|(c, s)| (c, s.clone())).collect();
+        let chars: Vec<(char, &Style)> = t.chars().collect();
         let mut lines = Vec::new();
         let mut start = 0;
+        let mut cache = self.cache.borrow_mut();
         while start < chars.len() {
             let mut width = 0.0;
             let mut end = chars.len();
             let mut next = chars.len();
             let mut last_space = None;
-            for (i, (c, style)) in chars.iter().enumerate().skip(start) {
-                if *c == '\n' {
+            for (i, &(c, style)) in chars.iter().enumerate().skip(start) {
+                if c == '\n' {
                     end = i;
                     next = i + 1;
                     break;
                 }
-                if *c == ' ' {
+                if c == ' ' {
                     last_space = Some(i);
                 }
-                width += self.advance(*c, style);
+                width += self.advance_in_cache(&mut cache, c, style);
                 if width > max_width {
                     match last_space {
                         Some(s) if s > start => {
@@ -1267,6 +1552,7 @@ impl Font {
                 lines.push(Text::empty());
             }
         }
+        drop(cache);
         if lines.is_empty() {
             lines.push(Text::empty());
         }
@@ -1274,9 +1560,35 @@ impl Font {
     }
     /// Characters of `s` that fit in `width` (Font.plainSubstrByWidth).
     pub fn fit(&self, s: &str, width: f32) -> usize {
+        if s.is_empty() {
+            return 0;
+        }
+        let mut cache = self.cache.borrow_mut();
+        if !cache.has_default {
+            let adv = self.missing.advance;
+            let mut w = 0.0;
+            for (i, _) in s.chars().enumerate() {
+                w += adv;
+                if w > width {
+                    return i;
+                }
+            }
+            return s.chars().count();
+        }
+        let Cache { sets, region, .. } = &mut *cache;
+        let set = &mut sets[0].1;
         let mut w = 0.0;
+        if s.is_ascii() {
+            for (i, b) in s.bytes().enumerate() {
+                w += self.glyph_in_set(set, region, b as char).advance;
+                if w > width {
+                    return i;
+                }
+            }
+            return s.len();
+        }
         for (i, c) in s.chars().enumerate() {
-            w += self.glyph(c).advance;
+            w += self.glyph_in_set(set, region, c).advance;
             if w > width {
                 return i;
             }
@@ -1285,15 +1597,42 @@ impl Font {
     }
     /// Characters of `s` that fit in `width`, measured from the end.
     pub fn fit_reverse(&self, s: &str, width: f32) -> usize {
+        if s.is_empty() {
+            return 0;
+        }
+        let mut cache = self.cache.borrow_mut();
+        if !cache.has_default {
+            let adv = self.missing.advance;
+            let mut w = 0.0;
+            for (i, _) in s.chars().rev().enumerate() {
+                w += adv;
+                if w > width {
+                    return i;
+                }
+            }
+            return s.chars().count();
+        }
+        let Cache { sets, region, .. } = &mut *cache;
+        let set = &mut sets[0].1;
         let mut w = 0.0;
+        if s.is_ascii() {
+            for (i, b) in s.bytes().rev().enumerate() {
+                w += self.glyph_in_set(set, region, b as char).advance;
+                if w > width {
+                    return i;
+                }
+            }
+            return s.len();
+        }
         for (i, c) in s.chars().rev().enumerate() {
-            w += self.glyph(c).advance;
+            w += self.glyph_in_set(set, region, c).advance;
             if w > width {
                 return i;
             }
         }
         s.chars().count()
     }
+    #[inline]
     pub fn white(&self) -> Rect {
         self.white
     }
@@ -1301,40 +1640,46 @@ impl Font {
 
 /// `StringSplitter.FlatComponents.splitAt`: the parts before `at` as a line,
 /// `skip` characters dropped, and the part it ends in restyled as `style`.
-fn split_at(parts: &mut Vec<(Vec<char>, Style)>, at: usize, skip: usize, style: &Style) -> Text {
+fn split_at(
+    parts: &mut VecDeque<(Vec<char>, Style)>,
+    at: usize,
+    skip: usize,
+    style: &Style,
+) -> Text {
     let mut line = Text::default();
-    let mut push = |text: &[char], style: &Style| {
-        line.spans.push(Span {
-            text: text.iter().collect(),
-            style: style.clone(),
-        })
-    };
     // Each part done is removed, so the one at hand is always the first.
     let (mut position, mut in_skip) = (at, false);
-    while let Some((text, part_style)) = parts.first() {
-        let size = text.len();
+    while let Some(front) = parts.front() {
+        let size = front.0.len();
         if !in_skip {
             if position > size {
-                push(text, part_style);
-                parts.remove(0);
+                let (text, part_style) = parts.pop_front().unwrap();
+                line.spans.push(Span {
+                    text: text.into_iter().collect(),
+                    style: part_style,
+                });
                 position -= size;
                 continue;
             }
             if position > 0 {
-                push(&text[..position], part_style);
+                line.spans.push(Span {
+                    text: front.0[..position].iter().collect(),
+                    style: front.1.clone(),
+                });
             }
             position += skip;
             in_skip = true;
         }
         if position <= size {
             if position == size {
-                parts.remove(0);
-            } else {
-                parts[0] = (text[position..].to_vec(), style.clone());
+                parts.pop_front();
+            } else if let Some((text, part_style)) = parts.front_mut() {
+                text.drain(..position);
+                *part_style = style.clone();
             }
             break;
         }
-        parts.remove(0);
+        parts.pop_front();
         position -= size;
     }
     line

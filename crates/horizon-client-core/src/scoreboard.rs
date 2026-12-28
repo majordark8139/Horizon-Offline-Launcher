@@ -1310,7 +1310,7 @@ pub fn canonical_style(style: &Value) -> Value {
 /// type marker is left out.
 pub fn canonical_component(c: &Comp) -> Comp {
     let (mut node, extra) = decompose(c);
-    finish(&mut node, extra)
+    finish(node, extra)
 }
 /// A component's own fields (content and style) and its siblings.
 fn decompose(c: &Comp) -> (serde_json::Map<String, Value>, Vec<Comp>) {
@@ -1322,7 +1322,7 @@ fn decompose(c: &Comp) -> (serde_json::Map<String, Value>, Vec<Comp>) {
             (node, extra)
         }
         Value::Object(o) => {
-            let mut node = serde_json::Map::new();
+            let mut node = serde_json::Map::with_capacity(o.len());
             let mut extra = Vec::new();
             for (k, v) in o {
                 match k.as_str() {
@@ -1369,10 +1369,10 @@ fn decompose(c: &Comp) -> (serde_json::Map<String, Value>, Vec<Comp>) {
                     }
                     "hover_event" => {
                         let mut h = v.clone();
-                        if let Some(value) = h.get("value").cloned()
-                            && h.get("action").and_then(Value::as_str) == Some("show_text")
+                        if h.get("action").and_then(Value::as_str) == Some("show_text")
+                            && let Some(value) = h.get_mut("value")
                         {
-                            h["value"] = canonical_component(&value);
+                            *value = canonical_component(value);
                         }
                         node.insert(k.clone(), h);
                     }
@@ -1395,17 +1395,18 @@ fn decompose(c: &Comp) -> (serde_json::Map<String, Value>, Vec<Comp>) {
         }
     }
 }
-fn finish(node: &mut serde_json::Map<String, Value>, extra: Vec<Comp>) -> Comp {
+fn finish(mut node: serde_json::Map<String, Value>, extra: Vec<Comp>) -> Comp {
     if extra.is_empty()
         && node.len() == 1
-        && let Some(Value::String(s)) = node.get("text")
+        && matches!(node.get("text"), Some(Value::String(_)))
+        && let Some(Value::String(s)) = node.remove("text")
     {
-        return Value::String(s.clone());
+        return Value::String(s);
     }
     if !extra.is_empty() {
         node.insert("extra".into(), Value::Array(extra));
     }
-    Value::Object(node.clone())
+    Value::Object(node)
 }
 
 #[cfg(test)]

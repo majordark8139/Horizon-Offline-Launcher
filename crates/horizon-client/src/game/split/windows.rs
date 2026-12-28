@@ -2,6 +2,7 @@
 //! monitor's over its menu bar), closing them, the views' layout and the windows' titles.
 use super::*;
 use horizon_client::split_layout::Placement;
+use horizon_core::fast_hash::FxHashMap;
 use winit::window::Window;
 
 /// Where a monitor is and its size, as windows are placed: macOS places them in points, each
@@ -480,7 +481,7 @@ impl<'a> Split<'a> {
         self.forget_empty_windows();
         let monitors = self.monitors().to_vec();
         let wanted: Vec<u8> = (0..self.players()).map(|i| self.window_of(i)).collect();
-        let placements: std::collections::HashMap<u8, Placement> = self
+        let placements: FxHashMap<u8, Placement> = self
             .windows
             .iter()
             .map(|w| (w.number, w.placement.clone()))
@@ -660,6 +661,7 @@ impl<'a> Split<'a> {
 /// The surface whose presenting waits for the display (vsync), and whose monitor's refresh rate
 /// paces the frames: Window 1, or the next while Window 1 is hidden (a hidden window's present
 /// can block or be throttled).
+#[inline]
 pub(super) fn paced_surface(window1_shown: bool, surfaces: usize) -> usize {
     if window1_shown || surfaces < 2 { 0 } else { 1 }
 }

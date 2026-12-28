@@ -12,18 +12,11 @@ use horizon_world::{
     heightmap::{HeightmapState, HeightmapType},
     worldgen::terrain::TerrainBlockStates,
 };
+use horizon_core::fast_hash::FxHashSet;
 use std::collections::{HashMap, HashSet};
 
 /// `DebugEntryLookingAt.RANGE`.
 const LOOKING_AT_RANGE: f64 = 20.0;
-
-/// The entries whose lines come from the server thread.
-const SERVER_ENTRIES: [&str; 4] = [
-    "chunk_source_stats",
-    "entity_spawn_counts",
-    "heightmap",
-    "local_difficulty",
-];
 
 /// What the server thread reports for the window's player
 /// (`DebugScreenOverlay.getServerChunk` and its `ServerLevel`).
@@ -46,7 +39,12 @@ impl Game<'_> {
             .filter(|path| self.debug_entries.enabled(path, self.debug, reduced))
             .collect();
         paths.sort_unstable();
-        let server = self.server_debug(paths.iter().any(|p| SERVER_ENTRIES.contains(p)));
+        let server = self.server_debug(paths.iter().any(|p| {
+            matches!(
+                *p,
+                "chunk_source_stats" | "entity_spawn_counts" | "heightmap" | "local_difficulty"
+            )
+        }));
         for path in paths {
             match path {
                 "biome" => self.debug_biome_line(d),
@@ -212,9 +210,14 @@ impl Game<'_> {
     }
 
     /// The camera's feet (`Entity.blockPosition`).
+    #[inline]
     fn debug_feet(&self) -> Option<[i32; 3]> {
         let p = self.player.as_ref()?;
-        Some([p.position.x, p.position.y, p.position.z].map(|v| v.floor() as i32))
+        Some([
+            p.position.x.floor() as i32,
+            p.position.y.floor() as i32,
+            p.position.z.floor() as i32,
+        ])
     }
 
     /// The integrated server's lines when an entry wants them; the request
@@ -298,23 +301,25 @@ impl Game<'_> {
     /// The sections holding a mob, an item or an orb
     /// (`EntitySectionStorage.count`).
     fn debug_entity_sections(&self) -> usize {
-        let sections: HashSet<[i32; 3]> = self
-            .mobs
-            .iter()
-            .filter(|m| !m.removed)
-            .map(|m| [m.position.x, m.position.y, m.position.z])
-            .chain(
-                self.dropped
-                    .iter()
-                    .map(|i| [i.position.x, i.position.y, i.position.z]),
-            )
-            .chain(
-                self.orbs
-                    .iter()
-                    .map(|o| [o.position.x, o.position.y, o.position.z]),
-            )
-            .map(|p| p.map(|v| (v.floor() as i32) >> 4))
-            .collect();
+        let section = |x: f64, y: f64, z: f64| {
+            [
+                (x.floor() as i32) >> 4,
+                (y.floor() as i32) >> 4,
+                (z.floor() as i32) >> 4,
+            ]
+        };
+        let mut sections = FxHashSet::default();
+        for m in &self.mobs {
+            if !m.removed {
+                sections.insert(section(m.position.x, m.position.y, m.position.z));
+            }
+        }
+        for i in &self.dropped {
+            sections.insert(section(i.position.x, i.position.y, i.position.z));
+        }
+        for o in &self.orbs {
+            sections.insert(section(o.position.x, o.position.y, o.position.z));
+        }
         sections.len()
     }
 
@@ -354,15 +359,14 @@ impl Game<'_> {
         }
         let heights = server.and_then(|s| s.heights);
         let server_height = |kind: HeightmapType| {
-            let i = [
-                HeightmapType::WorldSurface,
-                HeightmapType::OceanFloor,
-                HeightmapType::MotionBlocking,
-                HeightmapType::MotionBlockingNoLeaves,
-            ]
-            .iter()
-            .position(|k| *k == kind)
-            .unwrap_or(0);
+            let i = match kind {
+                HeightmapType::WorldSurface => 0,
+                HeightmapType::OceanFloor => 1,
+                HeightmapType::MotionBlocking => 2,
+                HeightmapType::MotionBlockingNoLeaves => 3,
+                #[allow(unreachable_patterns)]
+                _ => 0,
+            };
             heights.map_or(0, |h| h[i])
         };
         let lines = overlay::heightmap_lines(
@@ -424,15 +428,19 @@ impl Game<'_> {
         let (origin, dir) = self.aim()?;
         let block = self.clip_ray(origin, dir, LOOKING_AT_RANGE);
         let reach = block.map_or(LOOKING_AT_RANGE, |h| {
-            (0..3)
-                .map(|i| (h.point[i] - origin[i]).powi(2))
-                .sum::<f64>()
-                .sqrt()
+            let dx = h.point[0] - origin[0];
+            let dy = h.point[1] - origin[1];
+            let dz = h.point[2] - origin[2];
+            ((dx * dx + dy * dy) + dz * dz).sqrt()
         });
         let mut t = 0.0;
         while t <= reach {
-            let p: [f64; 3] = std::array::from_fn(|i| origin[i] + dir[i] * t);
-            let b = p.map(|v| v.floor() as i32);
+            let p = [
+                origin[0] + dir[0] * t,
+                origin[1] + dir[1] * t,
+                origin[2] + dir[2] * t,
+            ];
+            let b = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
             if let Some((height, _)) = self.fluid_height_of(b[0], b[1], b[2], None)
                 && p[1] - f64::from(b[1]) <= f64::from(height)
             {

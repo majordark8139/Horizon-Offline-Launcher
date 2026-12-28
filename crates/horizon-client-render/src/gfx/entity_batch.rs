@@ -21,6 +21,7 @@ pub const TERRAIN_MODEL_SOLID_OVERLAY: u32 = 42;
 pub const TERRAIN_MODEL_CUTOUT_OVERLAY: u32 = 43;
 pub const TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY: u32 = 44;
 /// Native terrain-array UV/payloads must never enter a shared-atlas shader-pack pass.
+#[inline]
 pub fn is_native_terrain(layer: u32) -> bool {
     matches!(
         layer & 0xffff,
@@ -77,20 +78,23 @@ pub const WORLD_TEXT_POLYGON_OFFSET_OVERLAY: u32 = 40;
 
 /// The material of a quad by its overlay (`MATERIALS` order): the overlay is the layer's low 16
 /// bits, as entity.wgsl reads it; HDR output's tier rides in the high ones.
+#[inline(always)]
 fn material(layer: u32, oit: bool) -> usize {
-    match layer & 0xffff {
+    if layer == 0 {
+        return 0;
+    }
+    let overlay = layer & 0xffff;
+    match overlay {
         TERRAIN_MODEL_SOLID_OVERLAY => return 13,
         TERRAIN_MODEL_CUTOUT_OVERLAY => return 14,
         TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY => return 15,
+        FLUID_OVERLAY => return 10,
         _ => {}
-    }
-    if layer & 0xffff == FLUID_OVERLAY {
-        return 10;
     }
     if oit && layer & OIT_ENTITY != 0 {
         return 9;
     }
-    match layer & 0xffff {
+    match overlay {
         WORLD_TEXT_OVERLAY => 11,
         WORLD_TEXT_POLYGON_OFFSET_OVERLAY => 12,
         TEXT_POLYGON_OFFSET_OVERLAY => 1,
@@ -137,16 +141,27 @@ impl EntityBatch {
             runs.clear();
         }
         let mut counts = [0usize; MATERIALS];
-        let mut start = 0;
-        while start < quads.len() {
-            let kind = material(quads[start][0].layer, oit);
-            let end = quads[start + 1..]
-                .iter()
-                .position(|quad| material(quad[0].layer, oit) != kind)
-                .map_or(quads.len(), |n| start + 1 + n);
-            self.runs[kind].push((start, end - start));
-            counts[kind] += end - start;
-            start = end;
+        if !quads.is_empty() {
+            let mut start = 0;
+            let mut last_layer = quads[0][0].layer;
+            let mut kind = material(last_layer, oit);
+            for (i, quad) in quads.iter().enumerate().skip(1) {
+                let layer = quad[0].layer;
+                if layer != last_layer {
+                    last_layer = layer;
+                    let next_kind = material(layer, oit);
+                    if next_kind != kind {
+                        let len = i - start;
+                        self.runs[kind].push((start, len));
+                        counts[kind] += len;
+                        start = i;
+                        kind = next_kind;
+                    }
+                }
+            }
+            let len = quads.len() - start;
+            self.runs[kind].push((start, len));
+            counts[kind] += len;
         }
         let entity_vertices = quads.len() * 4;
         self.combined.clear();
@@ -162,7 +177,7 @@ impl EntityBatch {
         // improved transparency on, tagged additive quads join the last
         // material, drawn without the additive overlay and the baked shading.
         self.moved_additive = 0;
-        if oit {
+        if oit && !additive.is_empty() {
             for quad in additive.as_chunks::<4>().0 {
                 if quad[0].layer & OIT_ENTITY != 0 {
                     self.combined.extend(quad.iter().map(|v| Vertex {
@@ -179,22 +194,26 @@ impl EntityBatch {
         // near. Fluid precedes both world-canvas layers, after existing materials
         // (including eyes moved out of additive).
         for runs in &self.runs[10..13] {
+            if runs.is_empty() {
+                continue;
+            }
             let start = self.combined.len();
             for &(first, count) in runs {
                 self.combined
                     .extend_from_slice(&entities[first * 4..(first + count) * 4]);
             }
-            self.combined[start..]
-                .as_chunks_mut::<4>()
-                .0
-                .sort_by(|a, b| {
+            let slice = self.combined[start..].as_chunks_mut::<4>().0;
+            if slice.len() > 1 {
+                slice.sort_by(|a, b| {
                     let distance = |q: &[Vertex; 4]| {
-                        (0..3)
-                            .map(|i| ((q[0].pos[i] + q[2].pos[i]) * 0.5).powi(2))
-                            .sum::<f32>()
+                        let x = q[0].pos[0] + q[2].pos[0];
+                        let y = q[0].pos[1] + q[2].pos[1];
+                        let z = q[0].pos[2] + q[2].pos[2];
+                        x * x + y * y + z * z
                     };
                     distance(b).total_cmp(&distance(a))
                 });
+            }
         }
         // Native solid/cutout models are depth writing and keep their submission order.
         for runs in &self.runs[13..] {
@@ -203,12 +222,14 @@ impl EntityBatch {
                     .extend_from_slice(&entities[first * 4..(first + count) * 4]);
             }
         }
-        if self.moved_additive == 0 {
-            self.combined.extend_from_slice(additive);
-        } else {
-            for quad in additive.as_chunks::<4>().0 {
-                if quad[0].layer & OIT_ENTITY == 0 {
-                    self.combined.extend_from_slice(quad);
+        if !additive.is_empty() {
+            if self.moved_additive == 0 {
+                self.combined.extend_from_slice(additive);
+            } else {
+                for quad in additive.as_chunks::<4>().0 {
+                    if quad[0].layer & OIT_ENTITY == 0 {
+                        self.combined.extend_from_slice(quad);
+                    }
                 }
             }
         }

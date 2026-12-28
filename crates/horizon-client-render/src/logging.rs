@@ -8,7 +8,8 @@
 //! Messages go through the `log` facade. Horizon's own still print their plain text on stderr,
 //! as they did before the log existed; other crates' errors only reach the file (their
 //! warnings are mostly the Vulkan loader's startup chatter).
-use std::collections::{HashMap, VecDeque};
+use horizon_core::fast_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -121,9 +122,11 @@ pub fn game_home() -> PathBuf {
 }
 
 /// `logs/` and `crash-reports/` of a game folder.
+#[inline]
 pub fn logs_dir(home: &Path) -> PathBuf {
     home.join("logs")
 }
+#[inline]
 pub fn crash_reports_dir(home: &Path) -> PathBuf {
     home.join("crash-reports")
 }
@@ -318,15 +321,25 @@ impl Writer {
                         }
                         self.date = date;
                     }
+                    let mut hooked = None;
                     if let Some(latest) = &mut self.file {
-                        let mut text = lines.join("\n");
-                        text.push('\n');
-                        let _ = latest.file.write_all(text.as_bytes());
+                        let mut joined = lines.join("\n");
+                        joined.push('\n');
+                        let _ = latest.file.write_all(joined.as_bytes());
+                        hooked = Some(joined);
                     }
                     // After the file has it. A callback that panics is not called again: the
                     // panic's own log line would reach it next.
                     if let Some(hook) = LINE_HOOK.get().filter(|_| hook_alive) {
-                        let call = || hook(level.as_str(), &thread, &text, &lines.join("\n"));
+                        let owned;
+                        let body = match &hooked {
+                            Some(joined) => &joined[..joined.len() - 1],
+                            None => {
+                                owned = lines.join("\n");
+                                &owned
+                            }
+                        };
+                        let call = || hook(level.as_str(), &thread, &text, body);
                         hook_alive = std::panic::catch_unwind(call).is_ok();
                     }
                 }
@@ -366,7 +379,7 @@ enum Gate {
 /// Warnings and errors per line of code, in windows of [`FLOOD_WINDOW`].
 #[derive(Default)]
 struct Floods {
-    sites: HashMap<(String, u32), Flood>,
+    sites: FxHashMap<String, FxHashMap<u32, Flood>>,
 }
 
 struct Flood {
@@ -377,7 +390,11 @@ struct Flood {
 
 impl Floods {
     fn gate(&mut self, file: &str, line: u32, now: Instant) -> Gate {
-        let flood = self.sites.entry((file.to_owned(), line)).or_insert(Flood {
+        let by_line = match self.sites.get_mut(file) {
+            Some(map) => map,
+            None => self.sites.entry(file.to_owned()).or_default(),
+        };
+        let flood = by_line.entry(line).or_insert(Flood {
             since: now,
             written: 0,
             left_out: 0,
@@ -417,6 +434,7 @@ pub fn set_line_hook(hook: LineHook) {
     let _ = LINE_HOOK.set(hook);
 }
 
+#[inline]
 fn ours(target: &str) -> bool {
     target.starts_with("horizon")
 }
@@ -626,12 +644,18 @@ pub fn flush() {
 /// The last `lines` lines of a text file.
 pub fn tail(path: &Path, lines: usize) -> io::Result<Vec<String>> {
     let text = fs::read(path)?;
+    if lines == 0 {
+        return Ok(Vec::new());
+    }
     let text = String::from_utf8_lossy(&text);
-    let all: Vec<&str> = text.lines().collect();
-    Ok(all[all.len().saturating_sub(lines)..]
-        .iter()
-        .map(|l| l.to_string())
-        .collect())
+    let mut ring: VecDeque<&str> = VecDeque::with_capacity(lines);
+    for line in text.lines() {
+        if ring.len() == lines {
+            ring.pop_front();
+        }
+        ring.push_back(line);
+    }
+    Ok(ring.into_iter().map(str::to_owned).collect())
 }
 
 /// The newest `crash-*.txt` in a game folder's crash-reports (names sort by time).

@@ -91,6 +91,7 @@ pub(super) struct HookTarget {
     bounds: Aabb,
 }
 const SIZE: f64 = 0.25;
+#[inline]
 fn bounds(p: Vec3) -> Aabb {
     let h = SIZE / 2.0;
     Aabb::new(
@@ -98,6 +99,7 @@ fn bounds(p: Vec3) -> Aabb {
         Vec3::new(p.x + h, p.y + SIZE, p.z + h),
     )
 }
+#[inline]
 fn segment_entry(start: Vec3, end: Vec3, bounds: Aabb) -> Option<f64> {
     let min = bounds.min_position();
     let max = bounds.max_position();
@@ -129,6 +131,7 @@ fn segment_entry(start: Vec3, end: Vec3, bounds: Aabb) -> Option<f64> {
 }
 /// `ProjectileUtil.computeMargin`: the fishing hook's target-box margin grows
 /// to 0.3 blocks over its first eight ticks.
+#[inline]
 fn entity_hit_margin(tick_count: i32) -> f64 {
     f64::from((tick_count - 2).clamp(0, 6)) / 20.0
 }
@@ -153,6 +156,7 @@ fn first_entity_hit(
     }
     hit
 }
+#[inline]
 fn pull_item(item: &mut horizon_client::entities::ItemEntity, delta: Vec3) {
     item.velocity = item.velocity.add_vector(delta);
     // The change is made outside ItemEntity::tick, so its velocity comparison
@@ -160,6 +164,7 @@ fn pull_item(item: &mut horizon_client::entities::ItemEntity, delta: Vec3) {
     item.needs_sync = true;
 }
 /// `FishingHook.pullEntity`: add a tenth of the vector from the hook to its owner.
+#[inline]
 fn pull_hooked(velocity: Vec3, hook: Vec3, owner: Vec3) -> Vec3 {
     Vec3::new(
         velocity.x + (owner.x - hook.x) * 0.1,
@@ -193,11 +198,13 @@ impl Hook {
         EntityCollision::Hooked
     }
 
+    #[inline]
     pub(super) fn bounds(&self) -> Aabb {
         bounds(self.position)
     }
     /// `FishingHook.tick` returns before `applyEffectsFromBlocks` while it
     /// holds an entity.
+    #[inline]
     pub(super) fn applies_block_effects(&self) -> bool {
         !matches!(self.state, State::Hooked(_))
     }
@@ -211,11 +218,13 @@ impl Hook {
 /// `FishingHook.syncronizedRandom`, reseeded every tick from the hook's UUID and the game
 /// time so the server and its clients draw alike. Horizon's hook has no UUID: its entity
 /// id stands in. Kept off the level's random, whose draws must stay in vanilla's order.
+#[inline]
 fn synchronized_random(id: u32, game_time: i64) -> LegacyRandom {
     LegacyRandom::new(i64::from(id) ^ game_time)
 }
 /// `FishingHook.onSyncedDataUpdated` on DATA_BITING: the downward plunge,
 /// `-0.4F * Mth.nextFloat(syncronizedRandom, 0.6F, 1.0F)`, in float as vanilla.
+#[inline]
 fn bite_impulse(r: &mut impl RandomSource) -> f64 {
     // Mth.nextFloat(random, min, max): `random.nextFloat() * (max - min) + min`.
     f64::from(-0.4f32 * (r.next_float() * (1.0f32 - 0.6f32) + 0.6f32))
@@ -234,6 +243,7 @@ fn cast_velocity(y_sin: f32, y_cos: f32, dir_y: f32, random: &mut LegacyRandom) 
 /// `FishingHook.onHitBlock`: `getDeltaMovement().normalize().scale(hit.distanceTo(this))`,
 /// where `HitResult.distanceTo` is the *squared* distance to the hook: the bobber
 /// springs back a little off a wall instead of stopping dead.
+#[inline]
 fn rebound(velocity: Vec3, hit: Vec3, at: Vec3) -> Vec3 {
     velocity.normalize().scale(hit.distance_squared(at))
 }
@@ -383,6 +393,7 @@ impl Game<'_> {
         self.level_set(block, old_block).unwrap();
         rows
     }
+    #[inline]
     fn holds_rod(&self) -> bool {
         self.held()
             .is_some_and(|s| &*s.item == "minecraft:fishing_rod")
@@ -517,8 +528,10 @@ impl Game<'_> {
             );
             let pulled = |v: Vec3| pull_hooked(v, hook.position, owner);
             let mut hooked_item = false;
-            if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
-                m.velocity = pulled(m.velocity);
+            let mut hooked_mob = None;
+            if let Some(idx) = self.mobs.iter().position(|m| m.id == id) {
+                self.mobs[idx].velocity = pulled(self.mobs[idx].velocity);
+                hooked_mob = Some(idx);
             } else if let Some(item) = self.dropped.iter_mut().find(|i| i.id == id) {
                 pull_item(item, Vec3::new(d.x * 0.1, d.y * 0.1, d.z * 0.1));
                 hooked_item = true;
@@ -538,11 +551,7 @@ impl Game<'_> {
                     .push((id, Vec3::new(d.x * 0.1, d.y * 0.1, d.z * 0.1)));
             }
             // CriteriaTriggers.FISHING_ROD_HOOKED with no items.
-            let hooked = self
-                .mobs
-                .iter()
-                .find(|m| m.id == id)
-                .map(|m| self.mob_entity(m));
+            let hooked = hooked_mob.map(|idx| self.mob_entity(&self.mobs[idx]));
             if let Some(hooked) = hooked {
                 self.trigger_fishing_rod_hooked(rod, &hooked, &[]);
             }
@@ -669,9 +678,11 @@ impl Game<'_> {
         Some((h, f.fluid_level == 8 && !f.fluid_falling))
     }
     /// getOpenWaterTypeForBlock: 0 above water, 1 inside water, 2 invalid.
+    #[inline]
     fn open_water_type(&self, x: i32, y: i32, z: i32) -> u8 {
-        let f = self.res.facts().get(self.world.block(x, y, z));
-        if self.world.is_air(self.world.block(x, y, z)) || &*f.name == "minecraft:lily_pad" {
+        let state = self.world.block(x, y, z);
+        let f = self.res.facts().get(state);
+        if self.world.is_air(state) || &*f.name == "minecraft:lily_pad" {
             return 0;
         }
         if f.fluid == Fluid::Water
@@ -693,11 +704,14 @@ impl Game<'_> {
             for dx in -2..=2 {
                 for dz in -2..=2 {
                     let t = self.open_water_type(b[0] + dx, b[1] + dy, b[2] + dz);
-                    layer = Some(match layer {
-                        None => t,
-                        Some(l) if l == t => l,
-                        Some(_) => 2,
-                    });
+                    if t == 2 {
+                        return false;
+                    }
+                    match layer {
+                        None => layer = Some(t),
+                        Some(l) if l == t => {}
+                        Some(_) => return false,
+                    }
                 }
             }
             let layer = layer.unwrap_or(2);
@@ -1190,6 +1204,7 @@ impl Game<'_> {
             self.offhand.as_ref()
         }
     }
+    #[inline]
     pub(super) fn main_hand_rod(&self) -> bool {
         self.held()
             .is_some_and(|s| &*s.item == "minecraft:fishing_rod")
@@ -1207,6 +1222,9 @@ impl Game<'_> {
     /// FishingHookRenderer: the bobbers (this player's and the others' a
     /// server tracks), camera-facing half-block quads centred on the hooks.
     pub(super) fn fishing_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
+        if self.hook.is_none() && self.remote_hooks.is_empty() {
+            return;
+        }
         let hooks: Vec<glam::DVec3> = self
             .hook_position(alpha)
             .into_iter()
@@ -1258,6 +1276,9 @@ impl Game<'_> {
     /// from a quarter block above the hook to the rod in its owner's hand,
     /// `width` pixels wide (`Window.getAppropriateLineWidth`).
     pub(super) fn fishing_line(&self, alpha: f64, size: [u32; 2]) -> Vec<Line> {
+        if self.hook.is_none() && self.remote_hooks.is_empty() {
+            return Vec::new();
+        }
         let own = self
             .hook_position(alpha)
             .zip(self.rod_hand_position(alpha, size));
@@ -1389,6 +1410,7 @@ pub(super) struct RemoteHook {
 /// The `onGround` of a server's update (`handleMoveEntity`), except that a
 /// hook resting on the ground stays so while the update does not lift it: the
 /// server's tracker can send the flag a tick behind the landing.
+#[inline]
 fn resting(was: bool, at: Vec3, target: [f64; 3], sent: bool) -> bool {
     sent || (was && target[1] <= at.y + 1.0e-3)
 }
@@ -1436,6 +1458,7 @@ impl HookLerp {
 }
 
 impl Hook {
+    #[inline]
     pub(super) fn id(&self) -> u32 {
         self.id
     }
@@ -1447,6 +1470,7 @@ impl Hook {
     }
 }
 impl RemoteHook {
+    #[inline]
     pub(super) fn id(&self) -> u32 {
         self.id
     }

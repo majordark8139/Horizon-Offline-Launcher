@@ -21,71 +21,99 @@ pub struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
 }
+#[cold]
+#[inline(never)]
+fn err_short(needed: usize, left: usize) -> Error {
+    Error::new(format!("needed {needed} bytes, {left} left"))
+}
+
 impl<'a> Reader<'a> {
+    #[inline]
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
+    #[inline]
     pub fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }
+    #[inline]
     pub fn position(&self) -> usize {
         self.pos
     }
     /// The bytes read since `start` (a `position()`).
+    #[inline]
     pub fn since(&self, start: usize) -> &'a [u8] {
         &self.data[start.min(self.pos)..self.pos]
     }
+    #[inline]
     pub fn rest(&mut self) -> &'a [u8] {
         let rest = &self.data[self.pos..];
         self.pos = self.data.len();
         rest
     }
+    #[inline]
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.remaining() < n {
-            return Err(Error::new(format!(
-                "needed {n} bytes, {} left",
-                self.remaining()
-            )));
+        let left = self.remaining();
+        if left < n {
+            return Err(err_short(n, left));
         }
         let out = &self.data[self.pos..self.pos + n];
         self.pos += n;
         Ok(out)
     }
+    #[inline]
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.bytes(N)?.try_into().expect("length checked"))
     }
+    #[inline]
     pub fn u8(&mut self) -> Result<u8> {
         Ok(self.array::<1>()?[0])
     }
+    #[inline]
     pub fn i8(&mut self) -> Result<i8> {
         Ok(self.u8()? as i8)
     }
+    #[inline]
     pub fn bool(&mut self) -> Result<bool> {
         Ok(self.u8()? != 0)
     }
+    #[inline]
     pub fn i16(&mut self) -> Result<i16> {
         Ok(i16::from_be_bytes(self.array()?))
     }
+    #[inline]
     pub fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_be_bytes(self.array()?))
     }
+    #[inline]
     pub fn i32(&mut self) -> Result<i32> {
         Ok(i32::from_be_bytes(self.array()?))
     }
+    #[inline]
     pub fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_be_bytes(self.array()?))
     }
+    #[inline]
     pub fn i64(&mut self) -> Result<i64> {
         Ok(i64::from_be_bytes(self.array()?))
     }
+    #[inline]
     pub fn f32(&mut self) -> Result<f32> {
         Ok(f32::from_be_bytes(self.array()?))
     }
+    #[inline]
     pub fn f64(&mut self) -> Result<f64> {
         Ok(f64::from_be_bytes(self.array()?))
     }
     /// VarInt.read: at most five 7-bit groups, least significant first.
+    #[inline]
     pub fn varint(&mut self) -> Result<i32> {
+        if let Some(&b) = self.data.get(self.pos)
+            && b & 0x80 == 0
+        {
+            self.pos += 1;
+            return Ok(i32::from(b));
+        }
         let mut value = 0u32;
         for i in 0..5 {
             let b = self.u8()?;
@@ -97,7 +125,14 @@ impl<'a> Reader<'a> {
         Err(Error::new("VarInt too big"))
     }
     /// VarLong.read: at most ten 7-bit groups.
+    #[inline]
     pub fn varlong(&mut self) -> Result<i64> {
+        if let Some(&b) = self.data.get(self.pos)
+            && b & 0x80 == 0
+        {
+            self.pos += 1;
+            return Ok(i64::from(b));
+        }
         let mut value = 0u64;
         for i in 0..10 {
             let b = self.u8()?;
@@ -124,7 +159,8 @@ impl<'a> Reader<'a> {
     pub fn string(&mut self, max: usize) -> Result<String> {
         let len = self.count(max.saturating_mul(3))?;
         let s = packet_utf8(self.bytes(len)?);
-        if s.encode_utf16().count() > max {
+        // Every UTF-8 byte sequence encodes at most as many UTF-16 units as bytes.
+        if s.len() > max && s.encode_utf16().count() > max {
             return Err(Error::new(format!("string longer than {max} chars")));
         }
         Ok(s)
@@ -133,6 +169,7 @@ impl<'a> Reader<'a> {
         let len = self.count(max)?;
         Ok(self.bytes(len)?.to_vec())
     }
+    #[inline]
     pub fn uuid(&mut self) -> Result<u128> {
         Ok(u128::from_be_bytes(self.array()?))
     }
@@ -150,13 +187,23 @@ impl<'a> Reader<'a> {
     }
     pub fn long_array(&mut self) -> Result<Vec<i64>> {
         let n = self.count(self.remaining() / 8)?;
-        (0..n).map(|_| self.i64()).collect()
+        let raw = self.bytes(n * 8)?;
+        let mut out = Vec::with_capacity(n);
+        for chunk in raw.chunks_exact(8) {
+            out.push(i64::from_be_bytes(chunk.try_into().expect("8 bytes")));
+        }
+        Ok(out)
     }
     pub fn fixed_longs(&mut self, n: usize) -> Result<Vec<i64>> {
         if self.remaining() < n * 8 {
             return Err(Error::new("fixed long array past the end"));
         }
-        (0..n).map(|_| self.i64()).collect()
+        let raw = self.bytes(n * 8)?;
+        let mut out = Vec::with_capacity(n);
+        for chunk in raw.chunks_exact(8) {
+            out.push(i64::from_be_bytes(chunk.try_into().expect("8 bytes")));
+        }
+        Ok(out)
     }
 }
 
@@ -164,6 +211,9 @@ impl<'a> Reader<'a> {
 /// sequences have Rust's maximal-subpart grouping, but Java consumes an encoded
 /// surrogate (including its truncated two-byte prefix) as one replacement.
 fn packet_utf8(mut bytes: &[u8]) -> String {
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        return valid.to_owned();
+    }
     let mut output = String::with_capacity(bytes.len());
     loop {
         match std::str::from_utf8(bytes) {
@@ -201,42 +251,55 @@ pub struct Writer {
     pub data: Vec<u8>,
 }
 impl Writer {
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
+    #[inline]
     pub fn u8(&mut self, v: u8) {
         self.data.push(v);
     }
+    #[inline]
     pub fn i8(&mut self, v: i8) {
         self.data.push(v as u8);
     }
+    #[inline]
     pub fn bool(&mut self, v: bool) {
         self.data.push(u8::from(v));
     }
+    #[inline]
     pub fn i16(&mut self, v: i16) {
         self.data.extend_from_slice(&v.to_be_bytes());
     }
+    #[inline]
     pub fn u16(&mut self, v: u16) {
         self.data.extend_from_slice(&v.to_be_bytes());
     }
+    #[inline]
     pub fn i32(&mut self, v: i32) {
         self.data.extend_from_slice(&v.to_be_bytes());
     }
+    #[inline]
     pub fn u32(&mut self, v: u32) {
         self.data.extend_from_slice(&v.to_be_bytes());
     }
+    #[inline]
     pub fn i64(&mut self, v: i64) {
         self.data.extend_from_slice(&v.to_be_bytes());
     }
+    #[inline]
     pub fn f32(&mut self, v: f32) {
         self.data.extend_from_slice(&v.to_be_bytes());
     }
+    #[inline]
     pub fn f64(&mut self, v: f64) {
         self.data.extend_from_slice(&v.to_be_bytes());
     }
+    #[inline]
     pub fn varint(&mut self, v: i32) {
         write_varint(&mut self.data, v);
     }
+    #[inline]
     pub fn varlong(&mut self, v: i64) {
         let mut v = v as u64;
         loop {
@@ -248,17 +311,21 @@ impl Writer {
             v >>= 7;
         }
     }
+    #[inline]
     pub fn string(&mut self, s: &str) {
         self.varint(s.len() as i32);
         self.data.extend_from_slice(s.as_bytes());
     }
+    #[inline]
     pub fn byte_array(&mut self, b: &[u8]) {
         self.varint(b.len() as i32);
         self.data.extend_from_slice(b);
     }
+    #[inline]
     pub fn bytes(&mut self, b: &[u8]) {
         self.data.extend_from_slice(b);
     }
+    #[inline]
     pub fn uuid(&mut self, v: u128) {
         self.data.extend_from_slice(&v.to_be_bytes());
     }
@@ -271,11 +338,13 @@ impl Writer {
     }
     pub fn long_array(&mut self, v: &[i64]) {
         self.varint(v.len() as i32);
+        self.data.reserve(v.len() * 8);
         for &l in v {
             self.i64(l);
         }
     }
 }
+#[inline]
 pub fn write_varint(out: &mut Vec<u8>, v: i32) {
     let mut v = v as u32;
     loop {
@@ -287,9 +356,20 @@ pub fn write_varint(out: &mut Vec<u8>, v: i32) {
         v >>= 7;
     }
 }
+#[inline]
 pub fn varint_size(v: i32) -> usize {
     let v = v as u32;
-    (1..5).find(|i| v >> (7 * i) == 0).unwrap_or(5)
+    if v >> 7 == 0 {
+        1
+    } else if v >> 14 == 0 {
+        2
+    } else if v >> 21 == 0 {
+        3
+    } else if v >> 28 == 0 {
+        4
+    } else {
+        5
+    }
 }
 
 /// A wire encoding for values of type `T` (vanilla's StreamCodec).
@@ -349,8 +429,12 @@ impl Codec<String> for Ident {
     fn read(r: &mut Reader) -> Result<String> {
         let value = r.string(32767)?;
         // A namespaced identifier (what vanilla writes) goes back as read.
-        let qualified = value.find(':').is_some_and(|i| i > 0);
-        let (namespace, path) = value.split_once(':').unwrap_or(("", &value));
+        let colon = value.find(':');
+        let qualified = colon.is_some_and(|i| i > 0);
+        let (namespace, path) = match colon {
+            Some(i) => (&value[..i], &value[i + 1..]),
+            None => ("", value.as_str()),
+        };
         let namespace = if namespace.is_empty() {
             "minecraft"
         } else {
@@ -358,10 +442,10 @@ impl Codec<String> for Ident {
         };
         if !namespace
             .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
-            || !path
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"/_.-".contains(&c))
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-'))
+            || !path.bytes().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'/' | b'_' | b'.' | b'-')
+            })
         {
             return Err(Error::new("invalid resource identifier"));
         }
@@ -500,11 +584,13 @@ impl Codec<[i32; 3]> for Pos {
         w.i64(pack_block_pos(*v))
     }
 }
+#[inline]
 pub fn pack_block_pos(p: [i32; 3]) -> i64 {
     ((i64::from(p[0]) & 0x3FF_FFFF) << 38)
         | ((i64::from(p[2]) & 0x3FF_FFFF) << 12)
         | (i64::from(p[1]) & 0xFFF)
 }
+#[inline]
 pub fn unpack_block_pos(v: i64) -> [i32; 3] {
     [
         (v >> 38) as i32,
@@ -554,21 +640,26 @@ impl Codec<Vec<u8>> for BitSet {
         w.byte_array(&v[..len])
     }
 }
+#[inline]
 pub fn bit(set: &[u8], i: usize) -> bool {
-    set.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 != 0)
+    set.get(i >> 3).is_some_and(|b| b >> (i & 7) & 1 != 0)
 }
+#[inline]
 pub fn set_bit(set: &mut Vec<u8>, i: usize) {
-    if set.len() <= i / 8 {
-        set.resize(i / 8 + 1, 0);
+    let byte = i >> 3;
+    if set.len() <= byte {
+        set.resize(byte + 1, 0);
     }
-    set[i / 8] |= 1 << (i % 8);
+    set[byte] |= 1 << (i & 7);
 }
 /// LpVec3: a low-precision velocity (Vec3.LP_STREAM_CODEC).
 pub struct LpVec3;
 impl LpVec3 {
+    #[inline]
     fn unpack(v: u64) -> f64 {
         ((v & 32767) as f64).min(32766.0) * 2.0 / 32766.0 - 1.0
     }
+    #[inline]
     fn pack(v: f64) -> u64 {
         ((v * 0.5 + 0.5) * 32766.0).round() as u64
     }
@@ -578,6 +669,7 @@ impl LpVec3 {
         Self::write(&v, &mut w);
         Self::read(&mut Reader::new(&w.data)).unwrap_or([0.0; 3])
     }
+    #[inline]
     fn sanitize(v: f64) -> f64 {
         if v.is_nan() {
             0.0
@@ -628,9 +720,11 @@ impl Codec<[f64; 3]> for LpVec3 {
     }
 }
 /// A degree angle sent as a byte (Mth.packDegrees / unpackDegrees).
+#[inline]
 pub fn pack_degrees(deg: f32) -> i8 {
     (deg * 256.0 / 360.0).floor() as i32 as i8
 }
+#[inline]
 pub fn unpack_degrees(b: i8) -> f32 {
     f32::from(b) * 360.0 / 256.0
 }

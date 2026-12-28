@@ -67,6 +67,7 @@ fn armor_stand_cart_shove(
 /// colour when undyed) takes the stack's `minecraft:dyed_color`, else that
 /// colour; any other layer stays white, dyed or not. The result is in the
 /// renderer's byte order (R and B swapped).
+#[inline]
 fn layer_color(undyed: Option<u32>, stack: Option<&ItemStack>) -> u32 {
     let dyed = stack
         .and_then(|s| s.data())
@@ -259,6 +260,9 @@ impl Game<'_> {
         &self,
         worn: [Option<(&str, Option<&ItemStack>)>; 4],
     ) -> Vec<(&Part, [f32; 4], u32, u32, bool)> {
+        if worn.iter().all(Option::is_none) {
+            return Vec::new();
+        }
         let assets = &self.armor_stand_assets;
         let emissive = self
             .res
@@ -266,7 +270,7 @@ impl Game<'_> {
             .emissive
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(4);
         for (item, layer) in worn
             .into_iter()
             .zip(["helmet", "chestplate", "leggings", "boots"])
@@ -278,7 +282,7 @@ impl Game<'_> {
                 .res
                 .items()
                 .get(item)
-                .and_then(|i| i.equip_asset.clone())
+                .and_then(|i| i.equip_asset.as_deref())
             else {
                 continue;
             };
@@ -287,7 +291,7 @@ impl Game<'_> {
             } else {
                 "humanoid"
             };
-            let Some(layers) = assets.equipment.get(&asset).and_then(|k| k.get(kind)) else {
+            let Some(layers) = assets.equipment.get(asset).and_then(|k| k.get(kind)) else {
                 continue;
             };
             let Some(part) = assets.player.get(layer) else {
@@ -311,7 +315,7 @@ impl Game<'_> {
             // trim layer over the armour.
             let cit = stack.and_then(|s| self.cit_worn_rule(Kind::Armor, s));
             for (i, (texture, undyed)) in layers.iter().enumerate() {
-                let Some(uv) = self.armor_layer_rect(cit, &asset, kind, texture) else {
+                let Some(uv) = self.armor_layer_rect(cit, asset, kind, texture) else {
                     continue;
                 };
                 let color = layer_color(*undyed, stack);
@@ -325,7 +329,7 @@ impl Game<'_> {
                 }
             }
             if let Some(r) = stack
-                .and_then(|s| assets.trim_texture(&asset, kind, s))
+                .and_then(|s| assets.trim_texture(asset, kind, s))
                 .and_then(|t| self.gui.atlas.sprites.get(&t.sprite()))
             {
                 out.push((part, [r.u0, r.v0, r.u1, r.v1], 0xFFFF_FFFF, overlay, false));
@@ -398,11 +402,14 @@ impl Game<'_> {
                 wanted.push(t);
             }
         }
+        if wanted.is_empty() {
+            return;
+        }
+        // Entries the atlas no longer has (rebuilt by a resource reload) are free.
+        let sprites = &self.gui.atlas.sprites;
+        self.trim_slots.retain(|(n, _)| sprites.contains_key(n));
         for t in wanted {
             let name = t.sprite();
-            // Entries the atlas no longer has (rebuilt by a resource reload) are free.
-            let sprites = &self.gui.atlas.sprites;
-            self.trim_slots.retain(|(n, _)| sprites.contains_key(n));
             if let Some(i) = self.trim_slots.iter().position(|e| e.0 == name) {
                 let e = self.trim_slots.remove(i);
                 self.trim_slots.push(e);
@@ -411,8 +418,7 @@ impl Game<'_> {
             let Some((w, h, rgba)) = t.generate(&self.armor_stand_assets.root) else {
                 continue;
             };
-            let used: Vec<usize> = self.trim_slots.iter().map(|e| e.1).collect();
-            let slot = match (0..TRIM_SLOTS).find(|i| !used.contains(i)) {
+            let slot = match (0..TRIM_SLOTS).find(|i| !self.trim_slots.iter().any(|e| e.1 == *i)) {
                 Some(free) => free,
                 None => {
                     let (old, slot) = self.trim_slots.remove(0);
@@ -593,8 +599,12 @@ impl Game<'_> {
                 }
                 t0 = t0.max(ta);
                 t1 = t1.min(tb);
+                if t0 > t1 {
+                    hit = false;
+                    break;
+                }
             }
-            if hit && t0 <= t1 && best.is_none_or(|b| t0 < b.1) {
+            if hit && best.is_none_or(|b| t0 < b.1) {
                 best = Some((i, t0, std::array::from_fn(|k| eye[k] + dir[k] * t0)));
             }
         }
@@ -899,6 +909,7 @@ impl Game<'_> {
     }
     pub(super) fn tick_armor_stands(&mut self) -> Result<()> {
         let mut dead = Vec::new();
+        let mut tops: Vec<BlockPos> = Vec::new();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
         for i in 0..self.armor_stands.len() {
@@ -932,7 +943,7 @@ impl Game<'_> {
                 binding: collision,
                 subject: None,
             };
-            let mut tops: Vec<BlockPos> = Vec::new();
+            tops.clear();
             if let Some(step) = a.tick_move(
                 &mut scene,
                 facts,
@@ -946,7 +957,7 @@ impl Game<'_> {
                     tops.push(pos)
                 });
             }
-            for pos in tops {
+            for &pos in &tops {
                 self.bubble_column_particles(pos);
             }
             let a = &mut self.armor_stands[i];
@@ -1005,6 +1016,9 @@ impl Game<'_> {
     /// physics (`Marker` or `NoGravity`, `ArmorStand.hasPhysics` / `noPhysics`)
     /// or one riding that cart does not shove it.
     fn push_rideable_minecarts(&mut self, i: usize) {
+        if self.carts.is_empty() {
+            return;
+        }
         let stand = &self.armor_stands[i];
         if stand.marker || stand.no_gravity {
             return;
@@ -1012,8 +1026,9 @@ impl Game<'_> {
         let stand_pos = stand.position;
         let stand_box = stand.bounds();
         let vehicle = stand.vehicle;
-        let mut applied = Vec::new();
-        for (j, cart) in self.carts.iter().enumerate() {
+        let mut stand_x = 0.0;
+        let mut stand_z = 0.0;
+        for cart in &mut self.carts {
             let Some(shove) = armor_stand_cart_shove(
                 stand_pos,
                 stand_box,
@@ -1024,12 +1039,6 @@ impl Game<'_> {
             ) else {
                 continue;
             };
-            applied.push((j, shove));
-        }
-        let mut stand_x = 0.0;
-        let mut stand_z = 0.0;
-        for (j, shove) in applied {
-            let cart = &mut self.carts[j];
             cart.velocity.x += shove.cart_x;
             cart.velocity.z += shove.cart_z;
             stand_x += shove.stand_x;
@@ -1049,19 +1058,22 @@ impl Game<'_> {
     /// still steps). `canDestroyEgg` wants mob griefing before the level's roll.
     fn armor_stand_turtle_eggs(&mut self, i: usize, landed: bool) -> Result<()> {
         let stand = &self.armor_stands[i];
-        if !stand.on_ground || self.remote.is_some() || self.options.execution_role.is_client() {
+        if !stand.on_ground
+            || self.remote.is_some()
+            || self.options.execution_role.is_client()
+            || !self.ui.rules.bool("mob_griefing")
+        {
             return Ok(());
         }
+        let tags = &self.res.items().block_tags;
+        let fences = tags.get("minecraft:fences");
+        let walls = tags.get("minecraft:walls");
+        let fence_gates = tags.get("minecraft:fence_gates");
         let p = stand.on_pos_legacy(|p| {
-            let name = &self.res.facts().get(self.world.block(p.x, p.y, p.z)).name;
-            let tags = &self.res.items().block_tags;
-            [
-                "minecraft:fences",
-                "minecraft:walls",
-                "minecraft:fence_gates",
-            ]
-            .iter()
-            .any(|t| tags.get(*t).is_some_and(|s| s.contains(&**name)))
+            let name = self.res.facts().get(self.world.block(p.x, p.y, p.z)).name.as_ref();
+            fences.is_some_and(|s| s.contains(name))
+                || walls.is_some_and(|s| s.contains(name))
+                || fence_gates.is_some_and(|s| s.contains(name))
         });
         for chance in [landed.then_some(3), Some(100)].into_iter().flatten() {
             let egg = self
@@ -1070,10 +1082,7 @@ impl Game<'_> {
                 .registry
                 .state(self.world.block(p.x, p.y, p.z))
                 .is_some_and(|s| s.name == "minecraft:turtle_egg");
-            if egg
-                && self.ui.rules.bool("mob_griefing")
-                && self.world.random.next_int_bound(chance).unwrap_or(1) == 0
-            {
+            if egg && self.world.random.next_int_bound(chance).unwrap_or(1) == 0 {
                 self.crack_turtle_egg([p.x, p.y, p.z])?;
             }
         }
@@ -1193,17 +1202,6 @@ impl Game<'_> {
         let assets = &self.armor_stand_assets;
         let sprites = &self.gui.atlas.sprites;
         let uv_of = |name: &str| sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
-        // A texture's OptiFine emissive overlay. The lock is read per lookup and let go:
-        // `wings_geometry` below reads it too.
-        let glow_of = |texture: &str| {
-            let emissive = self
-                .res
-                .mob_data()
-                .emissive
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            emissive.overlay(texture).and_then(uv_of)
-        };
         let Some(wood) = uv_of("entity/armorstand/armorstand") else {
             return;
         };
@@ -1214,7 +1212,11 @@ impl Game<'_> {
         // ArmorStandModel.setupAnim: the stand's pose and part visibility.
         apply_pose(&mut poses, &a.pose);
         // Item layers pose from the hidden arms too (`visible` only skips drawing).
-        let posed = poses.clone();
+        let posed = ((!a.show_arms || a.no_base_plate)
+            && (a.equipment[0].is_some()
+                || a.equipment[1].is_some()
+                || a.equipment[5].is_some()))
+        .then(|| poses.clone());
         let mut hide = |name: &str| {
             if poses.has(name) {
                 let pose = poses.get(name);
@@ -1245,7 +1247,18 @@ impl Game<'_> {
                 0,
                 out,
             );
-            if let Some(glow) = glow_of("entity/armorstand/armorstand") {
+            let glow = {
+                let emissive = self
+                    .res
+                    .mob_data()
+                    .emissive
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                emissive
+                    .overlay("entity/armorstand/armorstand")
+                    .and_then(uv_of)
+            };
+            if let Some(glow) = glow {
                 let full = horizon_client::mobs::render::FULL_BRIGHT;
                 put(
                     &mut skin,
@@ -1261,108 +1274,118 @@ impl Game<'_> {
                 );
             }
         }
-        self.armor_stand_items(a, model, base, &posed, packed, skin.as_deref_mut(), out);
-        // HumanoidArmorLayer: head, chest, legs, feet. One pose map for every layer
-        // (`reset` keeps its capacity).
-        let mut layer_poses = Poses::default();
-        for (slot, layer) in [
-            (5usize, "helmet"),
-            (4, "chestplate"),
-            (3, "leggings"),
-            (2, "boots"),
-        ] {
-            let Some(stack) = &a.equipment[slot] else {
-                continue;
-            };
-            let Some(asset) = self
+        let item_poses = posed.as_ref().unwrap_or(&poses);
+        self.armor_stand_items(a, model, base, item_poses, packed, skin.as_deref_mut(), out);
+        if a.equipment[2..=5].iter().any(Option::is_some) {
+            // Hold the emissive read lock once for all armor layers; dropped before wings_geometry.
+            let emissive = self
                 .res
-                .items()
-                .get(&stack.item)
-                .and_then(|i| i.equip_asset.clone())
-            else {
-                continue;
-            };
-            let kind = if layer == "leggings" {
-                "humanoid_leggings"
-            } else {
-                "humanoid"
-            };
-            let Some(layers) = assets.equipment.get(&asset).and_then(|k| k.get(kind)) else {
-                continue;
-            };
-            let Some(part) = assets.layers.get(&(layer, a.small)) else {
-                continue;
-            };
-            // ArmorStandRenderer's HumanoidArmorLayer: the armour glint
-            // when `stack.hasFoil()`, as on a living entity.
-            let item_glint = self
-                .res
-                .items()
-                .enchantments
-                .props
-                .get(&stack.item)
-                .is_some_and(|p| p.glint);
-            let overlay = if stack.has_foil(item_glint) {
-                horizon_client::mobs::render::ARMOR_GLINT
-            } else {
-                0
-            };
-            // ArmorStandArmorModel.setupAnim: the same pose as the stand.
-            layer_poses.reset(part);
-            apply_pose(&mut layer_poses, &a.pose);
-            // EquipmentLayerRenderer: every layer of the asset, the leather overlay
-            // too; the shader glint goes on the first layer only (renderShaderGlint).
-            let cit = self.cit_worn_rule(Kind::Armor, stack);
-            for (i, (texture, undyed)) in layers.iter().enumerate() {
-                let Some(uv) = self.armor_layer_rect(cit, &asset, kind, texture) else {
+                .mob_data()
+                .emissive
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // HumanoidArmorLayer: head, chest, legs, feet. One pose map for every layer
+            // (`reset` keeps its capacity).
+            let mut layer_poses = Poses::default();
+            for (slot, layer) in [
+                (5usize, "helmet"),
+                (4, "chestplate"),
+                (3, "leggings"),
+                (2, "boots"),
+            ] {
+                let Some(stack) = &a.equipment[slot] else {
                     continue;
                 };
-                let color = layer_color(*undyed, Some(stack));
-                put(
-                    &mut skin,
-                    part,
-                    base,
-                    &layer_poses,
-                    uv,
-                    0.0,
-                    color,
-                    packed,
-                    if i == 0 { overlay } else { 0 },
-                    out,
-                );
-                // The layer's OptiFine emissive overlay, full bright without the glint.
-                if let Some(glow) = glow_of(texture) {
+                let Some(asset) = self
+                    .res
+                    .items()
+                    .get(&stack.item)
+                    .and_then(|i| i.equip_asset.as_deref())
+                else {
+                    continue;
+                };
+                let kind = if layer == "leggings" {
+                    "humanoid_leggings"
+                } else {
+                    "humanoid"
+                };
+                let Some(layers) = assets.equipment.get(asset).and_then(|k| k.get(kind)) else {
+                    continue;
+                };
+                let Some(part) = assets.layers.get(&(layer, a.small)) else {
+                    continue;
+                };
+                // ArmorStandRenderer's HumanoidArmorLayer: the armour glint
+                // when `stack.hasFoil()`, as on a living entity.
+                let item_glint = self
+                    .res
+                    .items()
+                    .enchantments
+                    .props
+                    .get(&stack.item)
+                    .is_some_and(|p| p.glint);
+                let overlay = if stack.has_foil(item_glint) {
+                    horizon_client::mobs::render::ARMOR_GLINT
+                } else {
+                    0
+                };
+                // ArmorStandArmorModel.setupAnim: the same pose as the stand.
+                layer_poses.reset(part);
+                apply_pose(&mut layer_poses, &a.pose);
+                // EquipmentLayerRenderer: every layer of the asset, the leather overlay
+                // too; the shader glint goes on the first layer only (renderShaderGlint).
+                let cit = self.cit_worn_rule(Kind::Armor, stack);
+                for (i, (texture, undyed)) in layers.iter().enumerate() {
+                    let Some(uv) = self.armor_layer_rect(cit, asset, kind, texture) else {
+                        continue;
+                    };
+                    let color = layer_color(*undyed, Some(stack));
                     put(
                         &mut skin,
                         part,
                         base,
                         &layer_poses,
-                        glow,
+                        uv,
                         0.0,
                         color,
-                        horizon_client::mobs::render::FULL_BRIGHT,
-                        0,
+                        packed,
+                        if i == 0 { overlay } else { 0 },
+                        out,
+                    );
+                    // The layer's OptiFine emissive overlay, full bright without the glint.
+                    if let Some(glow) = emissive.overlay(texture).and_then(uv_of) {
+                        put(
+                            &mut skin,
+                            part,
+                            base,
+                            &layer_poses,
+                            glow,
+                            0.0,
+                            color,
+                            horizon_client::mobs::render::FULL_BRIGHT,
+                            0,
+                            out,
+                        );
+                    }
+                }
+                // EquipmentLayerRenderer: the trim layer over the armour.
+                if let Some(trim) = assets
+                    .trim_texture(asset, kind, stack)
+                    .and_then(|t| uv_of(&t.sprite()))
+                {
+                    put(
+                        &mut skin,
+                        part,
+                        base,
+                        &layer_poses,
+                        trim,
+                        0.0,
+                        0xFFFF_FFFF,
+                        packed,
+                        overlay,
                         out,
                     );
                 }
-            }
-            // EquipmentLayerRenderer: the trim layer over the armour.
-            if let Some(trim) = assets
-                .trim_texture(&asset, kind, stack)
-                .and_then(|t| uv_of(&t.sprite()))
-            {
-                put(
-                    &mut skin,
-                    part,
-                    base,
-                    &layer_poses,
-                    trim,
-                    0.0,
-                    0xFFFF_FFFF,
-                    packed,
-                    overlay,
-                    out,
-                );
             }
         }
         // WingsLayer: ArmorStandRenderer adds it after the armour layers. A stand
@@ -1428,6 +1451,7 @@ impl Game<'_> {
 /// `equippable` slot is `equip` (`SmithingScreen.updateArmorStandPreview`):
 /// worn in a head, chest, legs or feet slot, else (no `equippable`, or any
 /// other slot: main hand, off hand, body, saddle) held in the left hand.
+#[inline]
 fn preview_slot(equip: Option<&str>) -> usize {
     match equip {
         Some("feet") => 2,
@@ -1464,6 +1488,7 @@ fn apply_pose(poses: &mut Poses, pose: &[[f32; 3]; 6]) {
         }
     }
 }
+#[inline]
 fn overlaps(a: Aabb, b: Aabb) -> bool {
     let (a0, a1, b0, b1) = (
         a.min_position(),

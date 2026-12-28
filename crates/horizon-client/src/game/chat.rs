@@ -25,6 +25,7 @@ use std::{
 /// The tree the chat parses and completes with: `Remote::chat_tree`, which is
 /// a server's, once it has sent one (ClientPacketListener.commands), else the
 /// game's own, plus the commands native mods own (`chat_tree_for`).
+#[inline]
 pub(super) fn chat_tree(
     remote: &Option<super::remote::Remote>,
 ) -> &horizon_client::command::Dispatcher {
@@ -103,12 +104,14 @@ pub struct TimeMarker {
     pub show: bool,
 }
 impl TimeMarker {
+    #[inline]
     pub fn occurs_at(&self, total: i64) -> bool {
         match self.period {
             Some(p) => self.ticks == total.rem_euclid(p),
             None => self.ticks == total,
         }
     }
+    #[inline]
     pub fn resolve(&self, total: i64) -> i64 {
         match self.period {
             Some(p) => {
@@ -185,6 +188,7 @@ pub struct UiState {
 }
 
 impl UiState {
+    #[inline]
     pub fn hud_mode(&self) -> super::native_client_services::HudMode {
         use super::native_client_services::HudMode;
         match (self.hide_gui, self.show_hand_when_hidden) {
@@ -194,17 +198,20 @@ impl UiState {
         }
     }
 
+    #[inline]
     pub fn set_hud_mode(&mut self, mode: super::native_client_services::HudMode) {
         use super::native_client_services::HudMode;
         self.hide_gui = mode != HudMode::AllVisible;
         self.show_hand_when_hidden = mode == HudMode::NoHud;
     }
 
+    #[inline]
     pub fn hand_hidden(&self) -> bool {
         self.hide_gui && !self.show_hand_when_hidden
     }
 
     /// The effective first-person hand gate, before per-hand mod cancellation.
+    #[inline]
     pub fn hands_drawn(
         &self,
         spectator: bool,
@@ -498,9 +505,15 @@ fn block_properties(registry: &'static BlockRegistry) -> Arc<BlockProperties> {
         let Some(state) = registry.state(BlockStateId(id as u32)) else {
             continue;
         };
-        let props = blocks.entry(state.name.clone()).or_default();
+        if !blocks.contains_key(&state.name) {
+            blocks.insert(state.name.clone(), BTreeMap::new());
+        }
+        let props = blocks.get_mut(&state.name).unwrap();
         for (k, v) in &state.properties {
-            let values = props.entry(k.clone()).or_default();
+            if !props.contains_key(k) {
+                props.insert(k.clone(), Vec::new());
+            }
+            let values = props.get_mut(k).unwrap();
             if !values.contains(v) {
                 values.push(v.clone());
             }
@@ -551,11 +564,13 @@ fn json_ids_of_every_namespace(root: &Path, kind: &str) -> Vec<String> {
         .collect();
     // A prepared root's namespaces live in its data file, not on the disk.
     if let Some(files) = horizon_core::prepared_files::files_under(&data) {
-        namespaces.extend(
-            files
-                .iter()
-                .filter_map(|f| Some(f.split_once('/')?.0.to_owned())),
-        );
+        for f in files {
+            if let Some((ns, _)) = f.split_once('/')
+                && !namespaces.contains(ns)
+            {
+                namespaces.insert(ns.to_owned());
+            }
+        }
     }
     let mut out: Vec<String> = namespaces
         .iter()
@@ -1814,9 +1829,11 @@ impl Game<'_> {
         // does not model, and (like vanilla's codec) omits rate, partial tick and
         // pause while they have their defaults.
         let path = self.world_root.join("data/minecraft/world_clocks.dat");
-        let existing = horizon_client::save::read_dat(&path);
-        let mut data = match existing.as_ref().and_then(|r| r.get("data")) {
-            Some(d @ Tag::Compound(_)) => d.clone(),
+        let mut data = match horizon_client::save::read_dat(&path) {
+            Some(Tag::Compound(mut r)) => match r.remove(&"data".into()) {
+                Some(d @ Tag::Compound(_)) => d,
+                _ => Tag::Compound(Default::default()),
+            },
             _ => Tag::Compound(Default::default()),
         };
         let mut clock = match data.get("minecraft:overworld") {

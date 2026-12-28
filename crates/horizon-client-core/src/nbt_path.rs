@@ -40,9 +40,11 @@ pub struct NbtPath {
     ends: Vec<usize>,
 }
 
+#[inline]
 fn key(s: &str) -> JavaString {
     JavaString::from(s)
 }
+#[inline]
 fn get_child<'a>(c: &'a Compound, name: &str) -> Option<&'a Tag> {
     c.get(&key(name))
 }
@@ -81,6 +83,7 @@ fn elements(tag: &Tag) -> Option<Vec<Tag>> {
 }
 /// `DoubleTag.intValue` / `FloatTag.intValue` floor before the i32 conversion;
 /// integral tags use their intValue narrowing. Byte arrays then keep the low byte.
+#[inline]
 pub fn int_value(t: &Tag) -> Option<i32> {
     Some(match t {
         Tag::Byte(v) => i32::from(*v),
@@ -93,6 +96,7 @@ pub fn int_value(t: &Tag) -> Option<i32> {
     })
 }
 /// `FloatTag.longValue` truncates; `DoubleTag.longValue` floors before narrowing.
+#[inline]
 fn long_value(t: &Tag) -> Option<i64> {
     Some(match t {
         Tag::Byte(v) => i64::from(*v),
@@ -112,6 +116,7 @@ enum ElementKind {
 }
 impl ElementKind {
     // Admission only: arrays require NumericTag; lists accept every tag type.
+    #[inline]
     fn accepts(self, value: &Tag) -> bool {
         matches!(self, Self::List)
             || matches!(
@@ -188,9 +193,11 @@ impl NbtPath {
         }
         Ok(p)
     }
+    #[inline]
     pub fn as_str(&self) -> &str {
         &self.original
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }

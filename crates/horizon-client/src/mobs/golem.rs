@@ -17,6 +17,7 @@ use crate::projectiles::{Projectile, ProjectileKind};
 use horizon_core::{geometry::Vec3, random::RandomSource};
 
 /// `Enemy` monsters an iron golem goes after (never creepers).
+#[inline]
 pub(super) fn golem_prey(s: &super::Seen) -> bool {
     s.hostile && s.species != Species::Creeper
 }
@@ -105,6 +106,7 @@ pub fn register_iron(m: &mut Mob) {
     m.ai.targets.add(4, ResetUniversalAnger::default());
 }
 /// `SectionPos.of`: the section a position is in.
+#[inline]
 fn section_of(p: Vec3) -> [i32; 3] {
     [
         (p.x.floor() as i32) >> 4,
@@ -113,6 +115,7 @@ fn section_of(p: Vec3) -> [i32; 3] {
     ]
 }
 /// `SectionPos.center` as `Vec3.atBottomCenterOf` reads it.
+#[inline]
 fn section_center(s: [i32; 3]) -> [f64; 3] {
     [
         f64::from(s[0] * 16 + 8) + 0.5,
@@ -187,20 +190,22 @@ fn towards_villager_who_wants_golem(m: &mut Mob, cx: &mut Cx) -> Option<[f64; 3]
 fn towards_poi(m: &mut Mob, cx: &mut Cx) -> Option<[f64; 3]> {
     let villages = village_sections(m, cx.w);
     let here = section_of(m.position);
-    let mut sections = Vec::new();
+    let mut sections = [[0i32; 3]; 125];
+    let mut len = 0usize;
     for z in here[2] - 2..=here[2] + 2 {
         for y in here[1] - 2..=here[1] + 2 {
             for x in here[0] - 2..=here[0] + 2 {
                 if sections_to_village(&villages, [x, y, z]) == 0 {
-                    sections.push([x, y, z]);
+                    sections[len] = [x, y, z];
+                    len += 1;
                 }
             }
         }
     }
-    if sections.is_empty() {
+    if len == 0 {
         return None;
     }
-    let s = sections[cx.lr.next_int_bound(sections.len() as i32).unwrap_or(0) as usize];
+    let s = sections[cx.lr.next_int_bound(len as i32).unwrap_or(0) as usize];
     let taken = others_tickets(m, cx.w);
     let pois = occupied_pois_in_range(
         cx.w,
@@ -413,6 +418,7 @@ pub fn iron_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     ));
 }
 /// `Level.broadcastEntityEvent` for an iron golem (guests run `client_event`).
+#[inline]
 fn entity_event(m: &Mob, event: i8, cx: &mut Cx) {
     cx.events.push(MobEvent::EntityEvent {
         mob: m.id,
@@ -452,6 +458,7 @@ pub fn iron_ai_step(m: &mut Mob, w: &MobWorld) {
     super::tame::update_persistent_anger(m, w);
 }
 /// `Crackiness.GOLEM` texture for the health left.
+#[inline]
 pub fn crackiness(m: &Mob) -> Option<&'static str> {
     let f = m.health / m.attrs.max_health;
     if f < 0.25 {
@@ -464,6 +471,7 @@ pub fn crackiness(m: &Mob) -> Option<&'static str> {
         None
     }
 }
+#[inline]
 fn triangle_wave(x: f32, period: f32) -> f32 {
     ((x % period) - period * 0.5).abs() / (period * 0.5) * 2.0 - 1.0
 }
@@ -475,9 +483,11 @@ pub fn iron_anim(m: &Mob, s: &State, p: &mut Poses) {
         0.0
     };
     let (pos, speed) = (s.pos, s.speed);
+    let wave = triangle_wave(pos, 13.0);
     if attack > 0.0 {
-        p.xrot("right_arm", -2.0 + 1.5 * triangle_wave(attack, 10.0));
-        p.xrot("left_arm", -2.0 + 1.5 * triangle_wave(attack, 10.0));
+        let arm = -2.0 + 1.5 * triangle_wave(attack, 10.0);
+        p.xrot("right_arm", arm);
+        p.xrot("left_arm", arm);
     } else if m.extra.counter > 0 {
         p.xrot(
             "right_arm",
@@ -485,15 +495,20 @@ pub fn iron_anim(m: &Mob, s: &State, p: &mut Poses) {
         );
         p.xrot("left_arm", 0.0);
     } else {
-        p.xrot("right_arm", (-0.2 + 1.5 * triangle_wave(pos, 13.0)) * speed);
-        p.xrot("left_arm", (-0.2 - 1.5 * triangle_wave(pos, 13.0)) * speed);
+        let w = 1.5 * wave;
+        p.xrot("right_arm", (-0.2 + w) * speed);
+        p.xrot("left_arm", (-0.2 - w) * speed);
     }
-    p.yrot("head", s.y_rot.to_radians());
-    p.xrot("head", s.x_rot.to_radians());
-    p.xrot("right_leg", -1.5 * triangle_wave(pos, 13.0) * speed);
-    p.xrot("left_leg", 1.5 * triangle_wave(pos, 13.0) * speed);
-    p.yrot("right_leg", 0.0);
-    p.yrot("left_leg", 0.0);
+    let head = p.get("head");
+    head[4] = s.y_rot.to_radians();
+    head[3] = s.x_rot.to_radians();
+    let leg = 1.5 * wave * speed;
+    let rl = p.get("right_leg");
+    rl[3] = -leg;
+    rl[4] = 0.0;
+    let ll = p.get("left_leg");
+    ll[3] = leg;
+    ll[4] = 0.0;
 }
 
 pub fn register_snow(m: &mut Mob) {
@@ -555,31 +570,38 @@ pub fn snow_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if !w.mob_griefing {
         return;
     }
-    let mut placed = Vec::new();
+    let mut placed = [[0i32; 3]; 4];
+    let mut placed_len = 0usize;
+    let mut snow_state = None;
     for i in 0..4 {
         let xx = (m.position.x + f64::from((i % 2 * 2 - 1) as f32 * 0.25)).floor() as i32;
         let zz = (m.position.z + f64::from((i / 2 % 2 * 2 - 1) as f32 * 0.25)).floor() as i32;
+        let pos = [xx, y, zz];
+        if placed[..placed_len].contains(&pos) {
+            continue;
+        }
         let here = w.facts.get(w.world.block(xx, y, zz));
+        if here.name.as_ref() != "minecraft:air" {
+            continue;
+        }
         let below = w.facts.get(w.world.block(xx, y - 1, zz));
         // SnowLayerBlock.canSurvive: a full top face, not ice.
         let ice = matches!(
             below.name.as_ref(),
             "minecraft:ice" | "minecraft:packed_ice" | "minecraft:barrier"
         );
-        if here.name.as_ref() == "minecraft:air"
-            && below.full_collision
-            && !ice
-            && !placed.contains(&[xx, y, zz])
-        {
-            placed.push([xx, y, zz]);
+        if below.full_collision && !ice {
+            placed[placed_len] = pos;
+            placed_len += 1;
             events.push(MobEvent::SetBlockName {
                 mob: Some(m.id),
-                pos: [xx, y, zz],
+                pos,
                 name: "minecraft:snow",
                 effect: false,
                 flags: horizon_world::level::flags::UPDATE_ALL,
             });
-            if let Some(state) = w.registry.default_state("minecraft:snow") {
+            let state = *snow_state.get_or_insert_with(|| w.registry.default_state("minecraft:snow"));
+            if let Some(state) = state {
                 events.push(MobEvent::GameEvent {
                     event: "minecraft:block_place",
                     at: [f64::from(xx) + 0.5, f64::from(y) + 0.5, f64::from(zz) + 0.5],

@@ -3718,19 +3718,23 @@ impl Game<'_> {
         // then clearOrCountMatchingItems visits the crafting grid and carried stack.
         let mut removed = 0i32;
         let mut budget = if max < 0 { i32::MAX } else { max };
-        let all = |g: &Self| -> Vec<Option<ItemStack>> {
-            let mut v: Vec<Option<ItemStack>> = g.inventory.clone();
-            v.extend(g.armor.iter().rev().cloned());
-            v.push(g.offhand.clone());
-            v.extend(g.craft_grid.iter().cloned());
-            v.push(g.carried.clone());
-            v
-        };
-        let matching: Vec<bool> = all(self)
+        let count = self.inventory.len()
+            + self.armor.len()
+            + 1
+            + self.craft_grid.len()
+            + 1;
+        let mut matching = Vec::with_capacity(count);
+        for s in self
+            .inventory
             .iter()
-            .map(|s| s.as_ref().is_some_and(|s| self.stack_matches(predicate, s)))
-            .collect();
-        let mut slots: Vec<&mut Option<ItemStack>> = Vec::new();
+            .chain(self.armor.iter().rev())
+            .chain(std::iter::once(&self.offhand))
+            .chain(self.craft_grid.iter())
+            .chain(std::iter::once(&self.carried))
+        {
+            matching.push(s.as_ref().is_some_and(|s| self.stack_matches(predicate, s)));
+        }
+        let mut slots: Vec<&mut Option<ItemStack>> = Vec::with_capacity(matching.len());
         slots.extend(self.inventory.iter_mut());
         slots.extend(self.armor.iter_mut().rev());
         slots.push(&mut self.offhand);
@@ -3938,7 +3942,7 @@ impl Game<'_> {
     pub(super) fn tag_entries(&self, registry: &str, tag: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut pending = vec![tag.to_owned()];
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = horizon_client::fast_hash::FxHashSet::default();
         while let Some(t) = pending.pop() {
             if !seen.insert(t.clone()) {
                 continue;

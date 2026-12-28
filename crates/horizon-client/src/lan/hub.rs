@@ -254,6 +254,50 @@ pub struct AttachmentSnapshot {
     pub holder: Holder,
 }
 
+fn stack_with(
+    sync: &Arc<SyncData>,
+    item_ids: &mut crate::fast_hash::FxHashMap<Arc<str>, i32>,
+    s: &Option<ItemStack>,
+) -> Option<horizon_protocol::item::Stack> {
+    let item = &s.as_ref()?.item;
+    let id = if let Some(&id) = item_ids.get(item) {
+        id
+    } else {
+        let id = sync
+            .builtin
+            .get("minecraft:item")
+            .and_then(|i| i.id(item))
+            .unwrap_or(0);
+        item_ids.insert(item.clone(), id);
+        id
+    };
+    // The stacks inside it (a bundle's contents, a crossbow's projectiles)
+    // have ids of their own.
+    let item_id = |name: &str| {
+        if name == &**item {
+            return id;
+        }
+        sync.builtin
+            .get("minecraft:item")
+            .and_then(|i| i.id(name))
+            .unwrap_or(0)
+    };
+    stack_to_network(item_id, |registry, name| sync.id(registry, name), s)
+}
+
+#[inline]
+fn guest_menu_slot_ref(g: &Guest, slot: usize) -> Option<&ItemStack> {
+    match slot {
+        0 => g.craft_result.as_ref(),
+        1..=4 => g.craft_grid[slot - 1].as_ref(),
+        5..=8 => g.armor[slot - 5].as_ref(),
+        9..=35 => g.inventory.get(slot).and_then(Option::as_ref),
+        36..=44 => g.inventory.get(slot - 36).and_then(Option::as_ref),
+        45 => g.offhand.as_ref(),
+        _ => None,
+    }
+}
+
 /// Queues `holders` as snapshots for `player`.
 fn queue_snapshots(
     snapshots: &mut Vec<AttachmentSnapshot>,
@@ -406,8 +450,8 @@ pub struct Hub {
     chat_type: i32,
     dimension_type: i32,
     clock_ids: Vec<i32>,
-    item_ids: std::collections::HashMap<Arc<str>, i32>,
-    entity_types: std::collections::HashMap<String, i32>,
+    item_ids: crate::fast_hash::FxHashMap<Arc<str>, i32>,
+    entity_types: crate::fast_hash::FxHashMap<String, i32>,
     /// Each level's tracked entities, by dimension.
     entities: std::collections::HashMap<String, Entities>,
     /// Each level's entities that joined it after its tracking pass, as they
@@ -561,8 +605,9 @@ fn yellow_names(key: &str, names: Vec<Tag>) -> Tag {
 }
 
 /// An entity type's registry id, remembered once looked up.
+#[inline]
 fn entity_type(
-    types: &mut std::collections::HashMap<String, i32>,
+    types: &mut crate::fast_hash::FxHashMap<String, i32>,
     sync: &SyncData,
     kind: &str,
 ) -> Option<i32> {
@@ -576,6 +621,7 @@ fn entity_type(
 
 /// ChunkTrackingView.contains: the chunks a player at (cx, cz) with view
 /// distance `r` is sent (isWithinDistance with the neighbours' buffer).
+#[inline]
 fn tracked(cx: i32, cz: i32, r: i32, x: i32, z: i32) -> bool {
     let dx = i64::from(((x - cx).abs() - 2).max(0));
     let dz = i64::from(((z - cz).abs() - 2).max(0));
@@ -781,21 +827,7 @@ impl Hub {
         id
     }
     pub fn stack(&mut self, s: &Option<ItemStack>) -> Option<horizon_protocol::item::Stack> {
-        let item = s.as_ref()?.item.clone();
-        let id = self.item_id(&item);
-        let sync = self.sync.clone();
-        // The stacks inside it (a bundle's contents, a crossbow's projectiles)
-        // have ids of their own.
-        let item_id = |name: &str| {
-            if name == &*item {
-                return id;
-            }
-            sync.builtin
-                .get("minecraft:item")
-                .and_then(|i| i.id(name))
-                .unwrap_or(0)
-        };
-        stack_to_network(item_id, |registry, name| sync.id(registry, name), s)
+        stack_with(&self.sync, &mut self.item_ids, s)
     }
 
     /// `PlayerList.broadcastAll`: send a packet to every placed player.
@@ -807,8 +839,13 @@ impl Hub {
             return;
         }
         let body = packet.encode();
-        for g in self.guests.iter().filter(|g| g.placed) {
-            g.sender.send(body.clone());
+        let mut iter = self.guests.iter().filter(|g| g.placed);
+        if let Some(mut prev) = iter.next() {
+            for g in iter {
+                prev.sender.send(body.clone());
+                prev = g;
+            }
+            prev.sender.send(body);
         }
     }
     /// [`Self::broadcast`] to the held players as well, which keep a picture of
@@ -3022,23 +3059,24 @@ impl Hub {
                 .filter_map(|k| world.chunks.get(k).map(|c| &**c))
                 .collect();
             self.encoder.warm(&columns);
+            let mut viewers = Vec::new();
             for chunk in columns {
                 let key = (chunk.x, chunk.z);
                 if let Some(far) = self.far.as_mut() {
                     far.changed(key.0, key.1);
                 }
-                let viewers: Vec<usize> = (0..self.guests.len())
-                    .filter(|&i| {
-                        self.watches(&self.guests[i]) && self.guests[i].sent_chunks.contains(&key)
-                    })
-                    .collect();
-                if viewers.is_empty() {
+                viewers.clear();
+                viewers.extend((0..self.guests.len()).filter(|&i| {
+                    self.watches(&self.guests[i]) && self.guests[i].sent_chunks.contains(&key)
+                }));
+                let Some((&last, rest)) = viewers.split_last() else {
                     continue;
-                }
+                };
                 let body = self.encoder.body_in(chunk, world);
-                for &i in &viewers {
+                for &i in rest {
                     self.guests[i].sender.send(body.clone());
                 }
+                self.guests[last].sender.send(body);
                 if recording {
                     // The prediction's replay excuses a client near the column: any of its blocks may have
                     // changed, so the one nearest the player stands for them.
@@ -3088,18 +3126,18 @@ impl Hub {
                 .or_default()
                 .push(p);
         }
+        let mut viewers = Vec::new();
         for ((sx, sy, sz), positions) in sections {
             if let Some(far) = self.far.as_mut() {
                 far.changed(sx, sz);
             }
-            let viewers: Vec<usize> = (0..self.guests.len())
-                .filter(|&i| {
-                    self.watches(&self.guests[i]) && self.guests[i].sent_chunks.contains(&(sx, sz))
-                })
-                .collect();
-            if viewers.is_empty() {
+            viewers.clear();
+            viewers.extend((0..self.guests.len()).filter(|&i| {
+                self.watches(&self.guests[i]) && self.guests[i].sent_chunks.contains(&(sx, sz))
+            }));
+            let Some((&last, rest)) = viewers.split_last() else {
                 continue;
-            }
+            };
             let packet = if positions.len() == 1 {
                 let (x, y, z) = positions[0];
                 C::BlockUpdate(play::BlockUpdate {
@@ -3122,9 +3160,10 @@ impl Hub {
                 })
             };
             let body = packet.encode();
-            for &i in &viewers {
+            for &i in rest {
                 self.guests[i].sender.send(body.clone());
             }
+            self.guests[last].sender.send(body);
             if recording {
                 for &i in &viewers {
                     let g = &mut self.guests[i];
@@ -3164,9 +3203,10 @@ impl Hub {
                     tag,
                 })
                 .encode();
-                for &i in &viewers {
+                for &i in rest {
                     self.guests[i].sender.send(body.clone());
                 }
+                self.guests[last].sender.send(body);
             }
         }
     }
@@ -3187,20 +3227,19 @@ impl Hub {
             let effect = effect.trim_start_matches("minecraft:");
             // MobEffect.particleFactory: the omens have their own particles,
             // the others an entity effect in their colour (faint if ambient).
-            let (name, data) = match effect {
-                "trial_omen" | "raid_omen" => (effect, None),
+            let (full_name, data) = match effect {
+                "trial_omen" => ("minecraft:trial_omen", None),
+                "raid_omen" => ("minecraft:raid_omen", None),
                 _ => {
                     let Some(def) = crate::brewing::effect(effect) else {
                         continue;
                     };
                     let alpha = if ambient { 38 } else { 255 };
                     let argb = (alpha << 24) | def.color as i32;
-                    ("entity_effect", Some(ParticleData::Color(argb)))
+                    ("minecraft:entity_effect", Some(ParticleData::Color(argb)))
                 }
             };
-            let Some(id) =
-                self.registry_id("minecraft:particle_type", &format!("minecraft:{name}"))
-            else {
+            let Some(id) = self.registry_id("minecraft:particle_type", full_name) else {
                 continue;
             };
             particles.push(Particle { id, data });
@@ -3312,30 +3351,6 @@ impl Hub {
         }
     }
 
-    fn equipment_of(
-        &mut self,
-        main: &Option<ItemStack>,
-        off: &Option<ItemStack>,
-        armor: [&Option<ItemStack>; 4],
-    ) -> Vec<(u8, Option<horizon_protocol::item::Stack>)> {
-        // Armor is stored head..feet; the wire slots are feet(2) legs(3) chest(4) head(5).
-        let mut out = Vec::new();
-        let slots = [
-            (0u8, main),
-            (1, off),
-            (5, armor[0]),
-            (4, armor[1]),
-            (3, armor[2]),
-            (2, armor[3]),
-        ];
-        for (slot, item) in slots {
-            if item.is_some() {
-                out.push((slot, self.stack(item)));
-            }
-        }
-        out
-    }
-
     /// Whether an entity is tracked by the current dimension's level.
     pub fn tracks(&self, id: i32) -> bool {
         self.entities
@@ -3405,53 +3420,59 @@ impl Hub {
 
     /// All entities as one client sees them: the world's and the other players.
     fn track_entities(&mut self, ctx: &mut TickCtx) {
-        let mut all: Vec<EntityState> = Vec::with_capacity(ctx.entities.len() + self.guests.len());
-        let placed: Vec<usize> = (0..self.guests.len())
-            .filter(|&i| self.here(&self.guests[i]))
-            .collect();
-        let guest_states: Vec<_> = placed
-            .into_iter()
-            .map(|i| {
-                let (main, off, armor) = {
-                    let g = &self.guests[i];
-                    (
-                        g.inventory.get(g.selected).cloned().flatten(),
-                        g.offhand.clone(),
-                        g.armor.clone(),
-                    )
-                };
-                let equipment =
-                    self.equipment_of(&main, &off, [&armor[0], &armor[1], &armor[2], &armor[3]]);
+        const EMPTY_SLOT: Option<ItemStack> = None;
+        let mut all: Vec<EntityState> = Vec::with_capacity(self.guests.len());
+        for i in 0..self.guests.len() {
+            if !self.here(&self.guests[i]) {
+                continue;
+            }
+            let equipment = {
                 let g = &self.guests[i];
-                let mut state = self.player_state(
-                    g.entity_id,
-                    g.uuid,
-                    g.position,
-                    (g.yaw, g.pitch, g.head_yaw),
-                    g.on_ground,
-                    (g.sneaking, g.sprinting, g.sleeping),
-                    guest_body(g),
-                    g.living_flags,
-                    g.bed,
-                    g.info.model_customisation,
-                    g.health,
-                    equipment,
-                    g.motion
-                        .as_ref()
-                        .map(|m| super::attributes::syncable(&m.attributes))
-                        .unwrap_or_default(),
-                    &g.effects.list,
-                );
-                state.spectator = g.spectator();
-                state.watching = g.watching;
-                state.hidden = self.hidden.get(&g.uuid).copied();
-                stuck_meta(&mut state, g.stuck);
-                frozen_meta(&mut state, g.motion.as_ref().map_or(0, |m| m.ticks_frozen));
-                shoulder_meta(&mut state, g.shoulders);
-                state
-            })
-            .collect();
-        all.extend(guest_states);
+                let main = g.inventory.get(g.selected).unwrap_or(&EMPTY_SLOT);
+                let slots = [
+                    (0u8, main),
+                    (1, &g.offhand),
+                    (5, &g.armor[0]),
+                    (4, &g.armor[1]),
+                    (3, &g.armor[2]),
+                    (2, &g.armor[3]),
+                ];
+                let mut out = Vec::new();
+                for (slot, item) in slots {
+                    if item.is_some() {
+                        out.push((slot, stack_with(&self.sync, &mut self.item_ids, item)));
+                    }
+                }
+                out
+            };
+            let g = &self.guests[i];
+            let mut state = self.player_state(
+                g.entity_id,
+                g.uuid,
+                g.position,
+                (g.yaw, g.pitch, g.head_yaw),
+                g.on_ground,
+                (g.sneaking, g.sprinting, g.sleeping),
+                guest_body(g),
+                g.living_flags,
+                g.bed,
+                g.info.model_customisation,
+                g.health,
+                equipment,
+                g.motion
+                    .as_ref()
+                    .map(|m| super::attributes::syncable(&m.attributes))
+                    .unwrap_or_default(),
+                &g.effects.list,
+            );
+            state.spectator = g.spectator();
+            state.watching = g.watching;
+            state.hidden = self.hidden.get(&g.uuid).copied();
+            stuck_meta(&mut state, g.stuck);
+            frozen_meta(&mut state, g.motion.as_ref().map_or(0, |m| m.ticks_frozen));
+            shoulder_meta(&mut state, g.shoulders);
+            all.push(state);
+        }
         let mut entities: Vec<&EntityState> = all.iter().chain(ctx.entities).collect();
         // ChunkMap.tick: the level's entities, once for all its players.
         let mut level = self
@@ -3715,13 +3736,16 @@ impl Hub {
         }
         // AbstractContainerMenu.broadcastChanges for the inventory menu.
         let mut changes = Vec::new();
-        for slot in 0..46 {
-            let now = self.guests[i].menu_slot(slot);
-            if now != self.guests[i].menu_sent[slot] {
-                changes.push((slot, now));
+        {
+            let g = &self.guests[i];
+            for slot in 0..46 {
+                if guest_menu_slot_ref(g, slot) != g.menu_sent[slot].as_ref() {
+                    changes.push(slot);
+                }
             }
         }
-        for (slot, now) in changes {
+        for slot in changes {
+            let now = guest_menu_slot_ref(&self.guests[i], slot).cloned();
             let net = self.stack(&now);
             let g = &mut self.guests[i];
             g.menu_state = (g.menu_state + 1) & 0x7FFF;

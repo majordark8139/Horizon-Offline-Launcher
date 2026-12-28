@@ -57,10 +57,12 @@ pub fn register(m: &mut Mob) {
 }
 /// `WitherBoss.hurtServer`: a wither takes nothing from a `#wither_friends`
 /// mob (the undead, other withers included) that is not a player.
+#[inline]
 pub fn shielded_from(victim: Species, attacker: Species) -> bool {
     victim == Species::Wither && undead(attacker)
 }
 /// `#wither_friends`: the undead.
+#[inline]
 fn undead(s: Species) -> bool {
     matches!(
         s,
@@ -98,9 +100,11 @@ pub fn make_invulnerable(m: &mut Mob) {
     m.extra.counter = INVULNERABLE;
     m.health = m.attrs.max_health / 3.0;
 }
+#[inline]
 pub fn powered(m: &Mob) -> bool {
     m.health <= m.attrs.max_health / 2.0
 }
+#[inline]
 pub fn head_pos(m: &Mob, i: usize) -> [f64; 3] {
     if i == 0 {
         return [m.position.x, m.position.y + 3.0, m.position.z];
@@ -194,6 +198,7 @@ pub fn client_smoke(m: &mut Mob, events: &mut Vec<MobEvent>) {
 }
 /// `WitherBoss.rotlerp`: turn at most `max` degrees toward `b`, the result
 /// not wrapped (unlike `MoveControl.rotlerp`, which keeps it in 0..360).
+#[inline]
 fn head_rotlerp(a: f32, b: f32, max: f32) -> f32 {
     a + super::living::wrap(b - a).clamp(-max, max)
 }
@@ -235,6 +240,7 @@ pub fn ai_step(
 }
 /// `WitherBoss.getHeadX/Y/Z`: the centre head is 3 blocks up, the side heads
 /// 2.2 up and 1.3 out, all scaled.
+#[inline]
 fn particle_head(m: &Mob, index: usize, scale: f64) -> [f64; 3] {
     let p = m.position;
     if index == 0 {
@@ -439,24 +445,25 @@ pub fn custom_server_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
                 m.position.y.floor() as i32,
                 m.position.z.floor() as i32,
             ];
+            let immune_tag = w.block_tags.get("minecraft:wither_immune");
             let mut destroyed = false;
             for x in b[0] - width..=b[0] + width {
                 for y in b[1]..=b[1] + height {
                     for z in b[2] - width..=b[2] + width {
-                        let name = w.block_name(x, y, z);
-                        let immune = w
-                            .block_tags
-                            .get("minecraft:wither_immune")
-                            .is_some_and(|t| t.contains(name));
-                        if name != "minecraft:air" && !name.ends_with("_air") && !immune {
+                        let state = w.world.block(x, y, z);
+                        let facts = w.facts.get(state);
+                        let name = facts.name.as_ref();
+                        if name != "minecraft:air"
+                            && !name.ends_with("_air")
+                            && !immune_tag.is_some_and(|t| t.contains(name))
+                        {
                             events.push(MobEvent::BreakBlock {
                                 pos: [x, y, z],
                                 drop: true,
                             });
                             // destroyBlock is true when setBlock changed the
                             // cell: a liquid is already its fluid's block.
-                            let state = w.world.block(x, y, z);
-                            destroyed |= !w.facts.get(state).has_class("LiquidBlock");
+                            destroyed |= !facts.has_class("LiquidBlock");
                         }
                     }
                 }
@@ -510,8 +517,9 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     for (i, head) in ["right_head", "left_head"].into_iter().enumerate() {
         let y = m.anim.lerp(i, s.partial);
         let x = m.anim.lerp(2 + i, s.partial);
-        p.yrot(head, (y - body).to_radians());
-        p.xrot(head, x.to_radians());
+        let h = p.get(head);
+        h[4] = (y - body).to_radians();
+        h[3] = x.to_radians();
     }
     let anim = (s.age * 0.1).mcos();
     let rib = (0.065 + 0.05 * anim) * std::f32::consts::PI;
@@ -521,10 +529,12 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     tail[1] = 6.9 + rib.mcos() * 10.0;
     tail[2] = -0.5 + rib.msin() * 10.0;
     p.xrot("tail", (0.265 + 0.1 * anim) * std::f32::consts::PI);
-    p.yrot("center_head", s.y_rot.to_radians());
-    p.xrot("center_head", s.x_rot.to_radians());
+    let ch = p.get("center_head");
+    ch[4] = s.y_rot.to_radians();
+    ch[3] = s.x_rot.to_radians();
 }
 /// `WitherBossRenderer`: the blinking blue texture while charging.
+#[inline]
 pub fn texture(m: &Mob) -> &'static str {
     let t = m.extra.counter;
     if t > 0 && (t > 80 || t / 5 % 2 != 1) {
@@ -534,6 +544,7 @@ pub fn texture(m: &Mob) -> &'static str {
     }
 }
 /// `WitherBossRenderer.scale`: twice the model, smaller while charging.
+#[inline]
 pub fn scale(m: &Mob, alpha: f32) -> f32 {
     let mut s = 2.0;
     if m.extra.counter > 0 {

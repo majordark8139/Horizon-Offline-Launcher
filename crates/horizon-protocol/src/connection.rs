@@ -528,18 +528,19 @@ impl ConnReader {
         self.fill_from(source, wanted)
     }
     /// The bytes the next frame needs, once its length prefix is whole.
+    #[inline]
     fn next_header(&self) -> Result<Option<usize>> {
         Ok(frame::header(&self.buffer[self.start..self.end])?.map(|(prefix, len)| prefix + len))
     }
     /// Take the next frame off the buffer, if it is whole.
     fn next(&mut self) -> Result<Next> {
-        let Some(wanted) = self.next_header()? else {
+        let Some((prefix, len)) = frame::header(&self.buffer[self.start..self.end])? else {
             return Ok(Next::Partial(0));
         };
+        let wanted = prefix + len;
         if self.end - self.start < wanted {
             return Ok(Next::Partial(wanted));
         }
-        let (prefix, _) = frame::header(&self.buffer[self.start..self.end])?.expect("whole");
         let frame = self.start + prefix..self.start + wanted;
         self.start = frame.end;
         Ok(match self.packet(frame)? {
@@ -606,7 +607,9 @@ impl ConnReader {
         let pending = self.end - self.start;
         let room = READ.max(frame.saturating_sub(pending));
         if self.buffer.len() - self.end < room {
-            self.buffer.copy_within(self.start..self.end, 0);
+            if pending > 0 && self.start > 0 {
+                self.buffer.copy_within(self.start..self.end, 0);
+            }
             (self.start, self.end) = (0, pending);
             if self.buffer.len() < pending + room {
                 self.buffer.resize(pending + room, 0);
@@ -677,6 +680,7 @@ impl ConnWriter {
     /// The bytes [`Self::send_contents`] writes, appended to `out` instead: a
     /// detached writer's, written later, in the order framed (the cipher
     /// runs on).
+    #[inline]
     pub fn frame_into(&mut self, contents: &[u8], out: &mut Vec<u8>) {
         let at = out.len();
         crate::buf::write_varint(out, contents.len() as i32);

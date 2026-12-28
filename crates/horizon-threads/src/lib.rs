@@ -77,17 +77,44 @@ fn parse_worker_count(value: Option<String>) -> Option<usize> {
     value?.trim().parse().ok().filter(|&n| n > 0)
 }
 
+/// Request 1 ms system timer resolution on Windows so short sleeps in the frame
+/// limiter do not round up to Windows 7's 15.6 ms default timer tick. Safe to
+/// call repeatedly; Windows releases the timer request automatically on exit.
+#[cfg(windows)]
+pub fn enable_high_res_timer() {
+    static ENABLED: std::sync::Once = std::sync::Once::new();
+    ENABLED.call_once(|| {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        // SAFETY: requests 1 ms OS timer resolution for accurate frame pacing.
+        unsafe {
+            timeBeginPeriod(1);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn enable_high_res_timer() {}
+
 /// Ask the OS to run the calling thread ahead of the process's other
 /// threads, as vanilla's `MinecraftServer.spin` does for its server thread
 /// (`Thread.setPriority(8)` when there are more than four processors), so
 /// world generation and chunk encoding on every other core don't hold a tick
 /// back (the client asks the same for its render thread, so they don't hold
 /// a frame back either): user-interactive quality of service on macOS,
-/// above-normal priority on Windows. Nothing elsewhere: Linux lets an
-/// unprivileged thread lower its priority but not raise it (and the JVM
-/// leaves it there too). Whether the OS took it.
+/// above-normal priority on Windows (enabled from 2+ logical cores so dual-core
+/// CPUs keep the render thread ahead of background workers). Nothing elsewhere:
+/// Linux lets an unprivileged thread lower its priority but not raise it (and
+/// the JVM leaves it there too). Whether the OS took it.
 pub fn favour_current() -> bool {
-    if std::thread::available_parallelism().map_or(1, |n| n.get()) <= 4 {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cfg!(windows) {
+        if cores < 2 {
+            return false;
+        }
+    } else if cores <= 4 {
         return false;
     }
     favour()
@@ -169,13 +196,10 @@ pub fn put_helpers_behind() {
 
 /// Called by a helper thread as it starts (world generation, lighting and
 /// meshing, a connection's packet writer): work no tick or frame waits for.
-/// Once `put_helpers_behind` was called, on Linux and Android, where the server and
-/// render threads can't be raised (`favour_current`), the helper lowers
-/// itself instead, which an unprivileged thread may: 10 nice levels below
-/// the process, or, where nice runs out (a game started under nice 10 or
-/// more), the idle class, which runs the thread only when no ordinary thread
-/// wants its core. A tick or a frame then gets a core when it starts instead
-/// of waiting behind them. Nothing elsewhere. Whether the OS took it.
+/// Once `put_helpers_behind` was called, on Linux and Android the helper lowers
+/// itself by 10 nice levels (or into the idle class), and on Windows lowers
+/// itself to below-normal priority so background workers never preempt the
+/// render or server threads on low-core CPUs. Whether the OS took it.
 pub fn behind_server() -> bool {
     HELPERS_BEHIND.load(Ordering::Relaxed) && behind()
 }
@@ -196,7 +220,16 @@ fn behind() -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(windows)]
+fn behind() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: GetCurrentThread's pseudo handle needs no closing.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 fn behind() -> bool {
     false
 }
@@ -204,10 +237,10 @@ fn behind() -> bool {
 /// Called by a far terrain thread as it starts (sampling, meshing and decorating
 /// distant tiles): work the near chunks, the ticks and the frames must never
 /// wait behind. On Linux and Android that is `behind_server`. On macOS and
-/// Windows, where `behind_server` changes nothing, the thread lowers itself one
-/// step: utility quality of service on macOS (background would throttle it to a
-/// crawl on battery) and below-normal priority on Windows, so the helpers that
-/// mesh and light the chunks around the player go first. Whether the OS took it.
+/// Windows, the thread lowers itself one step: utility quality of service on
+/// macOS (background would throttle it to a crawl on battery) and below-normal
+/// priority on Windows, so the helpers that mesh and light the chunks around
+/// the player go first. Whether the OS took it.
 pub fn far_terrain_current() -> bool {
     far()
 }
@@ -361,14 +394,17 @@ pub fn heap_tag(name: &'static str) -> Option<heap_census::Tag> {
 /// don't name it.
 const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 
-/// Set the allocator up, first thing in `main`: free pages go back to the OS
-/// at once instead of a second later. With mimalloc's delay the game held a
-/// quarter more memory than with the system heap; without it a few percent,
-/// and generation keeps most of its speed-up.
+/// Set the allocator and platform timer up, first thing in `main`: free pages
+/// go back to the OS at once unless `MIMALLOC_PURGE_DELAY` was explicitly
+/// configured by the user or launcher (e.g. Windows 7, where immediate
+/// decommits trigger expensive zero-fill page faults on every allocation burst).
 pub fn configure_allocator() {
-    // SAFETY: sets one integer option, which mimalloc reads at each purge.
-    unsafe {
-        libmimalloc_sys::mi_option_set(PURGE_DELAY, 0);
+    enable_high_res_timer();
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        // SAFETY: sets one integer option, which mimalloc reads at each purge.
+        unsafe {
+            libmimalloc_sys::mi_option_set(PURGE_DELAY, 0);
+        }
     }
 }
 
@@ -642,8 +678,9 @@ mod tests {
         .unwrap();
     }
 
-    /// A helper goes behind only once a dedicated server asks for it, and
-    /// then, on Linux and Android, 10 nice levels below the process or in the idle class.
+    /// A helper goes behind only once a server/game asks for it: on Linux and
+    /// Android 10 nice levels below the process or in the idle class, and on
+    /// Windows below-normal thread priority.
     #[test]
     fn helpers_go_behind_only_when_asked() {
         assert!(!std::thread::spawn(super::behind_server).join().unwrap());
@@ -668,7 +705,9 @@ mod tests {
         })
         .join()
         .unwrap();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(windows)]
+        assert!(std::thread::spawn(super::behind_server).join().unwrap());
+        #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
         assert!(!std::thread::spawn(super::behind_server).join().unwrap());
     }
 
@@ -691,16 +730,19 @@ mod tests {
     }
 
     /// The option set is the purge delay: mimalloc v3's default for it is
-    /// 1000 ms, and it is 0 once configured.
+    /// 1000 ms, and it is 0 once configured unless MIMALLOC_PURGE_DELAY is set.
     #[test]
     fn configuring_the_allocator_purges_at_once() {
         // SAFETY: reads and sets one integer option.
         let get = || unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };
-        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        let has_env = std::env::var_os("MIMALLOC_PURGE_DELAY").is_some();
+        if !has_env {
             assert_eq!(get(), 1000);
         }
         super::configure_allocator();
-        assert_eq!(get(), 0);
+        if !has_env {
+            assert_eq!(get(), 0);
+        }
     }
 }
 

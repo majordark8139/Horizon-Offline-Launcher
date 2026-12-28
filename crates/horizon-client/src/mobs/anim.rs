@@ -92,14 +92,17 @@ pub struct AnimState {
     pub vo: [f32; 8],
 }
 impl AnimState {
+    #[inline]
     pub fn begin_tick(&mut self) {
         self.attack_anim_o = self.attack_anim;
         self.vo = self.v;
     }
     /// Interpolated value `i` at the render partial tick.
+    #[inline]
     pub fn lerp(&self, i: usize, partial: f32) -> f32 {
         self.vo[i] + (self.v[i] - self.vo[i]) * partial
     }
+    #[inline]
     pub fn end_tick(&mut self, _swinging: bool) {}
 }
 /// A part name as `Poses` keys it: its Fx hash, so filling a pose map allocates
@@ -129,19 +132,25 @@ pub struct Poses {
 }
 /// The next [`Poses::version`].
 static NEXT_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const VERSION_BATCH: u64 = 4096;
 thread_local! {
     /// Spare `Poses` for [`Poses::pooled`].
     static POOL: std::cell::RefCell<Vec<Poses>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Thread-local slice `[next, end)` of `NEXT_VERSION` so per-bone edits
+    /// avoid an atomic `fetch_add` on every call.
+    static LOCAL_VERSION: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 /// A [`Poses`] from this thread's pool, given back when dropped.
 pub struct PooledPoses(Poses);
 impl std::ops::Deref for PooledPoses {
     type Target = Poses;
+    #[inline]
     fn deref(&self) -> &Poses {
         &self.0
     }
 }
 impl std::ops::DerefMut for PooledPoses {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Poses {
         &mut self.0
     }
@@ -151,8 +160,9 @@ impl Drop for PooledPoses {
         let poses = std::mem::take(&mut self.0);
         // A few per thread: a mob's body and layers, a rider's.
         let _ = POOL.try_with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if pool.len() < 8 {
+            if let Ok(mut pool) = pool.try_borrow_mut()
+                && pool.len() < 8
+            {
                 pool.push(poses);
             }
         });
@@ -179,18 +189,41 @@ impl Poses {
     /// alike (one is a copy of the other, neither changed since). A draw of
     /// the same model under the same matrix with the same version can reuse
     /// the first's part matrices (`skin::Skin::draw`).
+    #[inline]
     pub fn version(&self) -> u64 {
         self.version
     }
+    #[inline]
     fn changed(&mut self) {
-        self.version = NEXT_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.version = LOCAL_VERSION
+            .try_with(|slot| {
+                let (next, end) = slot.get();
+                if next < end {
+                    slot.set((next + 1, end));
+                    next
+                } else {
+                    let base = NEXT_VERSION
+                        .fetch_add(VERSION_BATCH, std::sync::atomic::Ordering::Relaxed);
+                    slot.set((base + 1, base + VERSION_BATCH));
+                    base
+                }
+            })
+            .unwrap_or_else(|_| NEXT_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     }
     /// Makes this a copy of `other`, keeping this one's capacity.
     pub fn copy_from(&mut self, other: &Poses) {
         self.map.clone_from(&other.map);
         self.dummy = other.dummy;
-        self.skipped.clone_from(&other.skipped);
-        self.hidden.clone_from(&other.hidden);
+        if other.skipped.is_empty() {
+            self.skipped.clear();
+        } else {
+            self.skipped.clone_from(&other.skipped);
+        }
+        if other.hidden.is_empty() {
+            self.hidden.clear();
+        } else {
+            self.hidden.clone_from(&other.hidden);
+        }
         self.version = other.version;
     }
     /// Refills this for another model, keeping the map and the sets' capacity:
@@ -210,6 +243,7 @@ impl Poses {
         walk(model, &mut self.map);
         self.changed();
     }
+    #[inline]
     pub fn get(&mut self, name: &str) -> &mut [f32; 9] {
         self.changed();
         match self.map.get_mut(&key(name)) {
@@ -217,48 +251,60 @@ impl Poses {
             None => &mut self.dummy,
         }
     }
+    #[inline]
     pub fn pose(&self, part: &Part) -> [f32; 9] {
         self.map.get(&key(&part.name)).copied().unwrap_or(part.pose)
     }
+    #[inline]
     pub fn skip_draw(&mut self, name: &str) {
         if self.skipped.insert(key(name)) {
             self.changed();
         }
     }
+    #[inline]
     pub fn skips(&self, part: &Part) -> bool {
         self.skips_named(&part.name)
     }
     /// `skips` by the part's name.
+    #[inline]
     pub fn skips_named(&self, name: &str) -> bool {
         !self.skipped.is_empty() && self.skipped.contains(&key(name))
     }
+    #[inline]
     pub fn has(&self, name: &str) -> bool {
         self.map.contains_key(&key(name))
     }
+    #[inline]
     pub fn xrot(&mut self, n: &str, v: f32) {
         self.get(n)[3] = v;
     }
+    #[inline]
     pub fn yrot(&mut self, n: &str, v: f32) {
         self.get(n)[4] = v;
     }
+    #[inline]
     pub fn zrot(&mut self, n: &str, v: f32) {
         self.get(n)[5] = v;
     }
     /// `ModelPart.visible = v`; a hidden part and its children do not draw.
+    #[inline]
     pub fn visible(&mut self, n: &str, v: bool) {
         let changed = if v {
-            self.hidden.remove(&key(n))
+            !self.hidden.is_empty() && self.hidden.remove(&key(n))
         } else {
-            self.map.contains_key(&key(n)) && self.hidden.insert(key(n))
+            let k = key(n);
+            self.map.contains_key(&k) && self.hidden.insert(k)
         };
         if changed {
             self.changed();
         }
     }
+    #[inline]
     pub fn is_hidden(&self, part: &Part) -> bool {
         self.is_hidden_named(&part.name)
     }
     /// `is_hidden` by the part's name.
+    #[inline]
     pub fn is_hidden_named(&self, name: &str) -> bool {
         !self.hidden.is_empty() && self.hidden.contains(&key(name))
     }
@@ -278,9 +324,11 @@ pub struct State {
     pub partial: f32,
 }
 /// `WalkAnimationState.position(partial)`: babies' legs move 3 times as far.
+#[inline]
 pub fn walk_position(m: &Mob, alpha: f32) -> f32 {
     (m.limb_position - m.limb_speed * (1.0 - alpha)) * if m.is_baby() { 3.0 } else { 1.0 }
 }
+#[inline]
 pub fn state(m: &Mob, alpha: f32) -> State {
     let body = m.previous_body_yaw + wrap(m.body_yaw - m.previous_body_yaw) * alpha;
     let head = m.previous_head_yaw + wrap(m.head_yaw - m.previous_head_yaw) * alpha;
@@ -289,11 +337,12 @@ pub fn state(m: &Mob, alpha: f32) -> State {
         swing += 1.0;
     }
     let swing = m.anim.attack_anim_o + swing * alpha;
+    let baby = m.is_baby();
     // LivingEntityRenderer.extractRenderState: riding motion is not walking.
     let walking = m.alive() && !m.extra.passenger;
     State {
         pos: if walking {
-            walk_position(m, alpha)
+            (m.limb_position - m.limb_speed * (1.0 - alpha)) * if baby { 3.0 } else { 1.0 }
         } else {
             0.0
         },
@@ -306,28 +355,38 @@ pub fn state(m: &Mob, alpha: f32) -> State {
         y_rot: wrap(head - body),
         x_rot: m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha,
         swing,
-        baby: m.is_baby(),
+        baby,
         partial: alpha,
     }
 }
+#[inline]
 fn head(p: &mut Poses, s: &State) {
-    p.xrot("head", s.x_rot.to_radians());
-    p.yrot("head", s.y_rot.to_radians());
+    let h = p.get("head");
+    h[3] = s.x_rot.to_radians();
+    h[4] = s.y_rot.to_radians();
 }
 /// QuadrupedModel.setupAnim
 pub(super) fn quadruped(p: &mut Poses, s: &State) {
     head(p, s);
     let (pos, sp) = (s.pos, s.speed);
-    p.xrot("right_hind_leg", (pos * 0.6662).mcos() * 1.4 * sp);
-    p.xrot("left_hind_leg", (pos * 0.6662 + PI).mcos() * 1.4 * sp);
-    p.xrot("right_front_leg", (pos * 0.6662 + PI).mcos() * 1.4 * sp);
-    p.xrot("left_front_leg", (pos * 0.6662).mcos() * 1.4 * sp);
+    let a = (pos * 0.6662).mcos() * 1.4 * sp;
+    let b = (pos * 0.6662 + PI).mcos() * 1.4 * sp;
+    p.xrot("right_hind_leg", a);
+    p.xrot("left_hind_leg", b);
+    p.xrot("right_front_leg", b);
+    p.xrot("left_front_leg", a);
 }
-/// AnimationUtils.bobModelPart
-fn bob(p: &mut Poses, n: &str, age: f32, scale: f32) {
-    let q = p.get(n);
-    q[5] += scale * ((age * 0.09).mcos() * 0.05 + 0.05);
-    q[3] += scale * ((age * 0.067).msin() * 0.05);
+/// AnimationUtils.bobModelPart for both arms sharing one sin/cos evaluation.
+#[inline]
+fn bob_arms(p: &mut Poses, age: f32) {
+    let dz = (age * 0.09).mcos() * 0.05 + 0.05;
+    let dx = (age * 0.067).msin() * 0.05;
+    let r = p.get("right_arm");
+    r[5] += dz;
+    r[3] += dx;
+    let l = p.get("left_arm");
+    l[5] += -dz;
+    l[3] += -dx;
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArmPose {
@@ -361,21 +420,23 @@ pub fn humanoid_pub(p: &mut Poses, s: &State, m: &Mob) {
 pub(super) fn swing_weapon_down(p: &mut Poses, swing: f32, age: f32, left_main: bool) {
     let attack2 = (swing * PI).msin();
     let attack = ((1.0 - (1.0 - swing) * (1.0 - swing)) * PI).msin();
-    let (main, off) = if left_main {
-        ("left_arm", "right_arm")
+    let main_x = -1.884_955_8 + (age * 0.09).mcos() * 0.15 + (attack2 * 2.2 - attack * 0.4);
+    let off_x = -0.0 + (age * 0.19).mcos() * 0.5 + (attack2 * 1.2 - attack * 0.4);
+    let dz = (age * 0.09).mcos() * 0.05 + 0.05;
+    let dx = (age * 0.067).msin() * 0.05;
+    let (rx, lx) = if left_main {
+        (off_x, main_x)
     } else {
-        ("right_arm", "left_arm")
+        (main_x, off_x)
     };
-    p.zrot("right_arm", 0.0);
-    p.zrot("left_arm", 0.0);
-    p.yrot("right_arm", PI / 20.0);
-    p.yrot("left_arm", -PI / 20.0);
-    p.xrot(main, -1.884_955_8 + (age * 0.09).mcos() * 0.15);
-    p.xrot(off, -0.0 + (age * 0.19).mcos() * 0.5);
-    p.get(main)[3] += attack2 * 2.2 - attack * 0.4;
-    p.get(off)[3] += attack2 * 1.2 - attack * 0.4;
-    bob(p, "right_arm", age, 1.0);
-    bob(p, "left_arm", age, -1.0);
+    let r = p.get("right_arm");
+    r[3] = rx + dx;
+    r[4] = PI / 20.0;
+    r[5] = dz;
+    let l = p.get("left_arm");
+    l[3] = lx + -dx;
+    l[4] = -PI / 20.0;
+    l[5] = -dz;
 }
 /// What `HumanoidModel.setupAnim` reads besides the walk and head inputs.
 #[derive(Clone, Copy, Debug)]
@@ -447,10 +508,12 @@ pub(super) fn crossbow_hold(p: &mut Poses, hx: f32, hy: f32, in_right: bool) {
     } else {
         ("left_arm", "right_arm")
     };
-    p.yrot(hold, if in_right { -0.3 } else { 0.3 } + hy);
-    p.yrot(shoot, if in_right { 0.6 } else { -0.6 } + hy);
-    p.xrot(hold, -PI / 2.0 + hx + 0.1);
-    p.xrot(shoot, -1.5 + hx);
+    let h = p.get(hold);
+    h[4] = if in_right { -0.3 } else { 0.3 } + hy;
+    h[3] = -PI / 2.0 + hx + 0.1;
+    let s = p.get(shoot);
+    s[4] = if in_right { 0.6 } else { -0.6 } + hy;
+    s[3] = -1.5 + hx;
 }
 /// `AnimationUtils.animateCrossbowCharge`.
 pub(super) fn crossbow_charge(p: &mut Poses, max: f32, ticks: f32, in_right: bool) {
@@ -459,65 +522,62 @@ pub(super) fn crossbow_charge(p: &mut Poses, max: f32, ticks: f32, in_right: boo
     } else {
         ("left_arm", "right_arm")
     };
-    p.yrot(hold, if in_right { -0.8 } else { 0.8 });
-    p.xrot(hold, -0.970_796_35);
-    p.xrot(pull, -0.970_796_35);
+    let h = p.get(hold);
+    h[4] = if in_right { -0.8 } else { 0.8 };
+    h[3] = -0.970_796_35;
     let use_ticks = ticks.clamp(0.0, max);
     let alpha = use_ticks / max;
     let lerp = |a: f32, p0: f32, p1: f32| p0 + a * (p1 - p0);
-    p.yrot(
-        pull,
-        lerp(alpha, 0.4, 0.85) * if in_right { 1.0 } else { -1.0 },
-    );
-    let x = lerp(alpha, p.get(pull)[3], -PI / 2.0);
-    p.xrot(pull, x);
+    let pl = p.get(pull);
+    pl[4] = lerp(alpha, 0.4, 0.85) * if in_right { 1.0 } else { -1.0 };
+    pl[3] = lerp(alpha, -0.970_796_35, -PI / 2.0);
 }
 /// `HumanoidModel.SPYGLASS_ARM_ROT_X`.
 const SPYGLASS_ARM_ROT_X: f32 = 1.919_862_2;
 /// `HumanoidModel.poseRightArm` / `poseLeftArm`.
-fn pose_arm(p: &mut Poses, pose: ArmPose, right: bool, h: &Hum) {
+fn pose_arm(p: &mut Poses, pose: ArmPose, right: bool, h: &Hum, hx: f32, hy: f32) {
     let arm = if right { "right_arm" } else { "left_arm" };
-    let (hx, hy) = (p.get("head")[3], p.get("head")[4]);
     match pose {
         ArmPose::Empty => p.yrot(arm, 0.0),
         ArmPose::Item => {
-            let x = p.get(arm)[3];
-            p.xrot(arm, x * 0.5 - PI / 10.0);
-            p.yrot(arm, 0.0);
+            let a = p.get(arm);
+            a[3] = a[3] * 0.5 - PI / 10.0;
+            a[4] = 0.0;
         }
         // Vanilla's BRUSH case: the ITEM pose with twice the drop.
         ArmPose::Brush => {
-            let x = p.get(arm)[3];
-            p.xrot(arm, x * 0.5 - PI / 5.0);
-            p.yrot(arm, 0.0);
+            let a = p.get(arm);
+            a[3] = a[3] * 0.5 - PI / 5.0;
+            a[4] = 0.0;
         }
         ArmPose::Block => {
-            let x = p.get(arm)[3] * 0.5 - 0.942_477_9 + hx.clamp(-1.396_263_4, 0.436_332_32);
-            p.xrot(arm, x);
-            p.yrot(
-                arm,
-                if right { -FRAC_PI_6 } else { FRAC_PI_6 } + hy.clamp(-FRAC_PI_6, FRAC_PI_6),
-            );
+            let a = p.get(arm);
+            a[3] = a[3] * 0.5 - 0.942_477_9 + hx.clamp(-1.396_263_4, 0.436_332_32);
+            a[4] = if right { -FRAC_PI_6 } else { FRAC_PI_6 } + hy.clamp(-FRAC_PI_6, FRAC_PI_6);
         }
         ArmPose::Bow => {
-            p.yrot("right_arm", -0.1 + hy - if right { 0.0 } else { 0.4 });
-            p.yrot("left_arm", 0.1 + hy + if right { 0.4 } else { 0.0 });
-            p.xrot("right_arm", -PI / 2.0 + hx);
-            p.xrot("left_arm", -PI / 2.0 + hx);
+            let r = p.get("right_arm");
+            r[4] = -0.1 + hy - if right { 0.0 } else { 0.4 };
+            r[3] = -PI / 2.0 + hx;
+            let l = p.get("left_arm");
+            l[4] = 0.1 + hy + if right { 0.4 } else { 0.0 };
+            l[3] = -PI / 2.0 + hx;
         }
         ArmPose::ThrowTrident => {
-            let x = p.get(arm)[3];
-            p.xrot(arm, x * 0.5 - PI);
-            p.yrot(arm, 0.0);
+            let a = p.get(arm);
+            a[3] = a[3] * 0.5 - PI;
+            a[4] = 0.0;
         }
         ArmPose::Spyglass => {
             let crouch = if h.crouching { 0.261_799_4 } else { 0.0 };
-            p.xrot(arm, (hx - SPYGLASS_ARM_ROT_X - crouch).clamp(-2.4, 3.3));
-            p.yrot(arm, hy + if right { -0.261_799_4 } else { 0.261_799_4 });
+            let a = p.get(arm);
+            a[3] = (hx - SPYGLASS_ARM_ROT_X - crouch).clamp(-2.4, 3.3);
+            a[4] = hy + if right { -0.261_799_4 } else { 0.261_799_4 };
         }
         ArmPose::TootHorn => {
-            p.xrot(arm, hx.clamp(-1.2, 1.2) - 1.483_529_8);
-            p.yrot(arm, hy + if right { -FRAC_PI_6 } else { FRAC_PI_6 });
+            let a = p.get(arm);
+            a[3] = hx.clamp(-1.2, 1.2) - 1.483_529_8;
+            a[4] = hy + if right { -FRAC_PI_6 } else { FRAC_PI_6 };
         }
         ArmPose::CrossbowHold => crossbow_hold(p, hx, hy, right),
         ArmPose::CrossbowCharge => crossbow_charge(p, h.charge.0, h.charge.1, right),
@@ -534,52 +594,70 @@ fn pose_arm(p: &mut Poses, pose: ArmPose, right: bool, h: &Hum) {
                 (hx, hy),
                 h.fall_flying || h.swim > 0.0,
             );
-            p.xrot(arm, x);
-            p.yrot(arm, y);
-            p.get(arm)[5] += z;
+            let a = p.get(arm);
+            a[3] = x;
+            a[4] = y;
+            a[5] += z;
         }
     }
 }
 /// `HumanoidModel.setupAnim` (and `ZombieModel.setupAttackAnimation`).
 pub(super) fn humanoid(p: &mut Poses, s: &State, h: &Hum) {
-    head(p, s);
-    if h.fall_flying {
-        p.xrot("head", -std::f32::consts::FRAC_PI_4);
+    {
+        let hd = p.get("head");
+        hd[3] = if h.fall_flying {
+            -std::f32::consts::FRAC_PI_4
+        } else {
+            s.x_rot.to_radians()
+        };
+        hd[4] = s.y_rot.to_radians();
     }
     let (pos, sp) = (s.pos, s.speed / h.fly_speed_scale);
-    p.xrot("right_arm", (pos * 0.6662 + PI).mcos() * 2.0 * sp * 0.5);
-    p.xrot("left_arm", (pos * 0.6662).mcos() * 2.0 * sp * 0.5);
-    p.xrot("right_leg", (pos * 0.6662).mcos() * 1.4 * sp);
-    p.xrot("left_leg", (pos * 0.6662 + PI).mcos() * 1.4 * sp);
-    p.yrot("right_leg", 0.005);
-    p.yrot("left_leg", -0.005);
-    p.zrot("right_leg", 0.005);
-    p.zrot("left_leg", -0.005);
+    let c0 = (pos * 0.6662).mcos();
+    let c1 = (pos * 0.6662 + PI).mcos();
+    let right_arm_x = c1 * 2.0 * sp * 0.5;
+    let left_arm_x = c0 * 2.0 * sp * 0.5;
     if h.passenger {
-        p.get("right_arm")[3] += -PI / 5.0;
-        p.get("left_arm")[3] += -PI / 5.0;
-        p.xrot("right_leg", -1.413_716_7);
-        p.yrot("right_leg", PI / 10.0);
-        p.zrot("right_leg", 0.078_539_82);
-        p.xrot("left_leg", -1.413_716_7);
-        p.yrot("left_leg", -PI / 10.0);
-        p.zrot("left_leg", -0.078_539_82);
+        p.get("right_arm")[3] = right_arm_x + -PI / 5.0;
+        p.get("left_arm")[3] = left_arm_x + -PI / 5.0;
+        let rl = p.get("right_leg");
+        rl[3] = -1.413_716_7;
+        rl[4] = PI / 10.0;
+        rl[5] = 0.078_539_82;
+        let ll = p.get("left_leg");
+        ll[3] = -1.413_716_7;
+        ll[4] = -PI / 10.0;
+        ll[5] = -0.078_539_82;
+    } else {
+        p.get("right_arm")[3] = right_arm_x;
+        p.get("left_arm")[3] = left_arm_x;
+        let rl = p.get("right_leg");
+        rl[3] = c0 * 1.4 * sp;
+        rl[4] = 0.005;
+        rl[5] = 0.005;
+        let ll = p.get("left_leg");
+        ll[3] = c1 * 1.4 * sp;
+        ll[4] = -0.005;
+        ll[5] = -0.005;
     }
+    let (hx, hy) = {
+        let hd = p.get("head");
+        (hd[3], hd[4])
+    };
     // The main arm is the right one: the off-hand pose goes first unless it
     // needs both hands.
     if h.left.two_handed() {
-        pose_arm(p, h.right, true, h);
+        pose_arm(p, h.right, true, h, hx, hy);
         if !h.right.affects_offhand() {
-            pose_arm(p, h.left, false, h);
+            pose_arm(p, h.left, false, h, hx, hy);
         }
     } else {
-        pose_arm(p, h.left, false, h);
+        pose_arm(p, h.left, false, h, hx, hy);
         if !h.left.affects_offhand() {
-            pose_arm(p, h.right, true, h);
+            pose_arm(p, h.right, true, h, hx, hy);
         }
     }
     // setupAttackAnimation: a WHACK or STAB swing of the swinging hand's arm.
-    let hx = p.get("head")[3];
     let swing = s.swing;
     let swing_left = h.swing_right_arm.map_or(h.left_main, |right| !right);
     if swing > 0.0 && h.weapon_swing {
@@ -591,32 +669,50 @@ pub(super) fn humanoid(p: &mut Poses, s: &State, h: &Hum) {
         }
         p.yrot("body", body_y);
         let age_scale = if s.baby { 0.5 } else { 1.0 };
-        {
-            let r = p.get("right_arm");
-            r[2] = body_y.msin() * 5.0 * age_scale;
-            r[0] = -body_y.mcos() * 5.0 * age_scale;
-        }
-        {
-            let l = p.get("left_arm");
-            l[2] = -body_y.msin() * 5.0 * age_scale;
-            l[0] = body_y.mcos() * 5.0 * age_scale;
-        }
-        let arm = if swing_left { "left_arm" } else { "right_arm" };
+        let sin_by = body_y.msin() * 5.0 * age_scale;
+        let cos_by = body_y.mcos() * 5.0 * age_scale;
         if h.stab {
             // SpearAnimations.thirdPersonAttackHand: the arms keep their turn.
-            p.get(arm)[3] += crate::spear::third_person_attack_arm(swing);
+            let stab_x = crate::spear::third_person_attack_arm(swing);
+            let r = p.get("right_arm");
+            r[2] = sin_by;
+            r[0] = -cos_by;
+            if !swing_left {
+                r[3] += stab_x;
+            }
+            let l = p.get("left_arm");
+            l[2] = -sin_by;
+            l[0] = cos_by;
+            if swing_left {
+                l[3] += stab_x;
+            }
         } else {
-            p.get("right_arm")[4] += body_y;
-            p.get("left_arm")[4] += body_y;
-            p.get("left_arm")[3] += body_y;
             // Ease.outQuart
             let eased = 1.0 - (1.0 - swing).powi(4);
             let aa = (eased * PI).msin();
-            let bb = (swing * PI).msin() * -(hx - 0.7) * 0.75;
-            let r = p.get(arm);
-            r[3] -= aa * 1.2 + bb;
-            r[4] += body_y * 2.0;
-            r[5] += (swing * PI).msin() * -0.4;
+            let sin_swing = (swing * PI).msin();
+            let bb = sin_swing * -(hx - 0.7) * 0.75;
+            let dx = aa * 1.2 + bb;
+            let dz = sin_swing * -0.4;
+            let r = p.get("right_arm");
+            r[2] = sin_by;
+            r[0] = -cos_by;
+            r[4] += body_y;
+            if !swing_left {
+                r[3] -= dx;
+                r[4] += body_y * 2.0;
+                r[5] += dz;
+            }
+            let l = p.get("left_arm");
+            l[2] = -sin_by;
+            l[0] = cos_by;
+            l[4] += body_y;
+            l[3] += body_y;
+            if swing_left {
+                l[3] -= dx;
+                l[4] += body_y * 2.0;
+                l[5] += dz;
+            }
         }
     }
     // AnimationUtils.animateZombieArms leaves the arms of a spear alone.
@@ -635,34 +731,39 @@ pub(super) fn humanoid(p: &mut Poses, s: &State, h: &Hum) {
         let y = 0.1 - ym * 0.6;
         // An arm raising a trident keeps its pose.
         if h.right != ArmPose::ThrowTrident {
-            p.xrot("right_arm", x);
-            p.yrot("right_arm", if raise { -y } else { y });
-            p.zrot("right_arm", 0.0);
+            let r = p.get("right_arm");
+            r[3] = x;
+            r[4] = if raise { -y } else { y };
+            r[5] = 0.0;
         }
         if h.left != ArmPose::ThrowTrident {
-            p.xrot("left_arm", x);
-            p.yrot("left_arm", if raise { y } else { -y });
-            p.zrot("left_arm", 0.0);
+            let l = p.get("left_arm");
+            l[3] = x;
+            l[4] = if raise { y } else { -y };
+            l[5] = 0.0;
         }
     }
     if h.crouching {
-        p.xrot("body", 0.5);
-        p.get("right_arm")[3] += 0.4;
-        p.get("left_arm")[3] += 0.4;
+        let b = p.get("body");
+        b[3] = 0.5;
+        b[1] += 3.2;
+        let r = p.get("right_arm");
+        r[3] += 0.4;
+        r[1] += 3.2;
+        let l = p.get("left_arm");
+        l[3] += 0.4;
+        l[1] += 3.2;
         p.get("right_leg")[2] += 4.0;
         p.get("left_leg")[2] += 4.0;
         p.get("head")[1] += 4.2;
-        p.get("body")[1] += 3.2;
-        p.get("left_arm")[1] += 3.2;
-        p.get("right_arm")[1] += 3.2;
     }
-    bob(p, "right_arm", s.age, 1.0);
-    bob(p, "left_arm", s.age, -1.0);
+    bob_arms(p, s.age);
     if h.swim > 0.0 {
         swim(p, s.pos, h);
     }
 }
 /// `Mth.rotLerpRad`.
+#[inline]
 fn rot_lerp_rad(a: f32, from: f32, to: f32) -> f32 {
     let mut diff = to - from;
     while diff < -PI {
@@ -679,18 +780,18 @@ fn drowned_swim(p: &mut Poses, s: &State, amount: f32) {
     if amount <= 0.0 {
         return;
     }
-    let sway = amount * 0.35 * (0.1 * s.age).msin();
-    let kick = amount * 0.55 * (0.1 * s.age).msin();
+    let sin_age = (0.1 * s.age).msin();
+    let sway = amount * 0.35 * sin_age;
+    let kick = amount * 0.55 * sin_age;
     let reach = -PI * 4.0 / 5.0;
-    let (right_x, left_x) = (p.get("right_arm")[3], p.get("left_arm")[3]);
-    let (right_z, left_z) = (p.get("right_arm")[5], p.get("left_arm")[5]);
-    p.xrot("right_arm", rot_lerp_rad(amount, right_x, reach) + sway);
-    p.xrot("left_arm", rot_lerp_rad(amount, left_x, reach) - sway);
-    p.zrot("right_arm", rot_lerp_rad(amount, right_z, -0.15));
-    p.zrot("left_arm", rot_lerp_rad(amount, left_z, 0.15));
-    let (left_leg, right_leg) = (p.get("left_leg")[3], p.get("right_leg")[3]);
-    p.xrot("left_leg", left_leg - kick);
-    p.xrot("right_leg", right_leg + kick);
+    let r = p.get("right_arm");
+    r[3] = rot_lerp_rad(amount, r[3], reach) + sway;
+    r[5] = rot_lerp_rad(amount, r[5], -0.15);
+    let l = p.get("left_arm");
+    l[3] = rot_lerp_rad(amount, l[3], reach) - sway;
+    l[5] = rot_lerp_rad(amount, l[5], 0.15);
+    p.get("left_leg")[3] -= kick;
+    p.get("right_leg")[3] += kick;
     p.xrot("head", 0.0);
 }
 /// `HumanoidModel.setupSwimAnimation`: the stroke of both arms over 26
@@ -699,11 +800,8 @@ fn drowned_swim(p: &mut Poses, s: &State, amount: f32) {
 fn swim(p: &mut Poses, pos: f32, h: &Hum) {
     let amount = h.swim;
     if !h.fall_flying {
-        let x = p.get("head")[3];
-        p.xrot(
-            "head",
-            rot_lerp_rad(amount, x, -std::f32::consts::FRAC_PI_4),
-        );
+        let hd = p.get("head");
+        hd[3] = rot_lerp_rad(amount, hd[3], -std::f32::consts::FRAC_PI_4);
     }
     let swim_pos = pos % 26.0;
     let right_amount = if h.swing_right_arm == Some(true) {
@@ -738,26 +836,20 @@ fn swim(p: &mut Poses, pos: f32, h: &Hum) {
             None
         };
         if let Some((left, right)) = targets {
+            let la = p.get("left_arm");
             for (i, target) in left.into_iter().enumerate() {
-                let angle = &mut p.get("left_arm")[3 + i];
-                *angle = rot_lerp_rad(left_amount, *angle, target);
+                la[3 + i] = rot_lerp_rad(left_amount, la[3 + i], target);
             }
+            let ra = p.get("right_arm");
             for (i, target) in right.into_iter().enumerate() {
-                let angle = &mut p.get("right_arm")[3 + i];
-                *angle = lerp(right_amount, *angle, target);
+                ra[3 + i] = lerp(right_amount, ra[3 + i], target);
             }
         }
     }
-    let x = p.get("left_leg")[3];
-    p.xrot(
-        "left_leg",
-        lerp(amount, x, 0.3 * (pos * 0.333_333_34 + PI).mcos()),
-    );
-    let x = p.get("right_leg")[3];
-    p.xrot(
-        "right_leg",
-        lerp(amount, x, 0.3 * (pos * 0.333_333_34).mcos()),
-    );
+    let ll = p.get("left_leg");
+    ll[3] = lerp(amount, ll[3], 0.3 * (pos * 0.333_333_34 + PI).mcos());
+    let rl = p.get("right_leg");
+    rl[3] = lerp(amount, rl[3], 0.3 * (pos * 0.333_333_34).mcos());
 }
 /// Apply the mob's model animation to `p` (at rest), then the emote it plays, if any.
 pub fn setup(
@@ -845,8 +937,9 @@ fn vanilla_setup(
                 s.x_rot.to_radians()
             };
             let age_scale = if s.baby { 0.5 } else { 1.0 };
-            p.get("head")[1] += pos_scale * 9.0 * age_scale;
-            p.xrot("head", angle);
+            let hd = p.get("head");
+            hd[1] += pos_scale * 9.0 * age_scale;
+            hd[3] = angle;
         }
         Anim::Chicken => {
             let flap = m.anim.flap_o + (m.anim.flap - m.anim.flap_o) * s.partial;
@@ -884,13 +977,14 @@ fn vanilla_setup(
             } else {
                 ArmPose::Empty
             };
-            let mut h = if m.main_arm_left() {
+            let left_main = m.main_arm_left();
+            let mut h = if left_main {
                 Hum::new(ArmPose::Empty, main)
             } else {
                 Hum::new(main, ArmPose::Empty)
             };
-            h.left_main = m.main_arm_left();
-            let main_side = usize::from(m.main_arm_left());
+            h.left_main = left_main;
+            let main_side = usize::from(left_main);
             if main == ArmPose::Spear {
                 h.spear[main_side] = spear;
                 if m.extra.using_item > 0 && !m.extra.using_off_hand {
@@ -967,7 +1061,8 @@ fn vanilla_setup(
             } else {
                 ArmPose::Empty
             };
-            let mut h = if m.main_arm_left() {
+            let left_main = m.main_arm_left();
+            let mut h = if left_main {
                 Hum::new(off, pose)
             } else {
                 Hum::new(pose, off)
@@ -985,8 +1080,8 @@ fn vanilla_setup(
             h.using_item = m.extra.using_item > 0;
             h.swing_right_arm = m.extra.swing_right_arm;
             h.stab = m.extra.swing_stab;
-            h.left_main = m.main_arm_left();
-            let main_side = usize::from(m.main_arm_left());
+            h.left_main = left_main;
+            let main_side = usize::from(left_main);
             h.spear[main_side] = main_spear;
             h.spear[1 - main_side] = off_spear;
             if m.extra.using_item > 0 {
@@ -1006,14 +1101,18 @@ fn vanilla_setup(
                 let sw = s.swing;
                 let s2 = (sw * PI).msin();
                 let s1 = ((1.0 - (1.0 - sw) * (1.0 - sw)) * PI).msin();
-                p.zrot("right_arm", 0.0);
-                p.zrot("left_arm", 0.0);
-                p.yrot("right_arm", -(0.1 - s2 * 0.6));
-                p.yrot("left_arm", 0.1 - s2 * 0.6);
-                p.xrot("right_arm", -PI / 2.0 - (s2 * 1.2 - s1 * 0.4));
-                p.xrot("left_arm", -PI / 2.0 - (s2 * 1.2 - s1 * 0.4));
-                bob(p, "right_arm", s.age, 1.0);
-                bob(p, "left_arm", s.age, -1.0);
+                let x = -PI / 2.0 - (s2 * 1.2 - s1 * 0.4);
+                let y = 0.1 - s2 * 0.6;
+                let dz = (s.age * 0.09).mcos() * 0.05 + 0.05;
+                let dx = (s.age * 0.067).msin() * 0.05;
+                let r = p.get("right_arm");
+                r[3] = x + dx;
+                r[4] = -y;
+                r[5] = dz;
+                let l = p.get("left_arm");
+                l[3] = x + -dx;
+                l[4] = y;
+                l[5] = -dz;
             }
             // BoggedModel.setupAnim: the mushrooms on the head come off once sheared.
             if m.species() == super::Species::Bogged {
@@ -1056,16 +1155,12 @@ fn vanilla_setup(
             head(p, s);
             // CreeperModel binds its fields to the opposite-side parts, so the
             // left formulas drive the right parts and the reverse.
-            p.xrot("left_hind_leg", (s.pos * 0.6662).mcos() * 1.4 * s.speed);
-            p.xrot(
-                "right_hind_leg",
-                (s.pos * 0.6662 + PI).mcos() * 1.4 * s.speed,
-            );
-            p.xrot(
-                "left_front_leg",
-                (s.pos * 0.6662 + PI).mcos() * 1.4 * s.speed,
-            );
-            p.xrot("right_front_leg", (s.pos * 0.6662).mcos() * 1.4 * s.speed);
+            let a = (s.pos * 0.6662).mcos() * 1.4 * s.speed;
+            let b = (s.pos * 0.6662 + PI).mcos() * 1.4 * s.speed;
+            p.xrot("left_hind_leg", a);
+            p.xrot("right_hind_leg", b);
+            p.xrot("left_front_leg", b);
+            p.xrot("right_front_leg", a);
         }
         Anim::Spider => {
             head(p, s);
@@ -1091,10 +1186,12 @@ fn vanilla_setup(
             ];
             for (right, left, so, to) in legs {
                 let (sw, st) = (swing(so), step(to));
-                p.get(right)[4] += sw;
-                p.get(left)[4] -= sw;
-                p.get(right)[5] += st;
-                p.get(left)[5] -= st;
+                let r = p.get(right);
+                r[4] += sw;
+                r[5] += st;
+                let l = p.get(left);
+                l[4] -= sw;
+                l[5] -= st;
             }
         }
         _ => {

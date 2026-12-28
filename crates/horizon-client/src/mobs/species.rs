@@ -1321,8 +1321,21 @@ pub const ALL: &[Def] = &[
         Baby::None
     ),
 ];
+#[inline]
+fn all_index(s: Species) -> usize {
+    static INDEX: std::sync::LazyLock<Box<[usize]>> = std::sync::LazyLock::new(|| {
+        let max = ALL.iter().map(|d| d.species as usize).max().unwrap_or(0);
+        let mut table = vec![0usize; max + 1];
+        for (i, d) in ALL.iter().enumerate() {
+            table[d.species as usize] = i;
+        }
+        table.into_boxed_slice()
+    });
+    INDEX.get(s as usize).copied().unwrap_or(0)
+}
+#[inline]
 pub fn def(s: Species) -> &'static Def {
-    ALL.iter().find(|d| d.species == s).unwrap_or(&ALL[0])
+    &ALL[all_index(s)]
 }
 /// `AgeableMob.canBeABaby`: the species `Mob::is_baby` can ever answer `true`
 /// for, which is what lets `getAge() < 0` mean "a baby" rather than "an age".
@@ -1334,6 +1347,7 @@ pub fn def(s: Species) -> &'static Def {
 /// zoglin answer a synced `DATA_BABY_ID` rather than an age. Everything else
 /// inherits `LivingEntity.isBaby`, which is `false`: a `Giant`, a `Creeper`,
 /// a `PiglinBrute` or a `Tadpole` stays an adult however negative its `Age`.
+#[inline]
 pub fn can_be_a_baby(s: Species) -> bool {
     use Species as S;
     matches!(
@@ -1384,14 +1398,14 @@ pub fn can_be_a_baby(s: Species) -> bool {
     )
 }
 /// The vanilla entity type of a species, `minecraft:` and its [`Def::name`].
+#[inline]
 pub fn vanilla_id(s: Species) -> &'static str {
     static IDS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
         ALL.iter()
             .map(|d| format!("minecraft:{}", d.name))
             .collect()
     });
-    let index = ALL.iter().position(|d| d.species == s).unwrap_or(0);
-    &IDS[index]
+    &IDS[all_index(s)]
 }
 impl Def {
     /// Model layer families to load for this entity (adult, baby, variants).
@@ -1584,6 +1598,30 @@ impl Def {
                 ),
         }
     }
+    #[inline]
+    fn is_animal(&self) -> bool {
+        use Species as S;
+        let s = self.species;
+        let aquatic = matches!(
+            s,
+            S::Squid
+                | S::GlowSquid
+                | S::Cod
+                | S::Tadpole
+                | S::Salmon
+                | S::TropicalFish
+                | S::Pufferfish
+                | S::Dolphin
+        );
+        !matches!(s, S::Bat | S::SulfurCube | S::Mannequin)
+            && !self.hostile_class()
+            && !aquatic
+            && !matches!(
+                s,
+                S::Villager | S::WanderingTrader | S::IronGolem | S::SnowGolem | S::CopperGolem
+            )
+    }
+    #[inline]
     fn hostile_class(&self) -> bool {
         use Species as S;
         matches!(
@@ -1630,6 +1668,7 @@ impl Def {
         )
     }
     /// The item tag Animal.isFood tests.
+    #[inline]
     pub fn food_tag(&self) -> Option<&'static str> {
         use Species as S;
         Some(match self.species {
@@ -1663,6 +1702,7 @@ impl Def {
             _ => return None,
         })
     }
+    #[inline]
     pub fn tempt_tag(&self) -> Option<&'static str> {
         Some(match self.species {
             Species::Horse | Species::Donkey | Species::Mule => "horse_tempt_items",
@@ -1673,6 +1713,7 @@ impl Def {
             _ => return None,
         })
     }
+    #[inline]
     pub fn water_slowdown(&self) -> f32 {
         match self.species {
             Species::PolarBear => 0.98,
@@ -1681,6 +1722,7 @@ impl Def {
             _ => 0.8,
         }
     }
+    #[inline]
     pub fn air_speed(&self) -> f32 {
         match self.species {
             Species::Phantom => 0.2,
@@ -1688,12 +1730,14 @@ impl Def {
             _ => 0.02,
         }
     }
+    #[inline]
     pub fn baby_scale(&self) -> f64 {
         match self.baby {
             Baby::Scale(s, _) => s,
             _ => 0.5,
         }
     }
+    #[inline]
     pub fn head_rot_speed(&self) -> f32 {
         match self.species {
             Species::Frog => 35.0,
@@ -1701,6 +1745,7 @@ impl Def {
             _ => 10.0,
         }
     }
+    #[inline]
     pub fn max_head_x_rot(&self) -> f32 {
         match self.species {
             Species::Dolphin | Species::Axolotl => 1.0,
@@ -1709,6 +1754,7 @@ impl Def {
             _ => 40.0,
         }
     }
+    #[inline]
     pub fn max_head_y_rot(&self) -> f32 {
         match self.species {
             Species::Dolphin | Species::Axolotl => 1.0,
@@ -1723,6 +1769,7 @@ impl Def {
             _ => 75.0,
         }
     }
+    #[inline]
     pub fn ambient_interval(&self) -> i32 {
         use Species as S;
         match self.species {
@@ -1756,10 +1803,11 @@ impl Def {
             | S::IronGolem
             | S::SnowGolem
             | S::CopperGolem => 120,
-            _ if self.flags(false).animal => 120,
+            _ if self.is_animal() => 120,
             _ => 80,
         }
     }
+    #[inline]
     pub fn brain(&self) -> Brain {
         match self.species {
             Species::Chicken => Brain::Chicken,
@@ -1778,6 +1826,7 @@ impl Def {
 /// Mobs whose `body` equipment slot Horizon keeps in `Extra::head` (a
 /// happy ghast's harness, nautilus armour, a sulfur cube's swallowed block,
 /// a wolf's armor).
+#[inline]
 pub fn body_slot(s: Species) -> bool {
     matches!(
         s,

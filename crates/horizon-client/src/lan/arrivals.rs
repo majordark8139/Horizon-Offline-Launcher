@@ -21,7 +21,7 @@
 //! is done on a tick. It has nothing to do with vanilla's `accepts-transfers`,
 //! which is about the transfer packet a server sends a client.
 use super::hub::Hub;
-use std::collections::HashMap;
+use horizon_core::fast_hash::FxHashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -138,7 +138,7 @@ pub enum ExpectError {
 /// The players a server was told to expect, by unique id.
 #[derive(Debug)]
 pub struct Expectations {
-    until: HashMap<u128, Instant>,
+    until: FxHashMap<u128, Instant>,
     max: usize,
     max_ttl: Duration,
 }
@@ -153,7 +153,7 @@ impl Default for Expectations {
 impl Expectations {
     pub fn new(max: usize, max_ttl: Duration) -> Self {
         Self {
-            until: HashMap::new(),
+            until: FxHashMap::default(),
             max,
             max_ttl,
         }
@@ -202,30 +202,33 @@ impl Expectations {
     /// Drops the expectations whose time has passed and returns them, so the
     /// caller can log that the player never came.
     pub fn expire(&mut self, now: Instant) -> Vec<u128> {
-        let gone: Vec<u128> = self
-            .until
-            .iter()
-            .filter(|(_, deadline)| now >= **deadline)
-            .map(|(uuid, _)| *uuid)
-            .collect();
-        for uuid in &gone {
-            self.until.remove(uuid);
-        }
+        let mut gone = Vec::new();
+        self.until.retain(|&uuid, deadline| {
+            if now >= *deadline {
+                gone.push(uuid);
+                false
+            } else {
+                true
+            }
+        });
         gone
     }
 
     /// The longest an expectation may live.
+    #[inline]
     pub fn max_ttl(&self) -> Duration {
         self.max_ttl
     }
 
     /// How many expectations are recorded (some may be past their time but not
     /// yet swept).
+    #[inline]
     pub fn len(&self) -> usize {
         self.until.len()
     }
 
     /// How many expectations are still alive at `now`, without sweeping the others.
+    #[inline]
     pub fn alive(&self, now: Instant) -> usize {
         self.holding(None, now)
     }
@@ -238,6 +241,7 @@ impl Expectations {
             .count()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.until.is_empty()
     }
@@ -260,7 +264,13 @@ pub struct Handover {
 
 /// A hand-over id as a reply writes it: 32 lowercase hexadecimal digits.
 pub fn handover_text(id: u128) -> String {
-    format!("{id:032x}")
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for byte in id.to_be_bytes() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// A hand-over id from a request: 32 hexadecimal digits.
@@ -280,12 +290,14 @@ fn new_handover_id() -> Result<u128, String> {
 
 /// Whether a held player that joined at tick `since` has waited too long at tick
 /// `now` for its hand-over, for a wait of at most `max` ticks.
+#[inline]
 pub fn held_too_long(since: u64, now: u64, max: u64) -> bool {
     now.saturating_sub(since) >= max
 }
 
 /// Whether a player frozen at tick `since` has been frozen too long at tick
 /// `now`, for a freeze of at most `max` ticks.
+#[inline]
 pub fn frozen_too_long(since: u64, now: u64, max: u64) -> bool {
     now.saturating_sub(since) >= max
 }
@@ -514,11 +526,22 @@ pub fn dropped_line(name: &str, reason: &str) -> String {
 
 /// A unique id as text, with or without dashes.
 pub fn parse_uuid(text: &str) -> Option<u128> {
-    let plain: String = text.chars().filter(|c| *c != '-').collect();
-    if plain.len() != 32 || !plain.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let mut buf = [0u8; 32];
+    let mut len = 0usize;
+    for b in text.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        if len == 32 || !b.is_ascii_hexdigit() {
+            return None;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    if len != 32 {
         return None;
     }
-    u128::from_str_radix(&plain, 16).ok()
+    u128::from_str_radix(std::str::from_utf8(&buf).ok()?, 16).ok()
 }
 
 fn error(message: &str) -> serde_json::Value {

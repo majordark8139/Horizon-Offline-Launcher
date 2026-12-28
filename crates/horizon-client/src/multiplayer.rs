@@ -1216,27 +1216,24 @@ impl Screen {
                                 }) => (
                                     motd.resolve_legacy(),
                                     Ping::player_count(*players),
-                                    format!(
-                                        "gui/sprites/server_list/ping_{}",
-                                        match ms {
-                                            0..150 => 5,
-                                            150..300 => 4,
-                                            300..600 => 3,
-                                            600..1000 => 2,
-                                            _ => 1,
-                                        }
-                                    ),
+                                    match ms {
+                                        0..150 => "gui/sprites/server_list/ping_5",
+                                        150..300 => "gui/sprites/server_list/ping_4",
+                                        300..600 => "gui/sprites/server_list/ping_3",
+                                        600..1000 => "gui/sprites/server_list/ping_2",
+                                        _ => "gui/sprites/server_list/ping_1",
+                                    },
                                 ),
                                 Some(Ping::Incompatible { motd, version, .. }) => (
                                     motd.resolve_legacy(),
                                     version.clone().with_color(crate::text::RED),
-                                    "gui/sprites/server_list/incompatible".to_owned(),
+                                    "gui/sprites/server_list/incompatible",
                                 ),
                                 Some(Ping::Failed(_)) => (
                                     Text::translate("multiplayer.status.cannot_connect", &[])
                                         .with_color(0xFF0000),
                                     Text::empty(),
-                                    "gui/sprites/server_list/unreachable".to_owned(),
+                                    "gui/sprites/server_list/unreachable",
                                 ),
                                 _ => {
                                     // The pinging bars bounce, offset by the row.
@@ -1245,7 +1242,13 @@ impl Screen {
                                     (
                                         Text::translate("multiplayer.status.pinging", &[]),
                                         Text::empty(),
-                                        format!("gui/sprites/server_list/pinging_{}", frame + 1),
+                                        match frame {
+                                            0 => "gui/sprites/server_list/pinging_1",
+                                            1 => "gui/sprites/server_list/pinging_2",
+                                            2 => "gui/sprites/server_list/pinging_3",
+                                            3 => "gui/sprites/server_list/pinging_4",
+                                            _ => "gui/sprites/server_list/pinging_5",
+                                        },
                                     )
                                 }
                             };
@@ -1266,7 +1269,7 @@ impl Screen {
                                 );
                             }
                             let icon_x = cx + ROW_WIDTH - 4.0 - 15.0;
-                            batch.sprite_scaled(atlas, &sprite, icon_x, cy, 10.0, 8.0, u32::MAX);
+                            batch.sprite_scaled(atlas, sprite, icon_x, cy, 10.0, 8.0, u32::MAX);
                             let sw = atlas.font.width_text(&status).ceil();
                             batch.text_styled(
                                 atlas,

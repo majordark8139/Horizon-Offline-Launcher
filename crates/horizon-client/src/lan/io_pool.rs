@@ -49,6 +49,7 @@ pub(super) fn counting_packets() -> bool {
     COUNTING.load(Ordering::Relaxed)
 }
 /// The VarInt packet id a body starts with.
+#[inline]
 fn body_id(body: &[u8]) -> Option<i32> {
     let mut value = 0u32;
     for (i, &b) in body.iter().take(5).enumerate() {
@@ -60,6 +61,7 @@ fn body_id(body: &[u8]) -> Option<i32> {
     None
 }
 /// The bytes of `id` as a VarInt.
+#[inline]
 fn id_len(id: i32) -> usize {
     let mut v = id as u32;
     let mut len = 1;
@@ -327,6 +329,7 @@ fn run(mut poll: Poll, worker: &Arc<Worker>) {
     let mut conns: Vec<Option<Conn>> = Vec::new();
     let mut free: Vec<usize> = Vec::new();
     let mut touched: Vec<usize> = Vec::new();
+    let mut inbox = Inbox::default();
     let mut sweep_at = Instant::now() + SWEEP;
     loop {
         let wait = sweep_at.saturating_duration_since(Instant::now());
@@ -350,9 +353,11 @@ fn run(mut poll: Poll, worker: &Arc<Worker>) {
             }
             touched.push(i);
         }
-        let inbox =
-            std::mem::take(&mut *worker.inbox.lock().unwrap_or_else(PoisonError::into_inner));
-        for adopted in inbox.adopt {
+        {
+            let mut locked = worker.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::swap(&mut inbox, &mut *locked);
+        }
+        for adopted in inbox.adopt.drain(..) {
             let i = free.pop().unwrap_or(conns.len());
             if i == conns.len() {
                 conns.push(None);
@@ -368,13 +373,13 @@ fn run(mut poll: Poll, worker: &Arc<Worker>) {
                 Err(()) => free.push(i),
             }
         }
-        for i in inbox.read {
+        for i in inbox.read.drain(..) {
             if let Some(Some(c)) = conns.get_mut(i) {
                 c.read(now);
                 touched.push(i);
             }
         }
-        for i in inbox.serve {
+        for i in inbox.serve.drain(..) {
             if let Some(Some(c)) = conns.get_mut(i) {
                 c.serve(now);
                 touched.push(i);

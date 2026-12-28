@@ -144,15 +144,17 @@ impl Definition {
             _ => return Err(invalid("unknown damage scaling")),
         };
         let effects = text("effects", Some("hurt"))?;
-        if ![
-            "hurt", "thorns", "drowning", "burning", "poking", "freezing",
-        ]
-        .contains(&effects.as_str())
-        {
+        if !matches!(
+            effects.as_str(),
+            "hurt" | "thorns" | "drowning" | "burning" | "poking" | "freezing"
+        ) {
             return Err(invalid("unknown damage effects"));
         }
         let death = text("death_message_type", Some("default"))?;
-        if !["default", "fall_variants", "intentional_game_design"].contains(&death.as_str()) {
+        if !matches!(
+            death.as_str(),
+            "default" | "fall_variants" | "intentional_game_design"
+        ) {
             return Err(invalid("unknown death message type"));
         }
         Ok(Self {

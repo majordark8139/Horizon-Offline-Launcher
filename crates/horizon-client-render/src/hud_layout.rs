@@ -20,6 +20,7 @@ pub type Pose = [f32; 6];
 pub const IDENTITY: Pose = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// Applies `op` like JOML's `translate` / `scale` (same float order).
+#[inline]
 pub fn pose_apply(m: &mut Pose, op: PoseOp) {
     match op {
         PoseOp::Translate(x, y) => {
@@ -131,6 +132,7 @@ pub enum GuiDraw {
 
 pub const WHITE: u32 = 0xFFFF_FFFF;
 
+#[inline]
 fn sprite(sprite: &'static str, x: i32, y: i32, w: i32, h: i32) -> GuiDraw {
     GuiDraw::Sprite {
         sprite: Cow::Borrowed(sprite),
@@ -143,6 +145,7 @@ fn sprite(sprite: &'static str, x: i32, y: i32, w: i32, h: i32) -> GuiDraw {
         blend: Blend::Textured,
     }
 }
+#[inline]
 fn region(
     sprite: &'static str,
     size: [i32; 2],
@@ -163,6 +166,8 @@ fn region(
     }
 }
 /// A draw through `RenderPipelines.CROSSHAIR`.
+#[inline]
+#[allow(dead_code)]
 fn crosshair_blend(mut d: GuiDraw) -> GuiDraw {
     if let GuiDraw::Sprite { blend, .. } = &mut d {
         *blend = Blend::Crosshair;
@@ -170,6 +175,7 @@ fn crosshair_blend(mut d: GuiDraw) -> GuiDraw {
     d
 }
 /// `graphics.fill`: the corners are sorted.
+#[inline]
 pub fn fill(x0: i32, y0: i32, x1: i32, y1: i32, color: u32) -> GuiDraw {
     GuiDraw::Fill {
         x0: x0.min(x1),
@@ -180,6 +186,7 @@ pub fn fill(x0: i32, y0: i32, x1: i32, y1: i32, color: u32) -> GuiDraw {
     }
 }
 /// `graphics.text`: dropped when fully transparent.
+#[inline]
 fn text(out: &mut Vec<GuiDraw>, text: Text, x: i32, y: i32, color: u32, shadow: bool) {
     if color >> 24 != 0 {
         out.push(GuiDraw::Text {
@@ -192,38 +199,46 @@ fn text(out: &mut Vec<GuiDraw>, text: Text, x: i32, y: i32, color: u32, shadow: 
     }
 }
 /// `Options.getBackgroundColor(float)`: `chat_only` = `backgroundForChatOnly`.
+#[inline]
 pub fn background_color(chat_only: bool, opacity: f64, default: f32) -> u32 {
     let a = if chat_only { default } else { opacity as f32 };
     color_from_float(a, 0.0, 0.0, 0.0)
 }
 
 /// `Mth.floor`.
+#[inline]
 pub fn floor(x: f32) -> i32 {
     let i = x as i32;
     if x < i as f32 { i - 1 } else { i }
 }
 /// `Mth.ceil`.
+#[inline]
 pub fn ceil(x: f32) -> i32 {
     let i = x as i32;
     if x > i as f32 { i + 1 } else { i }
 }
 /// `ARGB.as8BitChannel`.
+#[inline]
 pub fn as8(v: f32) -> u32 {
     floor(v * 255.0) as u32
 }
 /// `ARGB.white(float)`.
+#[inline]
 pub fn white(alpha: f32) -> u32 {
     (as8(alpha) << 24) | 0xFF_FFFF
 }
 /// `ARGB.colorFromFloat`.
+#[inline]
 pub fn color_from_float(a: f32, r: f32, g: f32, b: f32) -> u32 {
     argb(as8(a), as8(r), as8(g), as8(b))
 }
 /// `ARGB.color(a, r, g, b)`.
+#[inline]
 pub fn argb(a: u32, r: u32, g: u32, b: u32) -> u32 {
     (a & 255) << 24 | (r & 255) << 16 | (g & 255) << 8 | (b & 255)
 }
 /// `ARGB.multiply`.
+#[inline]
 pub fn multiply(l: u32, r: u32) -> u32 {
     if l == WHITE {
         return r;
@@ -235,10 +250,12 @@ pub fn multiply(l: u32, r: u32) -> u32 {
     argb(c(24), c(16), c(8), c(0))
 }
 /// `Mth.lerpDiscrete`.
+#[inline]
 pub fn lerp_discrete(alpha: f32, p0: i32, p1: i32) -> i32 {
     p0 + floor(alpha * (p1 - p0 - 1) as f32) + i32::from(alpha > 0.0)
 }
 /// `Mth.hsvToArgb`.
+#[inline]
 pub fn hsv_to_argb(hue: f32, saturation: f32, value: f32, alpha: u32) -> u32 {
     let h = (hue * 6.0) as i32 % 6;
     let f = hue * 6.0 - h as f32;
@@ -257,6 +274,7 @@ pub fn hsv_to_argb(hue: f32, saturation: f32, value: f32, alpha: u32) -> u32 {
     argb(alpha, c(r), c(g), c(b))
 }
 /// `Font.width` of styled text.
+#[inline]
 pub fn width(font: &Font, t: &Text) -> i32 {
     font.width_text(t) as i32
 }
@@ -277,7 +295,7 @@ pub struct HotbarInputs {
 
 /// `Hud.extractItemHotbar`.
 pub fn hotbar(w: i32, h: i32, i: &HotbarInputs) -> Vec<GuiDraw> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(15);
     let center = w / 2;
     out.push(sprite("hud/hotbar", center - 91, h - 22, 182, 22));
     out.push(sprite(
@@ -391,13 +409,17 @@ pub fn full_attack_indicator(scale: f32, delay: f32, target: Option<bool>) -> bo
 /// `getAttackStrengthScale(0)` in CROSSHAIR indicator mode and `full`
 /// whether the full indicator shows ([`full_attack_indicator`]).
 pub fn crosshair(w: i32, h: i32, attack: Option<f32>, full: bool) -> Vec<GuiDraw> {
-    crosshair_draws(w, h, attack, full)
-        .into_iter()
-        .map(crosshair_blend)
-        .collect()
+    let mut out = crosshair_draws(w, h, attack, full);
+    for d in &mut out {
+        if let GuiDraw::Sprite { blend, .. } = d {
+            *blend = Blend::Crosshair;
+        }
+    }
+    out
 }
 fn crosshair_draws(w: i32, h: i32, attack: Option<f32>, full: bool) -> Vec<GuiDraw> {
-    let mut out = vec![sprite("hud/crosshair", (w - 15) / 2, (h - 15) / 2, 15, 15)];
+    let mut out = Vec::with_capacity(3);
+    out.push(sprite("hud/crosshair", (w - 15) / 2, (h - 15) / 2, 15, 15));
     if let Some(scale) = attack {
         let (x, y) = (w / 2 - 8, h / 2 - 7 + 16);
         if full {
@@ -434,7 +456,7 @@ pub fn experience(
     bar: bool,
     width: &dyn Fn(&str) -> i32,
 ) -> Vec<GuiDraw> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(usize::from(bar) * 2 + usize::from(level > 0) * 5);
     if bar {
         let (left, top) = (w / 2 - 91, h - 32 + 3);
         let filled = (progress * 183.0) as i32;
@@ -524,7 +546,7 @@ pub fn vehicle_max_hearts(max_health: f32) -> i32 {
 
 /// `Hud.extractVehicleHealth`.
 pub fn vehicle_health(w: i32, h: i32, hearts: i32, health: f32) -> Vec<GuiDraw> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(hearts.max(0) as usize * 2);
     let current = f64::from(health).ceil() as i32;
     let x_right = w / 2 + 91;
     let mut yo = h - 39;
@@ -625,7 +647,6 @@ fn heart(
 impl HealthHud {
     /// `Hud.extractPlayerHealth` for a screen of `w` x `h` GUI pixels.
     pub fn layout(&mut self, i: &HealthInputs, w: i32, h: i32) -> Vec<GuiDraw> {
-        let mut out = Vec::new();
         let tick = i64::from(i.tick);
         let current = ceil(i.health);
         let blink = self.health_blink_time > tick && (self.health_blink_time - tick) / 3 % 2 == 1;
@@ -655,6 +676,14 @@ impl HealthHud {
         } else {
             -1
         };
+        let containers = f64::from(max_health / 2.0).ceil() as i32;
+        let absorb_containers = (f64::from(absorption) / 2.0).ceil() as i32;
+        let max_air = i.max_air.max(1);
+        let cap = usize::from(i.armor > 0) * 10
+            + (containers + absorb_containers).max(0) as usize * (2 + usize::from(blink))
+            + usize::from(i.vehicle_hearts == 0) * 20
+            + usize::from(i.under_water || i.air.clamp(0, max_air) < max_air) * 10;
+        let mut out = Vec::with_capacity(cap);
         if i.armor > 0 {
             let y = y_base - (rows - 1) * row_height - 10;
             for n in 0..10 {
@@ -670,8 +699,7 @@ impl HealthHud {
                 }
             }
         }
-        let containers = f64::from(max_health / 2.0).ceil() as i32;
-        let absorb_containers = (f64::from(absorption) / 2.0).ceil() as i32;
+        let container_sprite = heart(None, false, i.hardcore, false, blink);
         for c in (0..containers + absorb_containers).rev() {
             let (row, column) = (c / 10, c % 10);
             let x = x_left + column * 8;
@@ -682,13 +710,7 @@ impl HealthHud {
             if c < containers && c == offset_index {
                 y -= 2;
             }
-            out.push(sprite(
-                heart(None, false, i.hardcore, false, blink),
-                x,
-                y,
-                9,
-                9,
-            ));
+            out.push(sprite(container_sprite, x, y, 9, 9));
             let halves = c * 2;
             if c >= containers {
                 let ah = halves - containers * 2;
@@ -790,12 +812,19 @@ impl HealthHud {
 /// the caller (they need the item renderer) and so are the vignette and
 /// nausea blits (their blending needs the screen-effect pipeline).
 pub fn paint(batch: &mut crate::hud::HudBatch, atlas: &crate::hud::HudAtlas, draws: &[GuiDraw]) {
-    let mut stack = vec![IDENTITY];
-    // One buffer for the sprite keys, instead of a string per drawn sprite.
-    let mut name = String::new();
+    if draws.is_empty() {
+        return;
+    }
+    let mut stack: smallvec::SmallVec<[Pose; 4]> = smallvec::smallvec![IDENTITY];
+    let mut pose = IDENTITY;
+    let mut is_identity = true;
+    const PREFIX: &[u8] = b"gui/sprites/";
+    let mut stack_buf = [0u8; 128];
+    stack_buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    // Fallback buffer only for unusually long sprite names (>116 bytes).
+    let mut overflow_name = String::new();
     for d in draws {
         let start = batch.vertices.len();
-        let pose = *stack.last().unwrap_or(&IDENTITY);
         match d {
             GuiDraw::Sprite {
                 sprite,
@@ -810,18 +839,28 @@ pub fn paint(batch: &mut crate::hud::HudBatch, atlas: &crate::hud::HudAtlas, dra
                 // Effect sprites belong to the mob_effect atlas directory (a
                 // content mod's under its namespace); the other blitSprite
                 // ids refer to GUI sprites.
-                name.clear();
                 let effect = sprite.starts_with("mob_effect/")
                     || sprite
                         .split_once(':')
                         .is_some_and(|(_, path)| path.starts_with("mob_effect/"));
-                if !effect {
-                    name.push_str("gui/sprites/");
-                }
-                name.push_str(sprite);
-                let found = match effect {
-                    true => atlas.sprite_or_missing(&name),
-                    false => atlas.sprites.get(name.as_str()).copied(),
+                let found = if effect {
+                    atlas.sprite_or_missing(sprite.as_ref())
+                } else {
+                    let bytes = sprite.as_bytes();
+                    let total = PREFIX.len() + bytes.len();
+                    if total <= stack_buf.len() {
+                        stack_buf[PREFIX.len()..total].copy_from_slice(bytes);
+                        if let Ok(key) = std::str::from_utf8(&stack_buf[..total]) {
+                            atlas.sprites.get(key).copied()
+                        } else {
+                            None
+                        }
+                    } else {
+                        overflow_name.clear();
+                        overflow_name.push_str("gui/sprites/");
+                        overflow_name.push_str(sprite);
+                        atlas.sprites.get(overflow_name.as_str()).copied()
+                    }
                 };
                 let Some(mut r) = found else {
                     continue;
@@ -914,14 +953,20 @@ pub fn paint(batch: &mut crate::hud::HudBatch, atlas: &crate::hud::HudAtlas, dra
                     pose_apply(&mut m, *op);
                 }
                 stack.push(m);
+                pose = m;
+                is_identity = pose == IDENTITY;
+                continue;
             }
             GuiDraw::Pop => {
                 if stack.len() > 1 {
                     stack.pop();
+                    pose = *stack.last().unwrap_or(&IDENTITY);
+                    is_identity = pose == IDENTITY;
                 }
+                continue;
             }
         }
-        if pose != IDENTITY {
+        if !is_identity {
             for v in &mut batch.vertices[start..] {
                 let [x, y] = v.pos;
                 v.pos = [
@@ -934,6 +979,7 @@ pub fn paint(batch: &mut crate::hud::HudBatch, atlas: &crate::hud::HudAtlas, dra
 }
 
 /// An ARGB colour as the HUD batch's packed RGBA.
+#[inline]
 pub fn abgr(color: u32) -> u32 {
     let [a, r, g, b] = color.to_be_bytes();
     crate::hud::rgba(r, g, b, a)

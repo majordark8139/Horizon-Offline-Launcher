@@ -89,8 +89,9 @@ fn horizon_displace_corner(quad: u32, i: u32, step: f32) -> HorizonDisplaceCorne
 fn horizon_displace_height(uv: vec2<f32>, layer: u32, lod: i32) -> f32 {
     let size = vec2<i32>(textureDimensions(horizon_pbr_normals, lod));
     let p = clamp(uv, vec2(0.0), vec2(1.0)) * vec2<f32>(size) - 0.5;
-    let i = vec2<i32>(floor(p));
-    let f = p - floor(p);
+    let fp = floor(p);
+    let i = vec2<i32>(fp);
+    let f = p - fp;
     let m = size - 1;
     let l = i32(layer);
     let a = textureLoad(horizon_pbr_normals, clamp(i, vec2(0), m), l, lod).a;
@@ -143,6 +144,11 @@ fn horizon_displace_cell_depth(q: HorizonDisplaceQuad, i: i32, j: i32) -> f32 {
     let s = (f32(i) + 0.5) / f32(g);
     let t = (f32(j) + 0.5) / f32(g);
     let base = horizon_displace_at(q, s, t);
+    let r = horizon_displace_distance;
+    let near = 1.0 - smoothstep(0.75 * r, r - 0.1, length(base));
+    if near == 0.0 {
+        return 0.0;
+    }
     let uv = horizon_displace_uv(q, s, t);
     let layer = q.c0.layer & 0x7fffu;
     let lods = i32(textureNumLevels(horizon_pbr_normals)) - 1;
@@ -153,8 +159,7 @@ fn horizon_displace_cell_depth(q: HorizonDisplaceQuad, i: i32, j: i32) -> f32 {
     let mean = horizon_relief_mean(layer);
     let depth = displacement(DisplacementInput(base, q.normal, uv, material_id, height))
         - displacement(DisplacementInput(base, q.normal, uv, material_id, mean));
-    let r = horizon_displace_distance;
-    return depth * (1.0 - smoothstep(0.75 * r, r - 0.1, length(base)));
+    return depth * near;
 }
 // Vertex `v` of a stepped grid: per cell, from -1 so that the first walls have a cell before
 // them, its flat top and its walls to the next cell along each side. A wall faces the way
@@ -249,21 +254,26 @@ fn horizon_displace_point(v: u32, instance: u32) -> HorizonDisplacePoint {
     p.normal = normalize(cross(c1.position - c0.position, c2.position - c0.position));
     p.base = horizon_material_displace(position + section.origin.xyz, p.uv, c0.layer, p.color,
         vec2<u32>(p.light + 0.5));
-    let layer = c0.layer & 0x7fffu;
-    // The heights at about a texel a cell.
-    let lods = i32(textureNumLevels(horizon_pbr_normals)) - 1;
-    let size = f32(textureDimensions(horizon_pbr_normals).x);
-    let lod = clamp(i32(floor(log2(size / f32(g)))), 0, lods);
-    let material_id = horizon_sprite_material(layer);
-    let height = horizon_displace_height(p.uv, layer, lod);
-    let mean = horizon_relief_mean(layer);
-    let depth = displacement(DisplacementInput(p.base, p.normal, p.uv, material_id, height))
-        - displacement(DisplacementInput(p.base, p.normal, p.uv, material_id, mean));
     // Pinned at the face's edges, easing out toward the distance.
-    let edge = min(min(s, 1.0 - s), min(t, 1.0 - t)) * f32(g);
+    let edge = clamp(min(min(s, 1.0 - s), min(t, 1.0 - t)) * f32(g), 0.0, 1.0);
     let r = horizon_displace_distance;
     p.near = 1.0 - smoothstep(0.75 * r, r - 0.1, length(p.base));
-    p.position = p.base - p.normal * depth * clamp(edge, 0.0, 1.0) * p.near;
+    let weight = edge * p.near;
+    if weight > 0.0 {
+        let layer = c0.layer & 0x7fffu;
+        // The heights at about a texel a cell.
+        let lods = i32(textureNumLevels(horizon_pbr_normals)) - 1;
+        let size = f32(textureDimensions(horizon_pbr_normals).x);
+        let lod = clamp(i32(floor(log2(size / f32(g)))), 0, lods);
+        let material_id = horizon_sprite_material(layer);
+        let height = horizon_displace_height(p.uv, layer, lod);
+        let mean = horizon_relief_mean(layer);
+        let depth = displacement(DisplacementInput(p.base, p.normal, p.uv, material_id, height))
+            - displacement(DisplacementInput(p.base, p.normal, p.uv, material_id, mean));
+        p.position = p.base - p.normal * depth * weight;
+    } else {
+        p.position = p.base;
+    }
     return p;
 }
 ";
@@ -301,16 +311,30 @@ fn corner(quad: u32, i: u32, origin: vec3<f32>) -> vec3<f32> {
         bitcast<f32>(vertices[b + 2u])) + origin;
 }
 
+fn outside_corner(c: vec4<f32>) -> vec4<bool> {
+    return vec4((c.x < -c.w), (c.x > c.w), (c.y < -c.w), (c.y > c.w));
+}
+
 // Every corner of the box beyond one side of the view.
 fn outside(lo: vec3<f32>, hi: vec3<f32>) -> bool {
-    var out = vec4(true);
-    var behind = true;
-    for (var i = 0u; i < 8u; i++) {
-        let p = select(lo, hi, vec3((i & 1u) != 0u, (i & 2u) != 0u, (i & 4u) != 0u));
-        let c = params.view_proj * vec4(p, 1.0);
-        out = out & vec4((c.x < -c.w), (c.x > c.w), (c.y < -c.w), (c.y > c.w));
-        behind = behind && c.w <= 0.0;
-    }
+    let d = hi - lo;
+    let dx = params.view_proj[0] * d.x;
+    let dy = params.view_proj[1] * d.y;
+    let dz = params.view_proj[2] * d.z;
+    let c000 = params.view_proj * vec4(lo, 1.0);
+    let c100 = c000 + dx;
+    let c010 = c000 + dy;
+    let c110 = c100 + dy;
+    let c001 = c000 + dz;
+    let c101 = c100 + dz;
+    let c011 = c010 + dz;
+    let c111 = c110 + dz;
+    let out = outside_corner(c000) & outside_corner(c100)
+        & outside_corner(c010) & outside_corner(c110)
+        & outside_corner(c001) & outside_corner(c101)
+        & outside_corner(c011) & outside_corner(c111);
+    let behind = c000.w <= 0.0 && c100.w <= 0.0 && c010.w <= 0.0 && c110.w <= 0.0
+        && c001.w <= 0.0 && c101.w <= 0.0 && c011.w <= 0.0 && c111.w <= 0.0;
     return any(out) || behind;
 }
 
@@ -340,7 +364,8 @@ fn outside(lo: vec3<f32>, hi: vec3<f32>) -> bool {
     let p3 = corner(quad, 3u, section.origin.xyz);
     let lo = min(min(p0, p1), min(p2, p3));
     let hi = max(max(p0, p1), max(p2, p3));
-    if length(clamp(vec3(0.0), lo, hi)) >= params.distance {
+    let closest = clamp(vec3(0.0), lo, hi);
+    if dot(closest, closest) >= params.distance * params.distance {
         return;
     }
     // Facing away from the eye (at the origin), where the flat quad is culled too, or out of
@@ -488,7 +513,9 @@ impl Displacement {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Params>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -610,15 +637,26 @@ impl Displacement {
         near: &[Near<'_>],
         view_proj: glam::Mat4,
     ) {
-        let mut table = Vec::with_capacity(near.len().min(MAX_SECTIONS));
+        if near.is_empty() {
+            self.drawn = 0;
+            return;
+        }
+        let mut table = [Section {
+            origin: [0.0; 4],
+            first: 0,
+            quads: 0,
+            pad: [0; 2],
+        }; MAX_SECTIONS];
+        let mut count = 0usize;
         let mut first = 0u64;
         let mut most = 0u32;
+        let stride = std::mem::size_of::<TerrainVertex>() as u64;
+        let uv_step = 1.0 / crate::mesher::UV_STEPS;
         for n in near.iter().take(MAX_SECTIONS) {
             let quads = u64::from(n.quads).min(MAX_QUADS - first);
             if quads == 0 {
                 break;
             }
-            let stride = std::mem::size_of::<TerrainVertex>() as u64;
             encoder.copy_buffer_to_buffer(
                 n.buffer,
                 n.start * stride,
@@ -626,25 +664,22 @@ impl Displacement {
                 first * QUAD_BYTES,
                 quads * QUAD_BYTES,
             );
-            table.push(Section {
-                origin: [
-                    n.origin[0],
-                    n.origin[1],
-                    n.origin[2],
-                    1.0 / crate::mesher::UV_STEPS,
-                ],
+            table[count] = Section {
+                origin: [n.origin[0], n.origin[1], n.origin[2], uv_step],
                 first: first as u32,
                 quads: quads as u32,
                 pad: [0; 2],
-            });
+            };
+            count += 1;
             first += quads;
             most = most.max(quads as u32);
         }
-        self.drawn = table.len();
-        if table.is_empty() {
+        self.drawn = count;
+        if count == 0 {
             return;
         }
-        queue.write_buffer(&self.sections, 0, bytemuck::cast_slice(&table));
+        queue.write_buffer(&self.sections, 0, bytemuck::cast_slice(&table[..count]));
+        let view_proj_cols = view_proj.to_cols_array_2d();
         let lists = std::iter::once((&self.view, 0)).chain(self.shadow.iter().map(|s| (s, 1)));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Displacement pick"),
@@ -653,9 +688,9 @@ impl Displacement {
         pass.set_pipeline(&self.pick);
         for (picks, shadow) in lists {
             let params = Params {
-                view_proj: view_proj.to_cols_array_2d(),
+                view_proj: view_proj_cols,
                 distance: self.distance,
-                sections: table.len() as u32,
+                sections: count as u32,
                 margin: RELIEF_MARGIN,
                 capacity: MAX_QUADS as u32,
                 shadow,
@@ -665,7 +700,7 @@ impl Displacement {
             let vertices = grid_vertices(picks.cells, picks.steps);
             queue.write_buffer(&picks.draw, 0, bytemuck::cast_slice(&[vertices, 0, 0, 0]));
             pass.set_bind_group(0, &picks.pick_group, &[]);
-            pass.dispatch_workgroups(most.div_ceil(64), table.len() as u32, 1);
+            pass.dispatch_workgroups(most.div_ceil(64), count as u32, 1);
         }
     }
 

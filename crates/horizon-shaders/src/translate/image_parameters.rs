@@ -2,7 +2,8 @@
 //! carry a storage format, while Naga's image types do. This preserves the actual global image
 //! type/access and writes no pack files. Unsupported dynamic handles remain compiler errors.
 use crate::macros::lex;
-use std::collections::{BTreeMap, BTreeSet};
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone)]
 struct Function {
@@ -25,12 +26,14 @@ struct Instance {
 }
 struct Rewriter {
     functions: Vec<Function>,
-    resources: BTreeSet<String>,
+    resources: FxHashSet<String>,
     instances: BTreeMap<(usize, Vec<String>), Instance>,
 }
+#[inline]
 fn word(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
+#[inline]
 fn image(s: &str) -> bool {
     s.strip_prefix("uimage")
         .or_else(|| s.strip_prefix("iimage"))
@@ -50,6 +53,7 @@ fn image(s: &str) -> bool {
             )
         })
 }
+#[inline]
 fn next(tokens: &[&str], i: usize) -> Option<usize> {
     (i + 1..tokens.len()).find(|&j| !tokens[j].trim().is_empty())
 }
@@ -104,25 +108,28 @@ impl Rewriter {
                 continue;
             };
             let params = args(&tokens, open, end);
-            let candidates: Vec<_> = self
-                .functions
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.name == tokens[i] && f.params.len() == params.len())
-                .map(|(i, _)| i)
-                .collect();
-            if candidates.is_empty() {
+            let mut found = None;
+            let mut ambiguous = false;
+            for (idx, f) in self.functions.iter().enumerate() {
+                if f.name == tokens[i] && f.params.len() == params.len() {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some(idx);
+                }
+            }
+            let Some(id) = found else {
                 out.push_str(tokens[i]);
                 i += 1;
                 continue;
-            }
-            if candidates.len() != 1 {
+            };
+            if ambiguous {
                 return Err(format!(
                     "image-parameter overload of {} is ambiguous",
                     tokens[i]
                 ));
             }
-            let id = candidates[0];
             let function = self.functions[id].clone();
             let mut bindings = Vec::new();
             for (k, _) in &function.images {
@@ -161,7 +168,7 @@ impl Rewriter {
                         body: String::new(),
                     },
                 );
-                let substitutions: BTreeMap<_, _> = function
+                let substitutions: FxHashMap<_, _> = function
                     .images
                     .iter()
                     .zip(&bindings)
@@ -195,6 +202,9 @@ impl Rewriter {
 }
 
 pub(super) fn rewrite(text: &str) -> Result<String, String> {
+    if !text.contains("image") {
+        return Ok(text.into());
+    }
     let tokens = lex(text);
     let words: Vec<_> = tokens
         .iter()

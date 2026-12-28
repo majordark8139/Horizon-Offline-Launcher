@@ -24,7 +24,9 @@ impl AssetReader for RootAssets {
         // Only a resource location's characters, and no `.`/`..` step: an
         // .obj's `mtllib` names its .mtl as raw text, so it must not reach a
         // file outside the content root (`../..:x` as a namespace would).
-        let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c);
+        let valid = |c: u8| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')
+        };
         if !namespace.bytes().all(valid)
             || matches!(namespace, "" | "." | "..")
             || !path.bytes().all(|c| valid(c) || c == b'/')
@@ -115,7 +117,7 @@ impl ParsedModels {
         or_missing: bool,
     ) -> Result<ModelLibrary> {
         let mut models = BTreeMap::new();
-        let mut skipped = std::collections::BTreeSet::new();
+        let mut skipped = horizon_core::fast_hash::FxHashSet::default();
         while let Some(name) = pending.pop() {
             if models.contains_key(&name) || skipped.contains(&name) {
                 continue;

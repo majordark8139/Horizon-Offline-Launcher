@@ -2,16 +2,21 @@
 //! formatting, below the text-component layer so that the protocol can hash
 //! a tag's string form.
 use crate::nbt::Tag;
+use std::fmt::Write as _;
 
 /// `Double.toString`.
 pub fn java_double(v: f64) -> String {
-    java_float_text(v, &format!("{v}"), &format!("{v:e}"))
+    java_float_text(v, || format!("{v}"), || format!("{v:e}"))
 }
 /// `Float.toString`.
 pub fn java_float(v: f32) -> String {
-    java_float_text(f64::from(v), &format!("{v}"), &format!("{v:e}"))
+    java_float_text(f64::from(v), || format!("{v}"), || format!("{v:e}"))
 }
-fn java_float_text(v: f64, plain: &str, sci: &str) -> String {
+fn java_float_text(
+    v: f64,
+    plain: impl FnOnce() -> String,
+    sci: impl FnOnce() -> String,
+) -> String {
     if v.is_nan() {
         return "NaN".into();
     }
@@ -23,13 +28,14 @@ fn java_float_text(v: f64, plain: &str, sci: &str) -> String {
     }
     let a = v.abs();
     if (1.0e-3..1.0e7).contains(&a) {
-        if plain.contains('.') {
-            plain.to_owned()
-        } else {
-            format!("{plain}.0")
+        let mut s = plain();
+        if !s.contains('.') {
+            s.push_str(".0");
         }
+        s
     } else {
-        let (mantissa, exponent) = sci.split_once('e').unwrap_or((sci, "0"));
+        let sci = sci();
+        let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
         if !mantissa.contains('.') {
             // Java also considers two-digit decimals when one digit round-trips,
             // choosing the closest value. Padding Rust's choice loses that step
@@ -41,6 +47,7 @@ fn java_float_text(v: f64, plain: &str, sci: &str) -> String {
 }
 
 /// `SnbtGrammar.escapeControlCharacters`.
+#[inline]
 fn escape_control(c: char) -> Option<&'static str> {
     Some(match c {
         '\u{8}' => "b",
@@ -53,7 +60,8 @@ fn escape_control(c: char) -> Option<&'static str> {
 }
 /// `StringTag.quoteAndEscape`.
 pub fn quote_and_escape(input: &str) -> String {
-    let mut out = String::from(" ");
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push(' ');
     let mut quote = '\0';
     for c in input.chars() {
         if c == '\\' {
@@ -79,21 +87,23 @@ pub fn quote_and_escape(input: &str) -> String {
     if quote == '\0' {
         quote = '"';
     }
-    out.replace_range(0..1, &quote.to_string());
+    out.replace_range(0..1, if quote == '"' { "\"" } else { "'" });
     out.push(quote);
     out
 }
+#[inline]
 fn unquoted_key(key: &str) -> bool {
     if key.eq_ignore_ascii_case("true") || key.eq_ignore_ascii_case("false") {
         return false;
     }
-    let mut chars = key.chars();
-    let first_ok = chars
+    let mut bytes = key.bytes();
+    let first_ok = bytes
         .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '.' || c == '_');
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'.' || c == b'_');
     // `[A-Za-z._]+[A-Za-z0-9._+-]*`
-    first_ok && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+    first_ok && bytes.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
 }
+#[inline]
 pub fn string_of(t: &crate::nbt::JavaString) -> String {
     t.to_string_lossy()
 }
@@ -107,10 +117,18 @@ pub fn to_snbt(tag: &Tag) -> String {
 fn visit(tag: &Tag, out: &mut String) {
     match tag {
         Tag::End => out.push_str("END"),
-        Tag::Byte(v) => out.push_str(&format!("{v}b")),
-        Tag::Short(v) => out.push_str(&format!("{v}s")),
-        Tag::Int(v) => out.push_str(&v.to_string()),
-        Tag::Long(v) => out.push_str(&format!("{v}L")),
+        Tag::Byte(v) => {
+            let _ = write!(out, "{v}b");
+        }
+        Tag::Short(v) => {
+            let _ = write!(out, "{v}s");
+        }
+        Tag::Int(v) => {
+            let _ = write!(out, "{v}");
+        }
+        Tag::Long(v) => {
+            let _ = write!(out, "{v}L");
+        }
         Tag::Float(v) => {
             out.push_str(&java_float(f32::from_bits(*v)));
             out.push('f');
@@ -122,27 +140,32 @@ fn visit(tag: &Tag, out: &mut String) {
         Tag::String(s) => out.push_str(&quote_and_escape(&string_of(s))),
         Tag::ByteArray(a) => {
             out.push_str("[B;");
-            out.push_str(
-                &a.iter()
-                    .map(|v| format!("{}B", *v as i8))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
+            for (i, v) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}B", *v as i8);
+            }
             out.push(']');
         }
         Tag::IntArray(a) => {
             out.push_str("[I;");
-            out.push_str(&a.iter().map(i32::to_string).collect::<Vec<_>>().join(","));
+            for (i, v) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{v}");
+            }
             out.push(']');
         }
         Tag::LongArray(a) => {
             out.push_str("[L;");
-            out.push_str(
-                &a.iter()
-                    .map(|v| format!("{v}L"))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
+            for (i, v) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{v}L");
+            }
             out.push(']');
         }
         Tag::List(l) => {

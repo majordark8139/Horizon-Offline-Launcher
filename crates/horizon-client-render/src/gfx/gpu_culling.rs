@@ -151,9 +151,11 @@ impl Record {
         }
         self
     }
+    #[inline]
     fn page(&self) -> Option<u32> {
         u32::try_from(self.key[3]).ok()
     }
+    #[inline]
     fn is_fading(&self) -> bool {
         (self.a[3] & FADING) != 0
     }
@@ -163,6 +165,7 @@ impl Record {
 /// as 0: `a < b` exactly when `order_key(a) < order_key(b)`. The shader
 /// compares these where the CPU compares the floats, so no flush of subnormal
 /// floats (FXC's, a Vulkan driver's) changes an answer.
+#[inline]
 fn order_key(x: f32) -> u32 {
     let bits = if x == 0.0 { 0 } else { x.to_bits() };
     // Below 0, larger bits are smaller floats.
@@ -179,6 +182,7 @@ fn order_key(x: f32) -> u32 {
 /// below -∞'s for one facing a negative direction. `sort` makes none: a quad
 /// joins a side only when its four corners are equal along its axis, which
 /// NaN never is.
+#[inline]
 fn threshold_key(t: f32, positive: bool) -> u32 {
     match (t.is_nan(), positive) {
         (false, _) => order_key(t),
@@ -407,6 +411,8 @@ fn tables(input: &FrameInputs<'_>, words: &mut Vec<u32>) -> Option<Params> {
     let radius = input.radius.max(0);
     let side = 2 * radius + 1;
     let height = input.sections.max(0);
+    let origins_total = side as usize * 2 + height as usize;
+    words.reserve(origins_total * (7 + usize::from(input.eye.is_some())) + 6 * 3 * 32);
     let (cx, cz) = resident::camera_column(input.camera);
     let (x0, z0) = (cx - radius, cz - radius);
     let origin = |key| resident::origin(key, input.min_y, input.camera).as_vec3();
@@ -595,6 +601,9 @@ impl Grown {
         encoder: &mut wgpu::CommandEncoder,
         bytes: u64,
     ) -> Option<bool> {
+        if bytes <= self.bytes {
+            return Some(false);
+        }
         let (old, old_bytes) = (self.buffer.clone(), self.bytes);
         let made = self.reserve(device, bytes)?;
         if made {
@@ -738,6 +747,7 @@ impl Records {
         self.records.len() - free as usize
     }
     /// The sections whose record is `FADING`, which the CPU draws.
+    #[inline]
     pub fn fading(&self) -> u32 {
         self.fading
     }
@@ -751,9 +761,11 @@ impl Records {
         &self.page_sections
     }
     /// The table's end: the ids the pass tests.
+    #[inline]
     fn ids(&self) -> u32 {
         self.records.len() as u32
     }
+    #[inline]
     fn add_to(&mut self, page: u32) {
         let page = page as usize;
         if self.page_sections.len() <= page {
@@ -761,6 +773,7 @@ impl Records {
         }
         self.page_sections[page] += 1;
     }
+    #[inline]
     fn mark(&mut self, id: u32) {
         if self.all_dirty {
             return;
@@ -787,10 +800,12 @@ pub(super) struct Fades {
 
 impl Fades {
     /// The section at `key` is looked at again at `end`.
+    #[inline]
     pub fn push(&mut self, end: Instant, key: SectionKey) {
         self.due.push(Reverse((end, key)));
     }
     /// The section of the earliest end at or before `now`, taken out.
+    #[inline]
     pub fn pop_due(&mut self, now: Instant) -> Option<SectionKey> {
         let &Reverse((end, key)) = self.due.peek()?;
         if end > now {
@@ -948,17 +963,15 @@ impl BoxTest {
     /// Its bind group: the parameters, then the test list (`counts`), the
     /// origins, the stamps (`runs`) and the records.
     fn bind(&self, device: &wgpu::Device, buffers: [&wgpu::Buffer; 5]) -> wgpu::BindGroup {
-        let entries = [0, 9, 10, 11, 12]
-            .into_iter()
-            .zip(buffers)
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
-            });
+        const BINDINGS: [u32; 5] = [0, 9, 10, 11, 12];
+        let entries = std::array::from_fn::<_, 5, _>(|i| wgpu::BindGroupEntry {
+            binding: BINDINGS[i],
+            resource: buffers[i].as_entire_binding(),
+        });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("GPU culling occlusion test"),
             layout: &self.layout,
-            entries: &entries.collect::<Vec<_>>(),
+            entries: &entries,
         })
     }
 }
@@ -1453,18 +1466,21 @@ impl GpuCulling {
     }
 
     /// Draw calls `draw` makes.
+    #[inline]
     pub fn draw_calls(&self) -> usize {
         self.pages.len()
     }
 
     /// Whether the frame occludes (`prepare`): phase 1's `draw`, then `test` in
     /// its pass, `compact` after it, and phase 2's `draw` in the next pass.
+    #[inline]
     pub fn occluding(&self) -> bool {
         self.occluding
     }
 
     /// The boxes the newest test read back did not see and those it tested,
     /// and the share of quads it hid (cull.rs `Cull::hidden`).
+    #[inline]
     pub fn hidden(&self) -> Option<([usize; 2], f32)> {
         self.hidden.map(|h| (h, self.share.1))
     }

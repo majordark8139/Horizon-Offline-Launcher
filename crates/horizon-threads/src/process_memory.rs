@@ -3,17 +3,25 @@
 #[cfg(windows)]
 fn counters() -> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2> {
     use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-    // SAFETY: all-zero is a valid value of this plain C struct, which starts with the fields of the
-    // one the call is declared with, and the call writes at most `size` bytes into it; the current
-    // process's pseudo-handle needs no closing.
+    let size_ex2 = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    let size_ex = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: all-zero is a valid value of this plain C struct, which starts with the fields of
+    // PROCESS_MEMORY_COUNTERS_EX and PROCESS_MEMORY_COUNTERS, and the call writes at most `cb`
+    // bytes into it; the current process's pseudo-handle needs no closing.
     unsafe {
+        let process = GetCurrentProcess();
         let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
-        counters.cb = size;
-        (K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), size) != 0)
+        counters.cb = size_ex2;
+        if K32GetProcessMemoryInfo(process, (&raw mut counters).cast(), size_ex2) != 0 {
+            return Some(counters);
+        }
+        // Windows 7 and pre-22H2 Windows 10 reject EX2's larger cb; retry with EX,
+        // leaving EX2's trailing fields (PrivateWorkingSetSize) zeroed.
+        counters.cb = size_ex;
+        (K32GetProcessMemoryInfo(process, (&raw mut counters).cast(), size_ex) != 0)
             .then_some(counters)
     }
 }

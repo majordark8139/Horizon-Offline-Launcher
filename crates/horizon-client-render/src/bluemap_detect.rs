@@ -96,7 +96,7 @@ pub fn candidates(address: &str) -> Vec<String> {
     let address = address.trim().to_ascii_lowercase();
     let host = if let Some(rest) = address.strip_prefix('[') {
         rest.split(']').next().unwrap_or(rest)
-    } else if address.matches(':').count() > 1 {
+    } else if address.bytes().filter(|&b| b == b':').count() > 1 {
         &address[..]
     } else {
         address.split(':').next().unwrap_or(&address)
@@ -117,11 +117,12 @@ pub fn candidates(address: &str) -> Vec<String> {
         return out;
     }
     if !host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
         return Vec::new();
     }
+    out.reserve(7);
     out.push(format!("http://{host}:8100"));
     let labels = host.split('.').count();
     let map = |host: &str| (!host.starts_with("map.")).then(|| format!("map.{host}"));
@@ -148,12 +149,14 @@ pub fn candidates(address: &str) -> Vec<String> {
         out.push(format!("https://{map}"));
         out.push(format!("http://{map}"));
     }
-    let mut seen = Vec::new();
-    out.retain(|url| {
-        let new = !seen.contains(url);
-        seen.push(url.clone());
-        new
-    });
+    let mut i = 0;
+    while i < out.len() {
+        if out[..i].contains(&out[i]) {
+            out.remove(i);
+        } else {
+            i += 1;
+        }
+    }
     out
 }
 

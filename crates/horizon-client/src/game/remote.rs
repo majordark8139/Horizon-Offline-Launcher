@@ -5847,9 +5847,10 @@ impl Game<'_> {
         }
         let mut resolved: Vec<(u128, String)> = Vec::new();
         // PlayerSkin.model of each resolved skin: the textures' `slim`.
-        let mut slim = std::collections::HashSet::new();
+        let mut slim = horizon_client::fast_hash::FxHashSet::default();
         // PlayerSkin.cape of each resolved skin.
-        let mut capes: HashMap<u128, String> = HashMap::new();
+        let mut capes: horizon_client::fast_hash::FxHashMap<u128, String> =
+            horizon_client::fast_hash::FxHashMap::default();
         for (uuid, textures) in entries {
             // PlayerInfo.createSkinLookup: only the local player's own skin
             // may be unsigned.
@@ -5917,7 +5918,7 @@ impl Game<'_> {
         // Only the skins drawn hold atlas slots: the level's players, not
         // every entry of a busy server's player list.
         // Build once: resolving each player must not scan every level entity.
-        let players: HashMap<_, _> = self
+        let players: horizon_client::fast_hash::FxHashMap<_, _> = self
             .mobs
             .iter()
             .enumerate()
@@ -7042,49 +7043,37 @@ impl Game<'_> {
         // tropical fish lie on their side without `in_water`, #1591).
         // A frozen level ticks only the players, as below.
         // Entity.isInRain for the wolves, which dry off by their own `Wolf.tick`.
-        let (fluids, rain, standings, thundering): (Vec<_>, Vec<_>, Vec<_>, bool) = {
+        let (mut mob_env, thundering): (Vec<_>, bool) = if self.mobs.is_empty() {
+            (Vec::new(), self.world.thundering)
+        } else {
             let w = self.mob_world_base(&[]);
             let players = self.remote.as_ref().map(|r| &r.level_players);
-            let fluids = self
-                .mobs
-                .iter()
-                .map(|m| {
-                    (running || players.is_some_and(|p| p.contains_key(&(m.id as i32))))
-                        .then(|| w.fluids(m.bounds(), m.eye_y()))
-                })
-                .collect();
-            let rain = self
-                .mobs
-                .iter()
-                .map(|m| {
-                    m.species() == horizon_client::mobs::Species::Wolf
-                        && horizon_client::mobs::tame::in_rain(m, &w)
-                })
-                .collect();
-            // The block under each mob the packs' random-model rules read (a grazing
-            // cow), one hair below the feet like `Entity.getBlockStateOn`; nothing
-            // without rules.
-            let standings = self
-                .mobs
-                .iter()
-                .map(|m| {
-                    horizon_client::mobs::cem::tracks_standing(&m.kind.id).then(|| {
-                        let (x, y, z) = (
-                            m.position.x.floor() as i32,
-                            (m.position.y - 0.0001).floor() as i32,
-                            m.position.z.floor() as i32,
-                        );
-                        w.block_name(x, y, z).to_owned()
-                    })
-                })
-                .collect();
-            (fluids, rain, standings, w.thundering)
+            let mut env = Vec::with_capacity(self.mobs.len());
+            for m in &self.mobs {
+                let fluids = (running || players.is_some_and(|p| p.contains_key(&(m.id as i32))))
+                    .then(|| w.fluids(m.bounds(), m.eye_y()));
+                let rain = m.species() == horizon_client::mobs::Species::Wolf
+                    && horizon_client::mobs::tame::in_rain(m, &w);
+                // The block under each mob the packs' random-model rules read (a grazing
+                // cow), one hair below the feet like `Entity.getBlockStateOn`; nothing
+                // without rules.
+                let standing = horizon_client::mobs::cem::tracks_standing(&m.kind.id).then(|| {
+                    let (x, y, z) = (
+                        m.position.x.floor() as i32,
+                        (m.position.y - 0.0001).floor() as i32,
+                        m.position.z.floor() as i32,
+                    );
+                    w.block_name(x, y, z).to_owned()
+                });
+                env.push((fluids, rain, standing));
+            }
+            (env, w.thundering)
         };
         // The window's own player already splashes from its motion tick.
         let own = self.remote.as_ref().map(|r| r.entity_id);
         let mut water_fx = Vec::new();
-        for ((m, fluids), standing) in self.mobs.iter_mut().zip(fluids).zip(standings) {
-            if let Some(fluids) = fluids {
+        for (m, (fluids, _, standing)) in self.mobs.iter_mut().zip(&mut mob_env) {
+            if let Some(fluids) = *fluids {
                 let was = m.fluids.in_water;
                 let first = m.first_tick;
                 m.fluids = fluids;
@@ -7096,7 +7085,7 @@ impl Game<'_> {
                 }
                 m.first_tick = false;
             }
-            if let Some(name) = standing {
+            if let Some(name) = standing.take() {
                 m.standing_on = Some(name);
             }
         }
@@ -7166,36 +7155,43 @@ impl Game<'_> {
         let driven = self.driven_mount().map(|m| m.id);
         // Cat.handleLieDown: the sleeping players (another's, drawn lying in
         // a bed, and this client's own) a lying cat can lie on top of.
-        let sleepers: Vec<horizon_core::geometry::Aabb> = self
-            .remote
-            .as_ref()
-            .map(|r| {
-                self.mobs
-                    .iter()
-                    .filter(|m| {
-                        r.level_players.contains_key(&(m.id as i32)) && m.extra.ints[1] != 0
-                    })
-                    .map(|m| {
-                        let p = m.position;
-                        horizon_core::geometry::Aabb::new(
-                            horizon_core::geometry::Vec3::new(p.x - 0.1, p.y, p.z - 0.1),
-                            horizon_core::geometry::Vec3::new(p.x + 0.1, p.y + 0.2, p.z + 0.1),
-                        )
-                    })
-                    .chain(self.sleeping.map(|bed| {
-                        let p = horizon_core::geometry::Vec3::new(
-                            f64::from(bed[0]) + 0.5,
-                            f64::from(bed[1]) + 0.6875,
-                            f64::from(bed[2]) + 0.5,
-                        );
-                        horizon_core::geometry::Aabb::new(
-                            horizon_core::geometry::Vec3::new(p.x - 0.1, p.y, p.z - 0.1),
-                            horizon_core::geometry::Vec3::new(p.x + 0.1, p.y + 0.2, p.z + 0.1),
-                        )
-                    }))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let sleepers: Vec<horizon_core::geometry::Aabb> = if self
+            .mobs
+            .iter()
+            .any(|m| m.species() == horizon_client::mobs::Species::Cat)
+        {
+            self.remote
+                .as_ref()
+                .map(|r| {
+                    self.mobs
+                        .iter()
+                        .filter(|m| {
+                            r.level_players.contains_key(&(m.id as i32)) && m.extra.ints[1] != 0
+                        })
+                        .map(|m| {
+                            let p = m.position;
+                            horizon_core::geometry::Aabb::new(
+                                horizon_core::geometry::Vec3::new(p.x - 0.1, p.y, p.z - 0.1),
+                                horizon_core::geometry::Vec3::new(p.x + 0.1, p.y + 0.2, p.z + 0.1),
+                            )
+                        })
+                        .chain(self.sleeping.map(|bed| {
+                            let p = horizon_core::geometry::Vec3::new(
+                                f64::from(bed[0]) + 0.5,
+                                f64::from(bed[1]) + 0.6875,
+                                f64::from(bed[2]) + 0.5,
+                            );
+                            horizon_core::geometry::Aabb::new(
+                                horizon_core::geometry::Vec3::new(p.x - 0.1, p.y, p.z - 0.1),
+                                horizon_core::geometry::Vec3::new(p.x + 0.1, p.y + 0.2, p.z + 0.1),
+                            )
+                        }))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let Some(r) = self.remote.as_mut() else {
             return;
         };
@@ -7207,13 +7203,13 @@ impl Game<'_> {
         let tab_players = &r.tab_players;
         let mut using = Vec::new();
         let mut mob_fx = water_fx;
-        for (m, rain) in self.mobs.iter_mut().zip(rain) {
-            let player = players.contains_key(&(m.id as i32));
-            if player {
+        for (m, &(_, rain, _)) in self.mobs.iter_mut().zip(&mob_env) {
+            let uuid = players.get(&(m.id as i32));
+            let player = uuid.is_some();
+            if let Some(uuid) = uuid {
                 // AvatarRenderer.extractRenderState: isSpectator, from the player list.
-                m.extra.spectator = players
-                    .get(&(m.id as i32))
-                    .and_then(|uuid| tab_players.get(uuid))
+                m.extra.spectator = tab_players
+                    .get(uuid)
                     .is_some_and(|t| t.game_mode == SPECTATOR);
             }
             if (!running && !player) || driven == Some(m.id) {
@@ -7230,39 +7226,23 @@ impl Game<'_> {
             m.previous_head_pitch = m.head_pitch;
             m.previous_limb_speed = m.limb_speed;
             m.age += 1;
-            if m.species() == horizon_client::mobs::Species::Rabbit {
-                horizon_client::mobs::rabbit::base_tick(m);
-            }
-            if matches!(
-                m.species(),
-                horizon_client::mobs::Species::Horse
-                    | horizon_client::mobs::Species::Donkey
-                    | horizon_client::mobs::Species::Mule
-                    | horizon_client::mobs::Species::SkeletonHorse
-                    | horizon_client::mobs::Species::ZombieHorse
-            ) {
-                horizon_client::mobs::equine::tail_tick(m);
-            }
-            if m.species() == horizon_client::mobs::Species::Creeper {
-                horizon_client::mobs::hostile::creeper_client_tick(m);
-            }
-            if matches!(
-                m.species(),
-                horizon_client::mobs::Species::Guardian
-                    | horizon_client::mobs::Species::ElderGuardian
-            ) {
-                horizon_client::mobs::guardian::client_tick(m);
-            }
-            // PolarBear.tick: the stand animation follows the synched flag.
-            if m.species() == horizon_client::mobs::Species::PolarBear {
-                horizon_client::mobs::polar_bear::client_tick(m);
-            }
-            // The particles these mobs' own ticks draw on the client side.
+            let species = m.species();
             {
                 use horizon_client::mobs::{
                     Species as S, cube, illager, illusioner, nautilus, tame, wither,
                 };
-                match m.species() {
+                match species {
+                    S::Rabbit => horizon_client::mobs::rabbit::base_tick(m),
+                    S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse => {
+                        horizon_client::mobs::equine::tail_tick(m);
+                    }
+                    S::Creeper => horizon_client::mobs::hostile::creeper_client_tick(m),
+                    S::Guardian | S::ElderGuardian => {
+                        horizon_client::mobs::guardian::client_tick(m);
+                    }
+                    // PolarBear.tick: the stand animation follows the synched flag.
+                    S::PolarBear => horizon_client::mobs::polar_bear::client_tick(m),
+                    // The particles these mobs' own ticks draw on the client side.
                     S::Wolf => tame::client_tick(m, rain, &mut mob_fx),
                     S::Slime | S::MagmaCube | S::SulfurCube => cube::client_tick(m, &mut mob_fx),
                     S::Nautilus | S::ZombieNautilus => nautilus::client_tick(m, &mut mob_fx),
@@ -7303,25 +7283,28 @@ impl Game<'_> {
                 m.head_yaw += wrap_degrees(*yaw - m.head_yaw) / *steps as f32;
                 *steps -= 1;
             }
-            // Fox.tick: the head tilt and crouch follow the synched flags.
-            if m.species() == horizon_client::mobs::Species::Fox {
-                horizon_client::mobs::fox::client_tick(m);
-            }
-            // Cat.tick: the lying and relaxing amounts follow the synched flags.
-            if m.species() == horizon_client::mobs::Species::Cat {
-                m.anim.vo = m.anim.v;
-                horizon_client::mobs::tame::cat_amounts(m);
-                horizon_client::mobs::tame::cat_lying_on_sleeper(m, &sleepers);
-            }
-            // Chicken.aiStep: the wings follow the server's on-ground flag.
-            if m.species() == horizon_client::mobs::Species::Chicken {
-                horizon_client::mobs::farm::chicken_flap(m);
-            }
-            // Parrot.calculateFlapping: the wings follow the server's
-            // on-ground flag and the shoulder it sits on (the glide is the
-            // server's).
-            if m.species() == horizon_client::mobs::Species::Parrot {
-                horizon_client::mobs::parrot::flap(m);
+            match species {
+                // Fox.tick: the head tilt and crouch follow the synched flags.
+                horizon_client::mobs::Species::Fox => {
+                    horizon_client::mobs::fox::client_tick(m);
+                }
+                // Cat.tick: the lying and relaxing amounts follow the synched flags.
+                horizon_client::mobs::Species::Cat => {
+                    m.anim.vo = m.anim.v;
+                    horizon_client::mobs::tame::cat_amounts(m);
+                    horizon_client::mobs::tame::cat_lying_on_sleeper(m, &sleepers);
+                }
+                // Chicken.aiStep: the wings follow the server's on-ground flag.
+                horizon_client::mobs::Species::Chicken => {
+                    horizon_client::mobs::farm::chicken_flap(m);
+                }
+                // Parrot.calculateFlapping: the wings follow the server's
+                // on-ground flag and the shoulder it sits on (the glide is the
+                // server's).
+                horizon_client::mobs::Species::Parrot => {
+                    horizon_client::mobs::parrot::flap(m);
+                }
+                _ => {}
             }
             // LivingEntity.updatingUsingItem: the ticks the item has been
             // used before this one. Another player's use particles; a mob's
@@ -7380,7 +7363,7 @@ impl Game<'_> {
             horizon_client::mobs::aquatic::squid_client_step(m, &mut mob_fx);
             // WalkAnimationState.update from the horizontal distance moved.
             let (dx, dz) = (m.position.x - m.previous.x, m.position.z - m.previous.z);
-            let (target, factor) = if horizon_client::mobs::camel::is_camel(m.species()) {
+            let (target, factor) = if horizon_client::mobs::camel::is_camel(species) {
                 // Camel.updateWalkAnimation.
                 horizon_client::mobs::camel::walk_target(m, (dx * dx + dz * dz).sqrt() as f32)
             } else {
@@ -7388,16 +7371,16 @@ impl Game<'_> {
             };
             m.limb_speed += (target - m.limb_speed) * factor;
             m.limb_position += m.limb_speed;
-            if m.species() == horizon_client::mobs::Species::Rabbit {
+            if species == horizon_client::mobs::Species::Rabbit {
                 horizon_client::mobs::rabbit::post_tick(m);
             }
-            if m.species() == horizon_client::mobs::Species::Bat {
+            if species == horizon_client::mobs::Species::Bat {
                 horizon_client::mobs::bat::setup_animation_states(m);
             }
             // The animation states a server computes in its own `ai_step`,
             // and the particles vanilla draws on the client.
             horizon_client::mobs::sync::client_tick(m, game_time, &mut mob_fx);
-            match m.species() {
+            match species {
                 // WitherBoss.aiStep: the side heads turn toward their targets.
                 horizon_client::mobs::Species::Wither => {
                     horizon_client::mobs::wither::client_tick(m, |id| {
@@ -7438,24 +7421,29 @@ impl Game<'_> {
                         + (feet[1] - o.position.y).powi(2)
                         + (feet[2] - o.position.z).powi(2)
                 };
-                let target = followed
-                    .iter()
-                    .filter(|(feet, _)| distance(feet) < 64.0)
-                    .min_by(|a, b| distance(&a.0).total_cmp(&distance(&b.0)))
-                    .map(|(_, target)| *target);
+                let mut best: Option<(f64, [f64; 3])> = None;
+                for (feet, candidate) in &followed {
+                    let d = distance(feet);
+                    if d < 64.0
+                        && best.is_none_or(|(best_d, _)| d.total_cmp(&best_d).is_lt())
+                    {
+                        best = Some((d, *candidate));
+                    }
+                }
+                let target = best.map(|(_, target)| target);
                 // Entity.commonTick: setOldPosAndRot, then
                 // LinearInterpolationHandler.doInterpolate moves 1/remaining of
                 // the way to the server's position, so the frame draws the step
                 // from the old position.
                 let old = o.position;
-                if let Some(l) = lerps.get_mut(&(o.id as i32)).filter(|l| l.steps > 0) {
+                let lerp = lerps.get_mut(&(o.id as i32)).filter(|l| l.steps > 0);
+                if let Some(l) = lerp.as_deref() {
                     let alpha = 1.0 / f64::from(l.steps);
                     o.position = Vec3::new(
                         o.position.x + (l.target[0] - o.position.x) * alpha,
                         o.position.y + (l.target[1] - o.position.y) * alpha,
                         o.position.z + (l.target[2] - o.position.z) * alpha,
                     );
-                    l.steps -= 1;
                 }
                 let before = o.position;
                 let kept = o.tick(
@@ -7475,10 +7463,13 @@ impl Game<'_> {
                 // AbstractInterpolationHandler.applyPredictedMovement: the orb's
                 // own move carries the target along (vanilla also checks the
                 // moved target for collisions; that check is left out here).
-                if let Some(l) = lerps.get_mut(&(o.id as i32)).filter(|l| l.steps > 0) {
-                    l.target[0] += o.position.x - before.x;
-                    l.target[1] += o.position.y - before.y;
-                    l.target[2] += o.position.z - before.z;
+                if let Some(l) = lerp {
+                    l.steps -= 1;
+                    if l.steps > 0 {
+                        l.target[0] += o.position.x - before.x;
+                        l.target[1] += o.position.y - before.y;
+                        l.target[2] += o.position.z - before.z;
+                    }
                 }
                 kept
             });
@@ -7543,7 +7534,7 @@ impl Game<'_> {
             }
             // The yaw of a boat eases toward the server's over the same steps
             // as its position, read before `step` counts one off.
-            let turns: HashMap<i32, (f32, u32)> = lerps
+            let turns: horizon_client::fast_hash::FxHashMap<i32, (f32, u32)> = lerps
                 .iter()
                 .filter(|(_, l)| l.steps > 0)
                 .filter_map(|(id, l)| l.rotation.map(|r| (*id, (r.0, l.steps))))

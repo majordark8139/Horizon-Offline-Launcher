@@ -186,6 +186,7 @@ pub fn walk_target(m: &Mob, distance: f32) -> f32 {
     }
 }
 
+#[inline]
 fn can_eat(species: Species, size: i32) -> bool {
     matches!(species, Species::Slime | Species::MagmaCube) && size == 1
 }
@@ -203,15 +204,17 @@ pub fn server_ai_step(m: &mut Mob, w: &MobWorld) {
         return;
     }
     f.scan = SCAN_RATE;
-    let unreachable: Vec<u32> = f.unreachable.iter().map(|u| u.0).collect();
+    let unreachable = &m.extra.frog.unreachable;
     let eye = Vec3::new(m.position.x, m.eye_y(), m.position.z);
+    let max_d2 = DETECTION_DISTANCE * DETECTION_DISTANCE;
     let nearest = w
         .nearby(m.position, DETECTION_DISTANCE, |s| {
             can_eat(s.species, s.size)
-                && !unreachable.contains(&s.id)
+                && s.position.distance_squared(m.position) < max_d2
+                && !unreachable.iter().any(|u| u.0 == s.id)
                 && w.line_of_sight(eye, Vec3::new(s.position.x, s.eye_y, s.position.z))
         })
-        .find(|s| s.position.distance_squared(m.position) < DETECTION_DISTANCE * DETECTION_DISTANCE)
+        .next()
         .map(|s| s.id);
     m.extra.frog.nearest = nearest;
 }
@@ -257,9 +260,11 @@ impl Goal for Croak {
 /// frog has laid its frogspawn.
 const PREGNANT: &str = "is_pregnant";
 /// `LaySpawn`'s walk target is set.
+#[inline]
 fn laying_trip(m: &Mob) -> bool {
     m.extra.frog.lay_target.is_some()
 }
+#[inline]
 pub fn is_pregnant(m: &Mob) -> bool {
     m.extra.memories.iter().any(|x| x.0 == PREGNANT)
 }
@@ -357,9 +362,30 @@ impl LaySpawn {
         if !search {
             return;
         }
-        let found = manhattan_box(at, 8)
-            .into_iter()
-            .find(|p| (p[0] != at[0] || p[2] != at[2]) && Self::land_near_water(cx.w, *p));
+        let mut found = None;
+        'search: for depth in 0..=8 * 3 {
+            let max_x = 8i32.min(depth);
+            for x in -max_x..=max_x {
+                let rem = depth - x.abs();
+                let max_y = 8i32.min(rem);
+                for y in -max_y..=max_y {
+                    let z = rem - y.abs();
+                    if z <= 8 {
+                        let count = if z != 0 { 2 } else { 1 };
+                        let pair = [
+                            [at[0] + x, at[1] + y, at[2] + z],
+                            [at[0] + x, at[1] + y, at[2] - z],
+                        ];
+                        for &p in &pair[..count] {
+                            if (p[0] != at[0] || p[2] != at[2]) && Self::land_near_water(cx.w, p) {
+                                found = Some(p);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(p) = found {
             let to = [
                 f64::from(p[0]) + 0.5,
@@ -388,13 +414,15 @@ impl LaySpawn {
             let open_top =
                 cx.w.collision_bounds(rel)
                     .is_none_or(|b| b.max_position().y < 1.0);
-            let supports = cx.w.fluid(rel[0], rel[1], rel[2]) == Fluid::Water
-                || cx.w.has_tag(
-                    "minecraft:supports_frogspawn",
-                    cx.w.block_name(rel[0], rel[1], rel[2]),
-                );
             let spawn = [rel[0], rel[1] + 1, rel[2]];
-            if open_top && supports && Self::is_air(cx.w, spawn) {
+            if open_top
+                && Self::is_air(cx.w, spawn)
+                && (cx.w.fluid(rel[0], rel[1], rel[2]) == Fluid::Water
+                    || cx.w.has_tag(
+                        "minecraft:supports_frogspawn",
+                        cx.w.block_name(rel[0], rel[1], rel[2]),
+                    ))
+            {
                 if let Some(state) = cx.w.registry.default_state("minecraft:frogspawn") {
                     cx.events.push(MobEvent::SetBlock { pos: spawn, state });
                 }
@@ -615,6 +643,7 @@ pub(super) fn count_down_cooldown(m: &mut Mob) {
     }
 }
 /// `LONG_JUMP_COOLDOWN_TICKS`.
+#[inline]
 fn jump_cooldown(m: &Mob) -> Option<i64> {
     m.extra
         .memories
@@ -821,7 +850,7 @@ impl LongJump {
 /// `LongJumpToRandomPos.start`'s candidates: every block of the box but the
 /// mob's own, weighted by the squared distance, in `betweenClosed` order.
 fn candidates([x, y, z]: [i32; 3], width: i32, height: i32) -> Vec<Candidate> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(((2 * width + 1) * (2 * height + 1) * (2 * width + 1) - 1) as usize);
     for dz in -width..=width {
         for dy in -height..=height {
             for dx in -width..=width {
@@ -866,15 +895,16 @@ impl Goal for LongJump {
         // TEMPTING_PLAYER and BREED_TARGET absent, and the LAY_SPAWN activity
         // (IS_PREGNANT) goes before LONG_JUMP. The tempting player and the
         // breed target are not gated: Tempt and Breed hold MOVE at a better priority.
+        let species = m.species();
         if jump_cooldown(m).is_some()
-            || m.species() == Species::Frog && is_pregnant(m)
-            || m.species() != Species::Goat && m.fluids.in_water
+            || species == Species::Frog && is_pregnant(m)
+            || species != Species::Goat && m.fluids.in_water
         {
             return false;
         }
         // GoatAi.initLongJumpActivity's other memories, and the activity
         // order of GoatAi.updateActivity.
-        if m.species() == Species::Goat && !super::goat::long_jump_activity(m, cx.w) {
+        if species == Species::Goat && !super::goat::long_jump_activity(m, cx.w) {
             return false;
         }
         // checkExtraStartConditions: on the ground, not in water or lava or

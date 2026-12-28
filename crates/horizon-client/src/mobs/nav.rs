@@ -102,12 +102,15 @@ impl Default for Navigation {
     }
 }
 impl Navigation {
+    #[inline]
     pub fn is_done(&self) -> bool {
         self.path.as_ref().is_none_or(Path::is_done)
     }
+    #[inline]
     pub fn is_in_progress(&self) -> bool {
         !self.is_done()
     }
+    #[inline]
     pub fn stop(&mut self) {
         self.path = None;
     }
@@ -117,6 +120,7 @@ impl Navigation {
         self.timeout_limit = 0.0;
         self.stuck = false;
     }
+    #[inline]
     fn evaluator(&self) -> Evaluator {
         match self.kind {
             NavKind::Ground | NavKind::WallClimber => Evaluator::Walk,
@@ -125,6 +129,7 @@ impl Navigation {
             NavKind::Amphibious { prefers_shallow } => Evaluator::Amphibious { prefers_shallow },
         }
     }
+    #[inline]
     pub fn can_cut_corner(t: PathType) -> bool {
         !matches!(
             t,
@@ -134,6 +139,7 @@ impl Navigation {
 }
 /// `LivingEntity.getComfortableFallDistance`: the drop an entity accepts on
 /// top of what it was asked for.
+#[inline]
 fn comfortable_fall_distance(f: f32) -> i32 {
     (f + 3.0).floor() as i32
 }
@@ -142,10 +148,11 @@ impl Mob {
         if let Some(redirect) = &self.ai.navigation_redirect {
             return redirect.body.clone();
         }
+        let (width, height, _) = self.dims();
         PathMob {
             position: self.position,
-            width: self.width(),
-            height: self.height(),
+            width: width as f32,
+            height: height as f32,
             on_ground: self.on_ground,
             in_water: self.fluids.in_water,
             max_up_step: self.kind.step_height as f32,
@@ -172,24 +179,29 @@ impl Mob {
         sacrifice -= 4;
         comfortable_fall_distance(sacrifice.max(0) as f32)
     }
+    #[inline]
     pub fn malus(&self, t: PathType) -> f32 {
         self.ai.malus[t as usize].unwrap_or_else(|| t.malus())
     }
+    #[inline]
     pub fn set_malus(&mut self, t: PathType, v: f32) {
         self.ai.malus[t as usize] = Some(v);
     }
+    #[inline]
     fn navigation_position(&self) -> Vec3 {
         self.ai
             .navigation_redirect
             .as_ref()
             .map_or(self.position, |r| r.body.position)
     }
+    #[inline]
     fn navigation_height(&self) -> f32 {
         self.ai
             .navigation_redirect
             .as_ref()
             .map_or_else(|| self.height(), |r| r.body.height)
     }
+    #[inline]
     fn navigation_in_water(&self) -> bool {
         self.ai
             .navigation_redirect
@@ -197,6 +209,7 @@ impl Mob {
             .map_or(self.fluids.in_water, |r| r.body.in_water)
     }
     /// PathNavigation.getMaxPathLength.
+    #[inline]
     fn max_path_length(&self) -> f32 {
         self.ai
             .navigation_redirect
@@ -214,6 +227,7 @@ impl Mob {
         self.ai.nav.required_path_length = length;
         self.update_max_visited_nodes();
     }
+    #[inline]
     fn can_update_path(&self) -> bool {
         match self.ai.nav.kind {
             // GroundPathNavigation.canUpdatePath: onGround() || isInLiquid() ||
@@ -237,31 +251,32 @@ impl Mob {
             NavKind::Flying | NavKind::Amphibious { .. } => true,
         }
     }
+    #[inline]
     fn temp_mob_pos(&self, w: &MobWorld) -> Vec3 {
+        let pos = self.navigation_position();
         match self.ai.nav.kind {
-            NavKind::Ground | NavKind::WallClimber => Vec3::new(
-                self.navigation_position().x,
-                f64::from(self.surface_y(w)),
-                self.navigation_position().z,
-            ),
+            NavKind::Ground | NavKind::WallClimber => {
+                Vec3::new(pos.x, f64::from(self.surface_y(w)), pos.z)
+            }
             NavKind::Water { .. } | NavKind::Amphibious { .. } => Vec3::new(
-                self.navigation_position().x,
-                self.navigation_position().y + f64::from(self.navigation_height()) * 0.5,
-                self.navigation_position().z,
+                pos.x,
+                pos.y + f64::from(self.navigation_height()) * 0.5,
+                pos.z,
             ),
-            NavKind::Flying => self.navigation_position(),
+            NavKind::Flying => pos,
         }
     }
     fn surface_y(&self, w: &MobWorld) -> i32 {
-        let (x, z) = (
-            self.navigation_position().x.floor() as i32,
-            self.navigation_position().z.floor() as i32,
-        );
+        let pos = self.navigation_position();
         if self.navigation_in_water() && self.ai.nav.can_float {
-            let mut y = self.navigation_position().y.floor() as i32;
+            let (x, z) = (pos.x.floor() as i32, pos.z.floor() as i32);
+            let mut y = pos.y.floor() as i32;
             let start = y;
+            let Some(chunk) = w.world.chunks.get(&(x >> 4, z >> 4)) else {
+                return start;
+            };
             let mut steps = 0;
-            while w.facts.get(w.world.block(x, y, z)).fluid == crate::blocks::Fluid::Water {
+            while w.facts.get(chunk.block(x, y, z)).fluid == crate::blocks::Fluid::Water {
                 y += 1;
                 steps += 1;
                 if steps > 16 {
@@ -270,26 +285,33 @@ impl Mob {
             }
             y
         } else {
-            (self.navigation_position().y + 0.5).floor() as i32
+            (pos.y + 0.5).floor() as i32
         }
     }
     /// GroundPathNavigation.findSurfacePosition.
     fn surface_position(&self, w: &MobWorld, mut p: [i32; 3]) -> [i32; 3] {
-        let air = |p: [i32; 3]| w.facts.is_air(w.world.block(p[0], p[1], p[2]));
+        let chunk = w.world.chunks.get(&(p[0] >> 4, p[2] >> 4));
+        let air = |y: i32| {
+            let s = chunk.map_or(horizon_world::registry::BlockStateId(0), |c| {
+                c.block(p[0], y, p[2])
+            });
+            w.facts.is_air(s)
+        };
         let solid = |p: [i32; 3]| w.solid(p[0], p[1], p[2]);
-        if air(p) {
-            let mut q = [p[0], p[1] - 1, p[2]];
-            while q[1] >= w.world.bottom_y() && air(q) {
-                q[1] -= 1;
+        let bottom = w.world.bottom_y();
+        if air(p[1]) {
+            let mut y = p[1] - 1;
+            while y >= bottom && air(y) {
+                y -= 1;
             }
-            if q[1] >= w.world.bottom_y() {
-                return [q[0], q[1] + 1, q[2]];
+            if y >= bottom {
+                return [p[0], y + 1, p[2]];
             }
-            q[1] = p[1] + 1;
-            while q[1] <= 319 && air(q) {
-                q[1] += 1;
+            y = p[1] + 1;
+            while y <= 319 && air(y) {
+                y += 1;
             }
-            p = q;
+            p[1] = y;
         }
         if !solid(p) {
             return p;
@@ -449,7 +471,8 @@ impl Mob {
     fn trim_path(&mut self, w: &MobWorld) {
         if let Some(path) = &mut self.ai.nav.path {
             path.raise_cauldron_nodes(|x, y, z| {
-                w.has_tag("minecraft:cauldrons", w.block_name(x, y, z))
+                let s = w.world.block(x, y, z);
+                !w.facts.is_air(s) && w.has_tag("minecraft:cauldrons", &w.facts.get(s).name)
             });
         }
         if !self.ai.nav.avoid_sun
@@ -457,10 +480,11 @@ impl Mob {
         {
             return;
         }
+        let pos = self.navigation_position();
         let at = [
-            self.navigation_position().x.floor() as i32,
-            (self.navigation_position().y + 0.5).floor() as i32,
-            self.navigation_position().z.floor() as i32,
+            pos.x.floor() as i32,
+            (pos.y + 0.5).floor() as i32,
+            pos.z.floor() as i32,
         ];
         if w.can_see_sky(at[0], at[1], at[2]) {
             return;
@@ -473,6 +497,7 @@ impl Mob {
     }
     /// `PathNavigation.shouldRecomputePath`: a block changed at `pos` near the
     /// middle of what is left of the path.
+    #[inline]
     pub fn should_recompute_path(&self, pos: [i32; 3]) -> bool {
         let nav = &self.ai.nav;
         if nav.delayed_recompute {
@@ -484,20 +509,27 @@ impl Mob {
         let Some(end) = path.nodes.last() else {
             return false;
         };
+        let nav_pos = self.navigation_position();
         let middle = Vec3::new(
-            (f64::from(end.x) + self.navigation_position().x) / 2.0,
-            (f64::from(end.y) + self.navigation_position().y) / 2.0,
-            (f64::from(end.z) + self.navigation_position().z) / 2.0,
+            (f64::from(end.x) + nav_pos.x) * 0.5,
+            (f64::from(end.y) + nav_pos.y) * 0.5,
+            (f64::from(end.z) + nav_pos.z) * 0.5,
         );
         super::doors::closer_to_center(pos, middle, (path.nodes.len() - path.next) as f64)
     }
     /// `ServerLevel.sendBlockUpdated` for a mob that should re-path: the
     /// recompute happens at the start of its next navigation tick.
+    #[inline]
     pub fn queue_path_recompute(&mut self) {
         self.ai.nav.pending_recompute = true;
     }
     /// Tick the private field while goal access is redirected to the vehicle.
+    #[inline]
     pub fn nav_tick(&mut self, w: &MobWorld) {
+        if self.ai.navigation_redirect.is_none() {
+            self.tick_own_navigation(w);
+            return;
+        }
         let mut redirect = self.ai.navigation_redirect.take();
         if let Some(r) = &mut redirect {
             std::mem::swap(&mut self.ai.nav, &mut r.own);
@@ -517,16 +549,19 @@ impl Mob {
         if self.ai.nav.delayed_recompute {
             self.recompute_path(w);
         }
-        if self.ai.nav.kind == NavKind::WallClimber && self.ai.nav.is_done() {
-            if let Some(t) = self.ai.nav.climb_to {
+        if self.ai.nav.is_done() {
+            if self.ai.nav.kind == NavKind::WallClimber
+                && let Some(t) = self.ai.nav.climb_to
+            {
                 let width = f64::from(self.width());
+                let width_sq = width * width;
                 let center = |p: [i32; 3]| {
                     let (dx, dy, dz) = (
                         f64::from(p[0]) + 0.5 - self.position.x,
                         f64::from(p[1]) + 0.5 - self.position.y,
                         f64::from(p[2]) + 0.5 - self.position.z,
                     );
-                    dx * dx + dy * dy + dz * dz < width * width
+                    dx * dx + dy * dy + dz * dz < width_sq
                 };
                 let same_level = [t[0], self.position.y.floor() as i32, t[2]];
                 if !center(t) && (self.position.y <= f64::from(t[1]) || !center(same_level)) {
@@ -543,16 +578,14 @@ impl Mob {
             }
             return;
         }
-        if self.ai.nav.is_done() {
-            return;
-        }
+        let width = self.width();
         if self.can_update_path() {
-            self.follow_the_path(w);
+            self.follow_the_path(w, width);
         } else if let Some(path) = &self.ai.nav.path
             && !path.is_done()
         {
             let mob = self.temp_mob_pos(w);
-            let pos = path.entity_pos_at(path.next, self.width());
+            let pos = path.entity_pos_at(path.next, width);
             let advance = match self.ai.nav.kind {
                 NavKind::Flying => {
                     self.position.x.floor() == pos.x.floor()
@@ -573,7 +606,7 @@ impl Mob {
         if let Some(path) = &self.ai.nav.path
             && !path.is_done()
         {
-            let target = path.entity_pos_at(path.next, self.width());
+            let target = path.entity_pos_at(path.next, width);
             let y = match self.ai.nav.kind {
                 NavKind::Ground | NavKind::WallClimber => {
                     let (bx, by, bz) = (
@@ -581,10 +614,11 @@ impl Mob {
                         target.y.floor() as i32,
                         target.z.floor() as i32,
                     );
-                    if w.facts.is_air(w.world.block(bx, by - 1, bz)) {
+                    let below = w.world.block(bx, by - 1, bz);
+                    if w.facts.is_air(below) {
                         target.y
                     } else {
-                        w.floor_level(bx, by, bz)
+                        f64::from(by - 1) + f64::from(w.data.state(below).top)
                     }
                 }
                 _ => target.y,
@@ -593,13 +627,12 @@ impl Mob {
             self.ai.mov.set_wanted(target.x, y, target.z, speed);
         }
     }
-    fn follow_the_path(&mut self, w: &MobWorld) {
+    fn follow_the_path(&mut self, w: &MobWorld, width: f32) {
         let mob_pos = self.temp_mob_pos(w);
-        let width = self.width();
         self.ai.nav.max_distance_to_waypoint = if width > 0.75 {
-            width / 2.0
+            width * 0.5
         } else {
-            0.75 - width / 2.0
+            0.75 - width * 0.5
         };
         let vertical = match self.ai.nav.kind {
             NavKind::Water { .. } => 0.5,
@@ -614,7 +647,9 @@ impl Mob {
         let zd = (self.position.z - (f64::from(n.z) + 0.5)).abs();
         let max = f64::from(self.ai.nav.max_distance_to_waypoint);
         let close = xd < max && zd < max && yd < vertical;
-        if (close || Navigation::can_cut_corner(n.kind) && self.should_target_next_node(w, mob_pos))
+        if (close
+            || Navigation::can_cut_corner(n.kind)
+                && self.should_target_next_node(w, mob_pos, width))
             && let Some(p) = &mut self.ai.nav.path
         {
             p.advance();
@@ -623,7 +658,7 @@ impl Mob {
     }
     // Vanilla's NaN-sensitive `!(a < b)` form.
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    fn should_target_next_node(&self, w: &MobWorld, mob: Vec3) -> bool {
+    fn should_target_next_node(&self, w: &MobWorld, mob: Vec3, width: f32) -> bool {
         let Some(path) = &self.ai.nav.path else {
             return false;
         };
@@ -632,18 +667,21 @@ impl Mob {
         }
         let n = path.nodes[path.next];
         let current = Vec3::new(f64::from(n.x) + 0.5, f64::from(n.y), f64::from(n.z) + 0.5);
-        let d = |a: Vec3, b: Vec3| (a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2);
-        if d(mob, current) >= 4.0 {
+        let to_current = Vec3::new(current.x - mob.x, current.y - mob.y, current.z - mob.z);
+        let cs = to_current.length_squared();
+        if cs >= 4.0 {
             return false;
         }
-        if self.can_move_directly(w, mob, path.entity_pos_at(path.next, self.width())) {
+        if (matches!(self.ai.nav.kind, NavKind::Flying | NavKind::Water { .. })
+            || (matches!(self.ai.nav.kind, NavKind::Amphibious { .. }) && self.is_in_liquid()))
+            && self.can_move_directly(w, mob, path.entity_pos_at(path.next, width))
+        {
             return true;
         }
         let m = path.nodes[path.next + 1];
         let next = Vec3::new(f64::from(m.x) + 0.5, f64::from(m.y), f64::from(m.z) + 0.5);
-        let to_current = Vec3::new(current.x - mob.x, current.y - mob.y, current.z - mob.z);
         let to_next = Vec3::new(next.x - mob.x, next.y - mob.y, next.z - mob.z);
-        let (cs, ns) = (to_current.length_squared(), to_next.length_squared());
+        let ns = to_next.length_squared();
         if !(ns < cs) && !(cs < 0.5) {
             return false;
         }

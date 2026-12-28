@@ -251,6 +251,7 @@ const GBUFFERS_MATRICES: &str = "    hz_ModelViewMatrix = gbufferModelView;\n   
      hz_TextureMatrix = mat4[8](mat4(1.0), hz_light, hz_light, mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0));\n";
 
 /// Whether `code` names `name` (a whole identifier).
+#[inline]
 fn uses_name(code: &str, name: &str) -> bool {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     code.match_indices(name)
@@ -264,10 +265,10 @@ fn translate(
     gbuffers: Option<&GbuffersInputs>,
     shadow: bool,
 ) -> Result<Program, Vec<Error>> {
-    let matrices = if shadow {
-        GBUFFERS_MATRICES.replace("gbuffer", "shadow")
+    let matrices: std::borrow::Cow<'static, str> = if shadow {
+        std::borrow::Cow::Owned(GBUFFERS_MATRICES.replace("gbuffer", "shadow"))
     } else {
-        GBUFFERS_MATRICES.to_owned()
+        std::borrow::Cow::Borrowed(GBUFFERS_MATRICES)
     };
     // Struct types without a name get one (`anonymous_structs`), interface blocks travel
     // as plain varyings (`interface_blocks`), and buffer vectors that atomic functions use by
@@ -600,21 +601,21 @@ fn translate(
     }
     fragment_main.push_str("}\n");
 
+    let v_header = header(&v);
+    let f_header = header(&f);
     let v_text = format!(
-        "{}{}{vertex_main}",
-        header(&v),
+        "{v_header}{}{vertex_main}",
         v.rewrite(&samplers, &uniforms)
     );
     let f_text = format!(
-        "{}{}{fragment_main}",
-        header(&f),
+        "{f_header}{}{fragment_main}",
         f.rewrite(&samplers, &uniforms)
     );
     if !errors.is_empty() {
         return Err(errors);
     }
-    let vertex_module = compile(&v, &v_text, header(&v).lines().count());
-    let fragment_module = compile(&f, &f_text, header(&f).lines().count());
+    let vertex_module = compile(&v, &v_text, v_header.lines().count());
+    let fragment_module = compile(&f, &f_text, f_header.lines().count());
     let (vertex, fragment) = match (vertex_module, fragment_module) {
         (Ok(v), Ok(f)) => (v, f),
         (a, b) => return Err(a.err().into_iter().chain(b.err()).flatten().collect()),
@@ -872,6 +873,9 @@ pub fn translate_compute(compute: &Preprocessed) -> Result<ComputeProgram, Vec<E
 /// `code` with `gl_WorkGroupSize` written as the constant its `layout(local_size_*)` declares:
 /// GLSL defines it so, and naga's HLSL writer has no such built-in.
 fn work_group_size(code: &str) -> Result<String, String> {
+    if !code.contains("gl_WorkGroupSize") && !code.contains("local_size_") {
+        return Ok(code.to_owned());
+    }
     let mut tokens: Vec<String> = crate::macros::lex(code)
         .into_iter()
         .map(str::to_owned)

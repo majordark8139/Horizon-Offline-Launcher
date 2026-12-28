@@ -103,7 +103,7 @@ impl FrozenDamage {
         catalog: &horizon_world::damage_source::Catalog,
         overlay: &horizon_world::loot::PackOverlay<'_>,
     ) -> Self {
-        let packed: HashSet<_> = overlay.kind("damage_type").map(|(id, _)| id).collect();
+        let packed: crate::fast_hash::FxHashSet<_> = overlay.kind("damage_type").map(|(id, _)| id).collect();
         let mut definitions: Vec<_> = catalog.entries().map(|(_, d)| d).collect();
         definitions.sort_by_cached_key(|d| {
             let (ns, path) = d.name.split_once(':').expect("canonical damage identifier");
@@ -484,6 +484,7 @@ impl SyncData {
     }
 
     /// Whether a synchronized registry holds an entry from a world's pack.
+    #[inline]
     pub fn has_pack_entries(&self) -> bool {
         self.registries
             .iter()
@@ -491,6 +492,7 @@ impl SyncData {
     }
 
     /// The id of a name in a built-in or synchronized registry.
+    #[inline]
     pub fn id(&self, registry: &str, name: &str) -> Option<i32> {
         if registry == "minecraft:data_component_type"
             && self.dynamic.custom_components
@@ -635,7 +637,7 @@ impl SyncData {
         let mut entries = Vec::new();
         for name in files.keys() {
             let mut ids = Vec::new();
-            let mut seen = HashSet::new();
+            let mut seen = crate::fast_hash::FxHashSet::default();
             Self::expand_pack_tag(&files, name, &names, &mut ids, &mut seen);
             entries.push(TagEntry {
                 name: name.clone(),
@@ -667,7 +669,7 @@ impl SyncData {
         tag: &str,
         names: &HashMap<&str, i32>,
         out: &mut Vec<i32>,
-        seen: &mut HashSet<String>,
+        seen: &mut crate::fast_hash::FxHashSet<String>,
     ) {
         if !seen.insert(tag.to_owned()) {
             return;
@@ -739,7 +741,7 @@ impl SyncData {
             let mut tags = Vec::new();
             for name in files.keys() {
                 let mut ids = Vec::new();
-                let mut seen = HashSet::new();
+                let mut seen = crate::fast_hash::FxHashSet::default();
                 Self::expand(&files, name, &names, &mut ids, &mut seen);
                 tags.push(TagEntry {
                     name: format!("minecraft:{name}"),
@@ -759,7 +761,7 @@ impl SyncData {
         tag: &str,
         names: &HashMap<&str, i32>,
         out: &mut Vec<i32>,
-        seen: &mut HashSet<String>,
+        seen: &mut crate::fast_hash::FxHashSet<String>,
     ) {
         if !seen.insert(tag.to_owned()) {
             return;

@@ -397,7 +397,11 @@ pub fn apply_deprecated(map: &mut HashMap<String, String>, json: &[u8]) {
 pub fn read_lang_file(bytes: &[u8], map: &mut HashMap<String, String>) {
     use horizon_world::datafix::json::{Json, parse_lenient};
     if let Ok(entries) = serde_json::from_slice::<HashMap<String, String>>(bytes) {
-        map.extend(entries);
+        if map.is_empty() {
+            *map = entries;
+        } else {
+            map.extend(entries);
+        }
         return;
     }
     let text = String::from_utf8_lossy(bytes);
@@ -436,11 +440,17 @@ impl Language {
         let sources = all.as_slice();
         let namespaces: std::collections::BTreeSet<String> =
             sources.iter().flat_map(|s| s.namespaces()).collect();
+        let mut path = String::new();
         for c in codes {
             for namespace in &namespaces {
+                path.clear();
+                path.push_str("assets/");
+                path.push_str(namespace);
+                path.push_str("/lang/");
+                path.push_str(c);
+                path.push_str(".json");
                 for source in sources {
-                    let Some(bytes) = source.read(&format!("assets/{namespace}/lang/{c}.json"))
-                    else {
+                    let Some(bytes) = source.read(&path) else {
                         continue;
                     };
                     read_lang_file(&bytes, &mut map);
@@ -464,17 +474,21 @@ impl Language {
             map,
         }
     }
+    #[inline]
     pub fn get(&self, key: &str) -> Option<&str> {
         self.map.get(key).map(String::as_str)
     }
     /// The resolved map, for `horizon_protocol::text::plain`: a server's
     /// components carry keys, and the network layer resolves them with this.
+    #[inline]
     pub fn map(&self) -> &HashMap<String, String> {
         &self.map
     }
+    #[inline]
     pub fn len(&self) -> usize {
         self.map.len()
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -492,6 +506,7 @@ pub fn available(sources: &[&dyn ResourceSource]) -> Vec<LanguageInfo> {
             bidirectional: false,
         },
     );
+    let mut file = String::new();
     for source in sources {
         for path in ["assets/pack.mcmeta", "pack.mcmeta"] {
             let Some(bytes) = source.read(path) else {
@@ -502,7 +517,10 @@ pub fn available(sources: &[&dyn ResourceSource]) -> Vec<LanguageInfo> {
             };
             for (code, info) in value["language"].as_object().into_iter().flatten() {
                 // Only languages whose file exists somewhere are selectable.
-                let file = format!("assets/minecraft/lang/{code}.json");
+                file.clear();
+                file.push_str("assets/minecraft/lang/");
+                file.push_str(code);
+                file.push_str(".json");
                 if code != DEFAULT && !sources.iter().any(|s| s.exists(&file)) {
                     continue;
                 }
@@ -571,6 +589,7 @@ fn missed(key: &str) {
     });
 }
 /// `ClientLanguage.defaultRightToLeft` of the current language.
+#[inline]
 pub fn bidirectional() -> bool {
     BIDIRECTIONAL.load(Ordering::Relaxed)
 }

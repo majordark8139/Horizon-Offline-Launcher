@@ -15,7 +15,10 @@
 //! The loaders need no mod code, vanilla state ids never move, and with no
 //! content mod the root is the base root itself.
 use crate::{Result, blocks::MAP_COLORS};
-use horizon_core::geometry::{Aabb, Axis, ShapeOp, Vec3, VoxelShape};
+use horizon_core::{
+    fast_hash::{FxHashMap, FxHashSet},
+    geometry::{Aabb, Axis, ShapeOp, Vec3, VoxelShape},
+};
 use horizon_mods::content::{
     Block, BlockShapes, Content, CreativeTab, EntityType, MenuType, MobEffect, Rarity,
     StateProperty,
@@ -42,7 +45,7 @@ pub fn drop_dangling_remainders(mods: &mut Vec<ContentMod>) -> Vec<String> {
     let mut dropped = Vec::new();
     mods.retain(|m| {
         // The mod's items and its blocks that have an item (`Content::read`'s own rule).
-        let ids: BTreeSet<&str> = m
+        let ids: FxHashSet<&str> = m
             .content
             .items
             .iter()
@@ -262,6 +265,9 @@ impl J {
 #[derive(Clone)]
 struct Rename {
     from: String,
+    from_wrapped: String,
+    from_block_key: String,
+    from_item_key: String,
     to: String,
     states: Range<u32>,
     first: u32,
@@ -277,8 +283,12 @@ struct Rename {
 }
 impl Rename {
     fn new(from: &str, to: &str) -> Self {
+        let from_key = from.replacen(':', ".", 1).replace('/', ".");
         Rename {
             from: from.to_owned(),
+            from_wrapped: format!("Block{{{from}}}"),
+            from_block_key: format!("block.{from_key}"),
+            from_item_key: format!("item.{from_key}"),
             to: to.to_owned(),
             states: 0..0,
             first: 0,
@@ -291,14 +301,20 @@ impl Rename {
         if s == self.from {
             return Some(self.to.clone());
         }
-        if s.strip_prefix("Block{").and_then(|x| x.strip_suffix('}')) == Some(&self.from) {
+        if s == self.from_wrapped {
             return Some(format!("Block{{{}}}", self.to));
         }
-        let key = |id: &str| id.replacen(':', ".", 1).replace('/', ".");
-        for kind in ["block", "item"] {
-            if s.strip_prefix(kind).and_then(|x| x.strip_prefix('.')) == Some(&key(&self.from)) {
-                return Some(format!("{kind}.{}", key(&self.to)));
-            }
+        if s == self.from_block_key {
+            return Some(format!(
+                "block.{}",
+                self.to.replacen(':', ".", 1).replace('/', ".")
+            ));
+        }
+        if s == self.from_item_key {
+            return Some(format!(
+                "item.{}",
+                self.to.replacen(':', ".", 1).replace('/', ".")
+            ));
         }
         None
     }
@@ -529,7 +545,14 @@ fn shape_edges(shape: &VoxelShape) -> Vec<J> {
                         to[b] = from[b];
                         from[axis] = shape.coordinates(Axis::ALL[axis])[first];
                         to[axis] = shape.coordinates(Axis::ALL[axis])[t];
-                        result.push(J::Arr(from.into_iter().chain(to).map(J::f64).collect()));
+                        result.push(J::Arr(vec![
+                            J::f64(from[0]),
+                            J::f64(from[1]),
+                            J::f64(from[2]),
+                            J::f64(to[0]),
+                            J::f64(to[1]),
+                            J::f64(to[2]),
+                        ]));
                     }
                 }
             }
@@ -965,13 +988,22 @@ impl<'a> Plan<'a> {
                 .collect(),
             _ => return Err("facts.json: no defaults".into()),
         };
-        let range = |name: &str| -> Option<Range<u32>> {
-            let start = names.iter().position(|n| n == name)?;
-            let len = names[start..].iter().take_while(|n| *n == name).count();
+        let mut ranges: FxHashMap<&str, Option<Range<u32>>> = FxHashMap::default();
+        let mut run_start = 0usize;
+        while run_start < names.len() {
+            let name = names[run_start].as_str();
+            let mut run_end = run_start + 1;
+            while run_end < names.len() && names[run_end] == name {
+                run_end += 1;
+            }
             // A block's states are one run in registry order.
-            (names[start + len..].iter().all(|n| n != name))
-                .then_some(start as u32..(start + len) as u32)
-        };
+            ranges
+                .entry(name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(run_start as u32..run_end as u32));
+            run_start = run_end;
+        }
+        let range = |name: &str| -> Option<Range<u32>> { ranges.get(name).and_then(Clone::clone) };
         let mut blocks = Vec::new();
         let mut next = names.len() as u32;
         let mut sorted: Vec<&ContentMod> = mods.iter().collect();
@@ -1142,9 +1174,16 @@ impl<'a> Plan<'a> {
             .iter()
             .filter_map(|b| Some((b.decl.wall_block.clone()?, b.decl.id.clone())))
             .collect();
-        for (wall, sign) in pairs {
-            if let Some(block) = blocks.iter_mut().find(|b| b.decl.id == wall) {
-                block.wall_of = Some(sign);
+        if !pairs.is_empty() {
+            let block_index: FxHashMap<String, usize> = blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.decl.id.clone(), i))
+                .collect();
+            for (wall, sign) in pairs {
+                if let Some(&i) = block_index.get(&wall) {
+                    blocks[i].wall_of = Some(sign);
+                }
             }
         }
         if next > MAX_STATES {
@@ -1196,11 +1235,13 @@ impl<'a> Plan<'a> {
                 });
             }
         }
+        let mod_block_ids: FxHashSet<&str> =
+            blocks.iter().map(|b| b.decl.id.as_str()).collect();
         for m in &sorted {
             for i in &m.content.items {
                 if let Some(target) = &i.place_block
                     && !defaults.contains_key(target)
-                    && !blocks.iter().any(|b| &b.decl.id == target)
+                    && !mod_block_ids.contains(target.as_str())
                 {
                     return Err(format!("{}: place_block {target:?} is not a block", i.id).into());
                 }
@@ -1292,19 +1333,14 @@ impl<'a> Plan<'a> {
                             .boxes()
                             .iter()
                             .map(|b| {
-                                J::Arr(
-                                    [
-                                        b.min(Axis::X),
-                                        b.min(Axis::Y),
-                                        b.min(Axis::Z),
-                                        b.max(Axis::X),
-                                        b.max(Axis::Y),
-                                        b.max(Axis::Z),
-                                    ]
-                                    .into_iter()
-                                    .map(J::f64)
-                                    .collect(),
-                                )
+                                J::Arr(vec![
+                                    J::f64(b.min(Axis::X)),
+                                    J::f64(b.min(Axis::Y)),
+                                    J::f64(b.min(Axis::Z)),
+                                    J::f64(b.max(Axis::X)),
+                                    J::f64(b.max(Axis::Y)),
+                                    J::f64(b.max(Axis::Z)),
+                                ])
                             })
                             .collect();
                         row.set("outline", J::Arr(boxes));
@@ -1371,13 +1407,27 @@ impl<'a> Plan<'a> {
 
     /// Adds each new block's copy of the template's entry to a map by name.
     fn names(&self, map: &mut J, ids: bool) {
+        let J::Obj(entries) = map else {
+            return;
+        };
+        let mut index: FxHashMap<String, usize> =
+            FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+        for (i, (k, _)) in entries.iter().enumerate() {
+            index.entry(k.clone()).or_insert(i);
+        }
         for b in &self.blocks {
-            if let Some(v) = map.get(&b.decl.template) {
-                let mut v = v.clone();
+            if let Some(&src) = index.get(&b.decl.template) {
+                let mut v = entries[src].1.clone();
                 for r in &self.renames(b) {
                     v.rename(r, ids);
                 }
-                map.set(&b.decl.id, v);
+                if let Some(&dst) = index.get(&b.decl.id) {
+                    entries[dst].1 = v;
+                } else {
+                    let dst = entries.len();
+                    entries.push((b.decl.id.clone(), v));
+                    index.insert(b.decl.id.clone(), dst);
+                }
             }
         }
     }
@@ -1390,27 +1440,50 @@ impl<'a> Plan<'a> {
         } else {
             BTreeSet::new()
         };
+        let J::Obj(entries) = map else {
+            if components {
+                for i in &self.items {
+                    if let Some(rest) = &i.crafting_remainder {
+                        return Err(format!(
+                            "{}: crafting_remainder {rest:?} is not an item",
+                            i.rename.to
+                        )
+                        .into());
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let mut index: FxHashMap<String, usize> =
+            FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+        for (idx, (k, _)) in entries.iter().enumerate() {
+            index.entry(k.clone()).or_insert(idx);
+        }
         for i in &self.items {
             if !components && let Some(block) = &i.place_block {
-                map.set(
-                    &i.rename.to,
-                    J::Obj(vec![
-                        (
-                            "class".into(),
-                            J::Arr(vec![J::Str("BlockItem".into()), J::Str("Item".into())]),
-                        ),
-                        (
-                            "fields".into(),
-                            J::Obj(vec![("block".into(), J::Str(block.clone()))]),
-                        ),
-                    ]),
-                );
+                let value = J::Obj(vec![
+                    (
+                        "class".into(),
+                        J::Arr(vec![J::Str("BlockItem".into()), J::Str("Item".into())]),
+                    ),
+                    (
+                        "fields".into(),
+                        J::Obj(vec![("block".into(), J::Str(block.clone()))]),
+                    ),
+                ]);
+                if let Some(&dst) = index.get(&i.rename.to) {
+                    entries[dst].1 = value;
+                } else {
+                    let dst = entries.len();
+                    entries.push((i.rename.to.clone(), value));
+                    index.insert(i.rename.to.clone(), dst);
+                }
                 continue;
             }
-            let Some(v) = map.get(&i.rename.from) else {
+            let Some(&src) = index.get(&i.rename.from) else {
                 continue;
             };
-            let mut v = v.clone();
+            let mut v = entries[src].1.clone();
             v.rename(&i.rename, false);
             if let Some(wall) = &i.wall_block
                 && let Some(fields) = v.get_mut("fields")
@@ -1433,12 +1506,18 @@ impl<'a> Plan<'a> {
                 patch_components(&mut v, &i.components, &known)
                     .map_err(|e| format!("{}: {e}", i.rename.to))?;
             }
-            map.set(&i.rename.to, v);
+            if let Some(&dst) = index.get(&i.rename.to) {
+                entries[dst].1 = v;
+            } else {
+                let dst = entries.len();
+                entries.push((i.rename.to.clone(), v));
+                index.insert(i.rename.to.clone(), dst);
+            }
         }
         if components {
             for i in &self.items {
                 if let Some(rest) = &i.crafting_remainder
-                    && map.get(rest).is_none()
+                    && !index.contains_key(rest)
                 {
                     return Err(format!(
                         "{}: crafting_remainder {rest:?} is not an item",
@@ -1463,10 +1542,23 @@ impl<'a> Plan<'a> {
             "facts.json" => {
                 states(doc, "states", false, false)?;
                 let defaults = doc.at("defaults").ok_or("no defaults")?;
-                for b in &self.blocks {
-                    let default = b.default;
-                    let id = b.rename.id(default).ok_or("a default outside its block")?;
-                    defaults.set(&b.decl.id, J::Num(id.into()));
+                if let J::Obj(entries) = defaults {
+                    let mut index: FxHashMap<String, usize> =
+                        FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+                    for (i, (k, _)) in entries.iter().enumerate() {
+                        index.entry(k.clone()).or_insert(i);
+                    }
+                    for b in &self.blocks {
+                        let default = b.default;
+                        let id = b.rename.id(default).ok_or("a default outside its block")?;
+                        if let Some(&dst) = index.get(&b.decl.id) {
+                            entries[dst].1 = J::Num(id.into());
+                        } else {
+                            let dst = entries.len();
+                            entries.push((b.decl.id.clone(), J::Num(id.into())));
+                            index.insert(b.decl.id.clone(), dst);
+                        }
+                    }
                 }
             }
             "gameplay-facts.json" => states(doc, "states", false, true)?,
@@ -1476,10 +1568,15 @@ impl<'a> Plan<'a> {
                 let Some(J::Arr(blocks)) = doc.at("blocks") else {
                     return Err("no blocks".into());
                 };
+                let mut block_index: FxHashMap<String, usize> =
+                    FxHashMap::with_capacity_and_hasher(blocks.len(), Default::default());
+                for (i, x) in blocks.iter().enumerate() {
+                    if let Some(J::Str(n)) = x.get("name") {
+                        block_index.entry(n.clone()).or_insert(i);
+                    }
+                }
                 for b in &self.blocks {
-                    let template = blocks.iter().find(
-                        |x| matches!(x.get("name"), Some(J::Str(n)) if *n == b.decl.template),
-                    );
+                    let template = block_index.get(&b.decl.template).map(|&i| &blocks[i]);
                     if let Some(mut v) = template.cloned() {
                         for r in &self.renames(b) {
                             v.rename(r, false);
@@ -1519,9 +1616,21 @@ impl<'a> Plan<'a> {
             "model-states.json" | "render-definitions.json" => {
                 let model = name == "model-states.json";
                 self.names(doc, !model);
+                let doc_index: FxHashMap<String, usize> = match doc {
+                    J::Obj(entries) => {
+                        let mut index =
+                            FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+                        for (i, (k, _)) in entries.iter().enumerate() {
+                            index.entry(k.clone()).or_insert(i);
+                        }
+                        index
+                    }
+                    _ => FxHashMap::default(),
+                };
                 for b in &self.blocks {
-                    let Some(entry) = doc.get_mut(&b.decl.id) else {
-                        continue;
+                    let entry = match (doc_index.get(&b.decl.id), &mut *doc) {
+                        (Some(&i), J::Obj(entries)) => &mut entries[i].1,
+                        _ => continue,
                     };
                     // Faces beside a block that occludes nothing are drawn (`Block.shouldRenderFace`).
                     if !model && b.decl.properties.occludes == Some(false) {
@@ -1546,7 +1655,7 @@ impl<'a> Plan<'a> {
                     }
                     if let Some(J::Arr(states)) = entry.get_mut("states") {
                         let template = states.clone();
-                        let mut expanded = Vec::new();
+                        let mut expanded = Vec::with_capacity(b.order.len());
                         for (index, (id, combo)) in b.state_combinations().enumerate() {
                             if model {
                                 let mut state = template
@@ -1619,8 +1728,12 @@ impl<'a> Plan<'a> {
                         })
                         .max()
                         .map_or(0, |m| m + 1);
+                    let mut existing: FxHashSet<String> = entries
+                        .iter()
+                        .map(|(k, _)| k.clone())
+                        .collect();
                     for (i, name) in names.into_iter().enumerate() {
-                        if entries.iter().any(|(k, _)| *k == name) {
+                        if !existing.insert(name.clone()) {
                             continue;
                         }
                         let id = J::Num((next + i as u32).into());
@@ -1688,7 +1801,7 @@ impl<'a> Plan<'a> {
         };
         for block in &self.blocks {
             if let Some(shapes) = block.collision_shapes.as_ref().or(block.shapes.as_ref()) {
-                let mut encoded = BTreeMap::new();
+                let mut encoded = FxHashMap::default();
                 for (offset, shape) in shapes.iter().enumerate() {
                     let key: Vec<_> = shape
                         .boxes()
@@ -1733,10 +1846,11 @@ impl<'a> Plan<'a> {
         let stack = |id: &str| J::Str(format!("{{count:1,id:\"{id}\"}}"));
         // Blocks' items are among `items` already.
         let new: Vec<&str> = self.items.iter().map(|i| i.rename.to.as_str()).collect();
+        let new_set: FxHashSet<&str> = new.iter().copied().collect();
         let search = tabs
             .iter()
             .position(|t| matches!(t.get("type"), Some(J::Str(k)) if k == "SEARCH"));
-        let known = |id: &str| new.contains(&id) || self.vanilla_items.contains(id);
+        let known = |id: &str| new_set.contains(id) || self.vanilla_items.contains(id);
         for (i, tab) in self.tabs.iter().enumerate() {
             let slot = i % 10;
             let mut row = J::Obj(Vec::new());
@@ -2662,8 +2776,16 @@ pub fn build(base: &Path, mods: &[ContentMod], out: &Path) -> Result<Vec<String>
         let mut add = |keys: &[&str], new: &[J]| {
             let found = keys.iter().try_fold(&mut doc, |j, k| j.get_mut(k));
             if let Some(J::Arr(ids)) = found {
+                let mut seen: FxHashSet<String> = ids
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
                 for id in new {
-                    if !ids.contains(id) {
+                    if let Some(s) = id.as_str() {
+                        if seen.insert(s.to_owned()) {
+                            ids.push(id.clone());
+                        }
+                    } else if !ids.contains(id) {
                         ids.push(id.clone());
                     }
                 }
@@ -2683,10 +2805,15 @@ pub fn build(base: &Path, mods: &[ContentMod], out: &Path) -> Result<Vec<String>
     // A block without its own blockstate looks like its template, so every
     // state still has a model.
     for m in mods {
+        let files: FxHashSet<&str> = if m.content.blocks.is_empty() {
+            FxHashSet::default()
+        } else {
+            m.content.files.iter().map(String::as_str).collect()
+        };
         for block in &m.content.blocks {
             let (ns, path) = block.id.split_once(':').unwrap_or((&m.id, &block.id));
             let own = format!("assets/{ns}/blockstates/{path}.json");
-            if m.content.files.contains(&own) {
+            if files.contains(own.as_str()) {
                 continue;
             }
             let template = block.template.trim_start_matches("minecraft:");
@@ -2870,36 +2997,37 @@ fn stamp(base: &Path, mods: &[ContentMod]) -> Result<String> {
             modified.as_nanos()
         ))
     };
-    let mut parts = vec!["horizon mod content 1".to_owned()];
-    parts.push(meta(&std::env::current_exe()?)?);
+    let mut hasher = Sha256::new();
+    let mut feed = |part: &str| {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    };
+    feed("horizon mod content 1");
+    feed(&meta(&std::env::current_exe()?)?);
     let base = std::path::absolute(base)?;
-    parts.push(
-        String::from_utf8_lossy(&fs::read(base.join("horizon-resources.json"))?).into_owned(),
-    );
+    feed(&String::from_utf8_lossy(&fs::read(
+        base.join("horizon-resources.json"),
+    )?));
     for name in JSON_TABLES.iter().chain(&NBT_TABLES).chain(&TAG_BUNDLES) {
-        if base.join(name).exists() {
-            parts.push(meta(&base.join(name))?);
+        let path = base.join(name);
+        if path.exists() {
+            feed(&meta(&path)?);
         }
     }
     for m in mods {
-        parts.push(m.id.clone());
+        feed(&m.id);
         // What it declares, so blocks and items from code count too.
-        parts.push(format!("{:?} {:?}", m.content.blocks, m.content.items));
+        feed(&format!("{:?} {:?}", m.content.blocks, m.content.items));
         let source = m.content.source();
         if m.content.files.is_empty() {
             // Declared in code only: nothing to read.
         } else if source.is_dir() {
             for file in &m.content.files {
-                parts.push(meta(&source.join(file))?);
+                feed(&meta(&source.join(file))?);
             }
         } else {
-            parts.push(meta(source)?);
+            feed(&meta(source)?);
         }
-    }
-    let mut hasher = Sha256::new();
-    for part in &parts {
-        hasher.update((part.len() as u64).to_le_bytes());
-        hasher.update(part.as_bytes());
     }
     Ok(format!("{:x}", hasher.finalize()))
 }

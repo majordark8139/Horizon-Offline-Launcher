@@ -148,8 +148,13 @@ pub fn blit(
 /// `graphics.text`: dropped when fully transparent; legacy codes resolved.
 pub fn text(out: &mut Vec<Draw>, text: Text, x: i32, y: i32, color: i32, shadow: bool) {
     if (color as u32) >> 24 != 0 {
+        let text = if text.spans.iter().all(|s| s.text.is_ascii()) {
+            text
+        } else {
+            text.resolve_legacy()
+        };
         out.push(Draw::Text {
-            text: text.resolve_legacy(),
+            text,
             x,
             y,
             color,
@@ -173,45 +178,47 @@ pub fn text_as_typed(out: &mut Vec<Draw>, text: Text, x: i32, y: i32, color: i32
     }
 }
 
+#[inline]
+fn apply_legacy_code(style: &mut Style, code: char, reset: &Style) {
+    let code = code.to_ascii_lowercase();
+    if let Some(c) = crate::text::COLORS.iter().find(|c| c.0 == code) {
+        style.color = Some(c.2);
+        style.bold = Some(false);
+        style.italic = Some(false);
+        style.underlined = Some(false);
+        style.strikethrough = Some(false);
+        style.obfuscated = Some(false);
+    } else {
+        match code {
+            'k' => style.obfuscated = Some(true),
+            'l' => style.bold = Some(true),
+            'm' => style.strikethrough = Some(true),
+            'n' => style.underlined = Some(true),
+            'o' => style.italic = Some(true),
+            'r' => style.clone_from(reset),
+            _ => {}
+        }
+    }
+}
+
 /// `StringDecomposer.iterateFormatted`: the drawn characters of `contents`,
 /// with their index in it and their style; legacy `§` codes restyle what
 /// follows them, `§r` returns to `reset`.
 pub fn formatted(contents: &str, current: &Style, reset: &Style) -> Vec<(usize, char, Style)> {
-    let chars: Vec<char> = contents.chars().collect();
     let mut style = current.clone();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut out = Vec::with_capacity(if contents.is_ascii() {
+        contents.len()
+    } else {
+        0
+    });
+    let mut iter = contents.chars().enumerate();
+    while let Some((i, c)) = iter.next() {
         if c == '§' {
-            let Some(code) = chars.get(i + 1) else { break };
-            let code = code.to_ascii_lowercase();
-            if let Some(c) = crate::text::COLORS.iter().find(|c| c.0 == code) {
-                style = Style {
-                    color: Some(c.2),
-                    bold: Some(false),
-                    italic: Some(false),
-                    underlined: Some(false),
-                    strikethrough: Some(false),
-                    obfuscated: Some(false),
-                    ..style
-                };
-            } else {
-                match code {
-                    'k' => style.obfuscated = Some(true),
-                    'l' => style.bold = Some(true),
-                    'm' => style.strikethrough = Some(true),
-                    'n' => style.underlined = Some(true),
-                    'o' => style.italic = Some(true),
-                    'r' => style = reset.clone(),
-                    _ => {}
-                }
-            }
-            i += 2;
+            let Some((_, code)) = iter.next() else { break };
+            apply_legacy_code(&mut style, code, reset);
             continue;
         }
         out.push((i, c, style.clone()));
-        i += 1;
     }
     out
 }
@@ -222,14 +229,21 @@ pub fn formatted(contents: &str, current: &Style, reset: &Style) -> Vec<(usize, 
 pub struct Measure<'a>(pub &'a Font);
 impl Measure<'_> {
     /// `Font.width`.
+    #[inline]
     pub fn width(&self, t: &Text) -> i32 {
-        self.0.width_text(&t.resolve_legacy()) as i32
+        if t.spans.iter().all(|s| s.text.is_ascii()) {
+            self.0.width_text(t) as i32
+        } else {
+            self.0.width_text(&t.resolve_legacy()) as i32
+        }
     }
     /// `Font.width(FormattedCharSequence)` of a sequence drawn as it is: a
     /// `§` in the text counts as the glyph it is drawn as.
+    #[inline]
     pub fn width_drawn(&self, t: &Text) -> i32 {
         self.0.width_drawn(t) as i32
     }
+    #[inline]
     pub fn width_str(&self, s: &str) -> i32 {
         self.0.width(s) as i32
     }
@@ -238,6 +252,27 @@ impl Measure<'_> {
         let mut left = max as f32;
         let mut out = Text::empty();
         for span in &t.spans {
+            if span.text.is_ascii() || !span.text.contains('§') {
+                let mut byte_end = 0;
+                let mut cut = None;
+                for (byte_idx, c) in span.text.char_indices() {
+                    left -= self.0.advance(c, &span.style);
+                    if left >= 0.0 {
+                        byte_end = byte_idx + c.len_utf8();
+                    } else {
+                        cut = Some(byte_end);
+                        break;
+                    }
+                }
+                match cut {
+                    Some(p) => {
+                        out.push(Text::styled(span.text[..p].to_owned(), span.style.clone()));
+                        return out;
+                    }
+                    None => out.push(Text::styled(span.text.clone(), span.style.clone())),
+                }
+                continue;
+            }
             let mut end = None;
             let mut position = 0;
             for (i, c, style) in formatted(&span.text, &span.style, &span.style) {
@@ -263,6 +298,7 @@ impl Measure<'_> {
         t.clone()
     }
     /// `Font.plainSubstrByWidth`, from the start or (`tail`) the end, in characters.
+    #[inline]
     pub fn plain(&self, s: &str, max: i32, tail: bool) -> usize {
         if tail {
             self.0.fit_reverse(s, max as f32)
@@ -276,7 +312,7 @@ impl Measure<'_> {
     /// codes counted from the root style.
     pub fn split(&self, t: &Text, max: i32) -> Vec<Text> {
         let max = (max as f32).max(1.0);
-        let mut parts: Vec<(Vec<char>, Style)> = t
+        let mut parts: std::collections::VecDeque<(Vec<char>, Style)> = t
             .spans
             .iter()
             .filter(|s| !s.text.is_empty())
@@ -285,91 +321,91 @@ impl Measure<'_> {
         let mut lines = Vec::new();
         let mut force_new_line = false;
         let root = Style::default();
-        'restart: loop {
+        loop {
             let (mut width, mut had_visible) = (0.0f32, false);
-            let (mut last_space, mut last_space_style) = (None::<usize>, Style::default());
-            let mut offset = 0;
-            for (pi, (contents, style)) in parts.iter().enumerate() {
-                let s: String = contents.iter().collect();
-                for (i, c, st) in formatted(&s, style, &root) {
-                    let at = i + offset;
-                    let brk = if c == '\n' {
-                        Some((at, st.clone()))
-                    } else {
-                        if c == ' ' {
-                            last_space = Some(at);
-                            last_space_style = st.clone();
-                        }
-                        let w = self.0.advance(c, &st);
-                        width += w;
-                        if !had_visible || width <= max {
-                            had_visible |= w != 0.0;
-                            None
-                        } else {
-                            Some(match last_space {
-                                Some(p) => (p, last_space_style.clone()),
-                                None => (at, st.clone()),
-                            })
-                        }
-                    };
-                    if let Some((at, split_style)) = brk {
-                        let flat: Vec<char> =
-                            parts.iter().flat_map(|p| p.0.iter().copied()).collect();
-                        let first = flat.get(at).copied().unwrap_or(' ');
-                        let new_line = first == '\n';
-                        let skip = usize::from(new_line || first == ' ');
-                        force_new_line = new_line;
-                        // FlatComponents.splitAt.
-                        let mut line = Text::empty();
-                        let mut position = at;
-                        let mut rest = Vec::new();
-                        let mut in_skip = false;
-                        let mut done = false;
-                        for (contents, style) in parts.drain(..) {
-                            if done {
-                                rest.push((contents, style));
-                                continue;
-                            }
-                            let size = contents.len();
-                            if !in_skip {
-                                if position > size {
-                                    line.push(Text::styled(
-                                        contents.iter().collect::<String>(),
-                                        style,
-                                    ));
-                                    position -= size;
-                                    continue;
-                                }
-                                let before: String = contents[..position].iter().collect();
-                                if !before.is_empty() {
-                                    line.push(Text::styled(before, style.clone()));
-                                }
-                                position += skip;
-                                in_skip = true;
-                            }
-                            if position <= size {
-                                if position < size {
-                                    rest.push((contents[position..].to_vec(), split_style.clone()));
-                                }
-                                done = true;
-                                continue;
-                            }
-                            position -= size;
-                        }
-                        let _ = pi;
-                        parts = rest;
-                        lines.push(line);
-                        continue 'restart;
+            let mut last_space: Option<(usize, Style)> = None;
+            let mut offset = 0usize;
+            let mut brk: Option<(usize, char, Style)> = None;
+            'scan: for (contents, part_style) in &parts {
+                let mut style = part_style.clone();
+                let mut i = 0;
+                while i < contents.len() {
+                    let c = contents[i];
+                    if c == '§' {
+                        let Some(&code) = contents.get(i + 1) else {
+                            break;
+                        };
+                        apply_legacy_code(&mut style, code, &root);
+                        i += 2;
+                        continue;
                     }
+                    let at = offset + i;
+                    if c == '\n' {
+                        brk = Some((at, '\n', style));
+                        break 'scan;
+                    }
+                    if c == ' ' {
+                        last_space = Some((at, style.clone()));
+                    }
+                    let w = self.0.advance(c, &style);
+                    width += w;
+                    if !had_visible || width <= max {
+                        had_visible |= w != 0.0;
+                    } else {
+                        brk = Some(match last_space {
+                            Some((p, st)) => (p, ' ', st),
+                            None => (at, c, style),
+                        });
+                        break 'scan;
+                    }
+                    i += 1;
                 }
                 offset += contents.len();
             }
-            break;
+            let Some((at, first, split_style)) = brk else {
+                break;
+            };
+            let new_line = first == '\n';
+            let skip = usize::from(new_line || first == ' ');
+            force_new_line = new_line;
+            // FlatComponents.splitAt.
+            let mut line = Text::empty();
+            let mut position = at;
+            let mut in_skip = false;
+            while let Some(front) = parts.front() {
+                let size = front.0.len();
+                if !in_skip {
+                    if position > size {
+                        let (contents, style) = parts.pop_front().unwrap();
+                        line.push(Text::styled(contents.into_iter().collect::<String>(), style));
+                        position -= size;
+                        continue;
+                    }
+                    if position > 0 {
+                        let before: String = front.0[..position].iter().collect();
+                        line.push(Text::styled(before, front.1.clone()));
+                    }
+                    position += skip;
+                    in_skip = true;
+                }
+                if position <= size {
+                    if position == size {
+                        parts.pop_front();
+                    } else if let Some((contents, style)) = parts.front_mut() {
+                        contents.drain(..position);
+                        *style = split_style;
+                    }
+                    break;
+                }
+                parts.pop_front();
+                position -= size;
+            }
+            lines.push(line);
         }
         if !parts.is_empty() {
             let mut line = Text::empty();
             for (contents, style) in parts {
-                line.push(Text::styled(contents.iter().collect::<String>(), style));
+                line.push(Text::styled(contents.into_iter().collect::<String>(), style));
             }
             lines.push(line);
         } else if force_new_line {
@@ -618,11 +654,35 @@ pub struct TextField {
     /// `getMessage`: what the narrator calls the box.
     pub message: String,
 }
+#[inline]
 fn chars(s: &str) -> usize {
-    s.chars().count()
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
+}
+fn char_slice(s: &str, from: usize, to: usize) -> &str {
+    if from >= to {
+        return "";
+    }
+    if s.is_ascii() {
+        let len = s.len();
+        return &s[from.min(len)..to.min(len)];
+    }
+    let mut iter = s.char_indices();
+    let start = match iter.nth(from) {
+        Some((i, _)) => i,
+        None => return "",
+    };
+    let end = match iter.nth(to - from - 1) {
+        Some((i, _)) => i,
+        None => s.len(),
+    };
+    &s[start..end]
 }
 fn sub(s: &str, from: usize, to: usize) -> String {
-    s.chars().skip(from).take(to.saturating_sub(from)).collect()
+    char_slice(s, from, to).to_owned()
 }
 /// A text field with the font that scrolls it.
 struct MeasuredField<'a, 'm>(&'a mut TextField, &'a Measure<'m>);
@@ -681,7 +741,7 @@ impl TextField {
     }
     /// `setValue`.
     pub fn set_value(&mut self, m: &Measure, value: &str) {
-        self.value = value.chars().take(self.max_length).collect();
+        self.value = char_slice(value, 0, self.max_length).to_owned();
         self.move_cursor_to(m, chars(&self.value), false);
         self.set_highlight(m, self.cursor);
     }
@@ -692,22 +752,28 @@ impl TextField {
             self.cursor.min(self.highlight),
             self.cursor.max(self.highlight),
         );
-        let room = self.max_length as isize - chars(&self.value) as isize + (end - start) as isize;
+        let len = chars(&self.value);
+        let room = self.max_length as isize - len as isize + (end - start) as isize;
         if room <= 0 {
             return false;
         }
-        let filtered: String = input
+        let mut insert = String::new();
+        let mut n = 0usize;
+        for c in input
             .chars()
             .filter(|c| *c >= ' ' && *c != '\u{7f}' && *c != '§')
-            .collect();
-        let insert: String = filtered.chars().take(room as usize).collect();
-        let n = chars(&insert);
-        self.value = format!(
-            "{}{}{}",
-            sub(&self.value, 0, start),
-            insert,
-            sub(&self.value, end, chars(&self.value))
-        );
+            .take(room as usize)
+        {
+            insert.push(c);
+            n += 1;
+        }
+        let prefix = char_slice(&self.value, 0, start);
+        let suffix = char_slice(&self.value, end, len);
+        let mut next = String::with_capacity(prefix.len() + insert.len() + suffix.len());
+        next.push_str(prefix);
+        next.push_str(&insert);
+        next.push_str(suffix);
+        self.value = next;
         self.set_cursor(m, start + n);
         self.set_highlight(m, self.cursor);
         true
@@ -720,16 +786,18 @@ impl TextField {
         if self.highlight != self.cursor {
             return self.insert_text(m, "");
         }
-        let pos = (self.cursor as isize + dir).clamp(0, chars(&self.value) as isize) as usize;
+        let len = chars(&self.value);
+        let pos = (self.cursor as isize + dir).clamp(0, len as isize) as usize;
         let (start, end) = (pos.min(self.cursor), pos.max(self.cursor));
         if start == end {
             return false;
         }
-        self.value = format!(
-            "{}{}",
-            sub(&self.value, 0, start),
-            sub(&self.value, end, chars(&self.value))
-        );
+        let prefix = char_slice(&self.value, 0, start);
+        let suffix = char_slice(&self.value, end, len);
+        let mut next = String::with_capacity(prefix.len() + suffix.len());
+        next.push_str(prefix);
+        next.push_str(suffix);
+        self.value = next;
         self.set_cursor(m, start);
         self.move_cursor_to(m, start, false);
         true
@@ -752,8 +820,8 @@ impl TextField {
         let len = chars(&self.value);
         self.display = self.display.min(len);
         let inner = self.inner_width();
-        let rest = sub(&self.value, self.display, len);
-        let last = m.plain(&rest, inner, false) + self.display;
+        let rest = char_slice(&self.value, self.display, len);
+        let last = m.plain(rest, inner, false) + self.display;
         let mut display = self.display as isize;
         if pos == self.display {
             display -= m.plain(&self.value, inner, true) as isize;
@@ -837,7 +905,7 @@ impl TextField {
         if index > chars(&self.value) {
             return self.x;
         }
-        self.x + m.width_str(&sub(&self.value, 0, index))
+        self.x + m.width_str(char_slice(&self.value, 0, index))
     }
     /// `setCursorPosition` then `setHighlightPos`.
     pub fn set_cursor_and_highlight(&mut self, m: &Measure, pos: usize) {
@@ -847,8 +915,8 @@ impl TextField {
     /// `onClick`: the cursor where the mouse is (`findClickedPositionInText`).
     pub fn click(&mut self, m: &Measure, x: f64, extend: bool) {
         let pos = (x.floor() as i32 - self.text_x()).min(self.inner_width());
-        let rest = sub(&self.value, self.display, chars(&self.value));
-        let at = self.display + m.plain(&rest, pos, false);
+        let rest = char_slice(&self.value, self.display, chars(&self.value));
+        let at = self.display + m.plain(rest, pos, false);
         self.move_cursor_to(m, at, extend);
     }
     pub fn contains(&self, x: f64, y: f64) -> bool {
@@ -887,9 +955,9 @@ impl TextField {
         }
         let color = self.text_color;
         let len = chars(&self.value);
-        let rest = sub(&self.value, self.display, len);
-        let shown_len = m.plain(&rest, self.inner_width(), false);
-        let displayed = sub(&rest, 0, shown_len);
+        let rest = char_slice(&self.value, self.display, len);
+        let shown_len = m.plain(rest, self.inner_width(), false);
+        let displayed = char_slice(rest, 0, shown_len);
         let rel_cursor = self.cursor as isize - self.display as isize;
         let on_screen = rel_cursor >= 0 && rel_cursor <= shown_len as isize;
         let show_cursor = self.focused && (blink_ms / 300).is_multiple_of(2) && on_screen;
@@ -897,15 +965,15 @@ impl TextField {
         let mut draw_x = tx;
         let rel_highlight =
             (self.highlight as isize - self.display as isize).clamp(0, shown_len as isize) as usize;
-        let styled = |s: String, offset: usize| match format {
-            Some(f) => f(&s, offset),
+        let styled = |s: &str, offset: usize| match format {
+            Some(f) => f(s, offset),
             None => Text::literal(s),
         };
         if !displayed.is_empty() {
             let half = if on_screen {
-                sub(&displayed, 0, rel_cursor as usize)
+                char_slice(displayed, 0, rel_cursor as usize)
             } else {
-                displayed.clone()
+                displayed
             };
             let t = styled(half, self.display);
             let w = m.width_drawn(&t);
@@ -921,7 +989,7 @@ impl TextField {
             draw_x -= 1;
         }
         if !displayed.is_empty() && on_screen && (rel_cursor as usize) < shown_len {
-            let t = styled(sub(&displayed, rel_cursor as usize, shown_len), self.cursor);
+            let t = styled(char_slice(displayed, rel_cursor as usize, shown_len), self.cursor);
             text_as_typed(out, t, draw_x, ty, color, self.text_shadow);
         }
         if let Some(hint) = &self.hint
@@ -941,7 +1009,7 @@ impl TextField {
             );
         }
         if rel_highlight as isize != rel_cursor {
-            let hx = tx + m.width_str(&sub(&displayed, 0, rel_highlight));
+            let hx = tx + m.width_str(char_slice(displayed, 0, rel_highlight));
             let right = self.x + self.width;
             out.push(Draw::Highlight {
                 x0: cursor_x.min(right),
@@ -978,6 +1046,7 @@ impl TextField {
 /// `ScreenRectangle.intersection`: the part of both rectangles, or
 /// `ScreenRectangle.empty()` (`0, 0, 0, 0`, which clips everything) when they
 /// do not overlap.
+#[inline]
 fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     let rect = [
         a[0].max(b[0]),
@@ -996,12 +1065,20 @@ fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
 /// the atlas (`textures/gui/x.png` is `gui/x`; tiled textures from their
 /// corner), scissor clipping, and the tooltip at the mouse.
 pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
+    if draws.is_empty() {
+        return;
+    }
     // `GuiGraphicsExtractor.ScissorStack`: a scissor clips what is drawn since
     // it opened, cut to the screen while none is open and to the one around it
     // otherwise; closing it puts the enclosing one back.
     let screen = [0, 0, batch.width as i32, batch.height as i32];
-    let mut clips: Vec<(usize, [i32; 4])> = Vec::new();
-    let mut tooltip = None;
+    let mut clips: smallvec::SmallVec<[(usize, [i32; 4]); 4]> = smallvec::SmallVec::new();
+    let mut tooltip: Option<(&[Text], (f32, f32))> = None;
+    thread_local! {
+        static SPRITE_KEY: std::cell::RefCell<String> =
+            const { std::cell::RefCell::new(String::new()) };
+    }
+    let mut sprite_key = SPRITE_KEY.with_borrow_mut(std::mem::take);
     for d in draws {
         match d {
             Draw::Sprite {
@@ -1011,16 +1088,21 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 w,
                 h,
                 color,
-            } => crate::ui::nine_slice(
-                batch,
-                atlas,
-                &format!("gui/sprites/{sprite}"),
-                *x as f32,
-                *y as f32,
-                *w as f32,
-                *h as f32,
-                crate::hud_layout::abgr(*color as u32),
-            ),
+            } => {
+                sprite_key.clear();
+                sprite_key.push_str("gui/sprites/");
+                sprite_key.push_str(sprite);
+                crate::ui::nine_slice(
+                    batch,
+                    atlas,
+                    &sprite_key,
+                    *x as f32,
+                    *y as f32,
+                    *w as f32,
+                    *h as f32,
+                    crate::hud_layout::abgr(*color as u32),
+                );
+            }
             Draw::Blit {
                 texture,
                 x,
@@ -1033,25 +1115,32 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 tex,
                 color,
             } => {
-                let key = texture
+                let raw_key = texture
                     .trim_start_matches("textures/")
                     .trim_end_matches(".png");
-                let key = if atlas.sprites.contains_key(key) {
-                    key
-                } else {
-                    "misc/unknown_pack"
-                };
                 let color = crate::hud_layout::abgr(*color as u32);
-                if src[0] == tex[0] && src[1] == tex[1]
+                if (src[0] == tex[0] && src[1] == tex[1])
                     || (*u == 0.0 && *v == 0.0 && src[0] <= tex[0] && src[1] <= tex[1])
                 {
-                    if let Some(mut r) = atlas.sprites.get(key).copied() {
-                        let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
-                        r.u1 = r.u0 + du * src[0] as f32 / tex[0] as f32;
-                        r.v1 = r.v0 + dv * src[1] as f32 / tex[1] as f32;
+                    let rect = atlas
+                        .sprites
+                        .get(raw_key)
+                        .or_else(|| atlas.sprites.get("misc/unknown_pack"))
+                        .copied();
+                    if let Some(mut r) = rect {
+                        if src[0] != tex[0] || src[1] != tex[1] {
+                            let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+                            r.u1 = r.u0 + du * src[0] as f32 / tex[0] as f32;
+                            r.v1 = r.v0 + dv * src[1] as f32 / tex[1] as f32;
+                        }
                         batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, color);
                     }
                 } else {
+                    let key = if atlas.sprites.contains_key(raw_key) {
+                        raw_key
+                    } else {
+                        "misc/unknown_pack"
+                    };
                     crate::ui::tiled(
                         batch,
                         atlas,
@@ -1113,12 +1202,21 @@ pub fn paint(batch: &mut HudBatch, atlas: &HudAtlas, draws: &[Draw]) {
                 }
             }
             Draw::Tooltip { lines, x, y } => {
-                tooltip = Some((lines.clone(), (*x as f32, *y as f32)))
+                tooltip = Some((lines.as_slice(), (*x as f32, *y as f32)));
             }
         }
     }
+    sprite_key.clear();
+    if sprite_key.capacity() > 256 {
+        sprite_key.shrink_to(256);
+    }
+    SPRITE_KEY.with_borrow_mut(|slot| {
+        if sprite_key.capacity() >= slot.capacity() {
+            *slot = sprite_key;
+        }
+    });
     if let Some((lines, at)) = tooltip {
-        crate::ui::tooltip(batch, atlas, &lines, at);
+        crate::ui::tooltip(batch, atlas, lines, at);
     }
 }
 

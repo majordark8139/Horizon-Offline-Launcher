@@ -68,6 +68,7 @@ impl Method {
     }
 
     /// Draws a second quad over the face instead of replacing its sprite.
+    #[inline]
     pub fn is_overlay(self) -> bool {
         self >= Method::Overlay
     }
@@ -237,7 +238,7 @@ impl Rule {
             return Ok(None);
         }
         let method = get("method").ok_or("no method")?;
-        let method = Method::parse(method).ok_or(format!("unknown method {method}"))?;
+        let method = Method::parse(method).ok_or_else(|| format!("unknown method {method}"))?;
 
         let stem = path.rsplit('/').next().unwrap_or(path);
         let stem = stem.strip_suffix(".properties").unwrap_or(stem);
@@ -299,7 +300,7 @@ impl Rule {
             .collect();
 
         let heights = match (get("heights"), get("minHeight"), get("maxHeight")) {
-            (Some(h), ..) => Some(height_list(h).ok_or(format!("bad heights {h}"))?),
+            (Some(h), ..) => Some(height_list(h).ok_or_else(|| format!("bad heights {h}"))?),
             (None, None, None) => None,
             (None, lo, hi) => {
                 let bound = |v: Option<&str>, d| match v {
@@ -347,7 +348,7 @@ impl Rule {
             biomes: get("biomes").map(IdList::parse),
             heights,
             name: match get("name") {
-                Some(n) => Some(Name::parse(n).ok_or(format!("bad name {n}"))?),
+                Some(n) => Some(Name::parse(n).ok_or_else(|| format!("bad name {n}"))?),
                 None => None,
             },
             connect,
@@ -377,17 +378,20 @@ impl Rule {
     }
 
     /// The rule names this block state (`state` answers its properties).
+    #[inline]
     pub fn matches_block<'a>(&self, id: &str, state: impl Fn(&str) -> Option<&'a str>) -> bool {
         self.match_blocks.iter().any(|m| m.matches(id, &state))
     }
 
     /// The rule names this sprite (a texture resource path, [`sprite_path`]).
+    #[inline]
     pub fn matches_tile(&self, sprite: &str) -> bool {
         self.match_tiles.iter().any(|t| t == sprite)
     }
 
     /// The tests that depend on where the face is, not on what it is. `face` is a [`faces`] bit;
     /// `name` is the block entity's custom name, if it has one.
+    #[inline]
     pub fn applies_at(&self, face: u8, y: i32, biome: &str, name: Option<&str>) -> bool {
         self.faces & face != 0
             && self.heights.as_ref().is_none_or(|h| h.contains(y))
@@ -447,24 +451,24 @@ fn tile_list(props: &str, value: &str) -> Result<Vec<Tile>, String> {
         }
     };
     let bad = |t: &str| format!("tile {t} is outside the resource root");
-    let too_many = format!("more than {MAX_TILES} tiles");
+    let too_many = || format!("more than {MAX_TILES} tiles");
     let mut out = Vec::new();
     for token in value.split_whitespace() {
         // Before every token: a file can't grow millions of paths first.
         if out.len() >= MAX_TILES {
-            return Err(too_many);
+            return Err(too_many());
         }
         match token {
             "<skip>" => out.push(Tile::Skip),
             "<default>" => out.push(Tile::Default),
             // Continuity: a namespaced tile is a sprite location, never a range.
-            t if t.contains(':') => out.push(Tile::Texture(sprite_path(t).ok_or(bad(t))?)),
+            t if t.contains(':') => out.push(Tile::Texture(sprite_path(t).ok_or_else(|| bad(t))?)),
             t => {
                 if let Some((a, b)) = t.split_once('-')
                     && let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>())
                 {
                     if out.len() + a.abs_diff(b) as usize >= MAX_TILES {
-                        return Err(too_many);
+                        return Err(too_many());
                     }
                     let dir = props.rsplit_once('/').map_or("", |(d, _)| d);
                     let tile = |n| Tile::Texture(format!("{dir}/{n}.png"));
@@ -478,7 +482,7 @@ fn tile_list(props: &str, value: &str) -> Result<Vec<Tile>, String> {
                 if let Some(rest) = t.strip_prefix("assets/minecraft/") {
                     // A full path: `minecraft` whatever the file's namespace.
                     let path = crate::paths::in_root(format!("assets/minecraft/{}", png(rest)));
-                    out.push(Tile::Texture(path.ok_or(bad(t))?));
+                    out.push(Tile::Texture(path.ok_or_else(|| bad(t))?));
                     continue;
                 }
                 // A leading `/` is OptiFine's folder, as `~/` is.
@@ -487,7 +491,7 @@ fn tile_list(props: &str, value: &str) -> Result<Vec<Tile>, String> {
                     None => t.to_owned(),
                 };
                 out.push(Tile::Texture(
-                    crate::resolve(props, &png(&path)).ok_or(bad(t))?,
+                    crate::resolve(props, &png(&path)).ok_or_else(|| bad(t))?,
                 ));
             }
         }

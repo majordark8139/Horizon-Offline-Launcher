@@ -17,6 +17,7 @@ use crate::{
     ui,
 };
 
+#[inline]
 fn tr(key: &str) -> Text {
     Text::translate(key, &[])
 }
@@ -56,11 +57,13 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     lines
 }
+#[inline]
 fn on_off(v: bool) -> Text {
     tr(if v { "options.on" } else { "options.off" })
 }
 /// A music track's name as its row shows it: the file, without its folder
 /// (`minecraft:music/game/calm1` -> `calm1`; the group names the situation).
+#[inline]
 fn track_name(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
@@ -3876,35 +3879,32 @@ impl OptionsUi {
             ui::scrollbar(batch, atlas, sx, top, bottom, content, self.scroll);
         }
         if self.page() == Page::Language {
-            let mut search = self.language_search.clone();
             if self.focus == Some(FocusId::Search) {
-                search.focused = true;
+                self.language_search.focused = true;
             }
-            search.draw(batch, atlas, None);
+            self.language_search.draw(batch, atlas, None);
             // LanguageSelectScreen's header search box (no message), added
             // before the list.
             crate::widgets::last_narratable(|n| n.order = -1);
-            if search.value.is_empty() && !search.focused {
+            if self.language_search.value.is_empty() && !self.language_search.focused {
                 batch.text_styled(
                     atlas,
                     &tr("gui.language.search").with_color(text::GRAY).italic(),
-                    search.text_x(),
-                    search.text_y(),
+                    self.language_search.text_x(),
+                    self.language_search.text_y(),
                     u32::MAX,
                     true,
                 );
             }
-            self.language_search = search;
         }
         if matches!(
             self.page(),
             Page::Video | Page::Controls | Page::KeyBinds | Page::ModBrowser
         ) {
-            let mut search = self.settings_search.clone();
             if self.focus == Some(FocusId::Search) {
-                search.focused = true;
+                self.settings_search.focused = true;
             }
-            search.draw(batch, atlas, None);
+            self.settings_search.draw(batch, atlas, None);
             let hint = match self.page() {
                 Page::ModBrowser => "horizon.mods.browse.search",
                 _ => "horizon.options.search",
@@ -3916,17 +3916,16 @@ impl OptionsUi {
                     *message = tr(hint).plain();
                 }
             });
-            if search.value.is_empty() && !search.focused {
+            if self.settings_search.value.is_empty() && !self.settings_search.focused {
                 batch.text_styled(
                     atlas,
                     &tr(hint).with_color(text::GRAY).italic(),
-                    search.text_x(),
-                    search.text_y(),
+                    self.settings_search.text_x(),
+                    self.settings_search.text_y(),
                     u32::MAX,
                     true,
                 );
             }
-            self.settings_search = search;
         }
         if let Some(lines) = tooltip {
             match tooltip_rect {

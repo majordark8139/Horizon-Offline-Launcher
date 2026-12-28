@@ -244,6 +244,7 @@ impl<S: MaterialSurfaceQueries> Context<S> {
         }
         Ok(self.biome.clone())
     }
+    #[inline]
     fn biome_id(&mut self) -> Result<Option<u32>, MaterialRuleError> {
         if self.biome_id.is_none() {
             self.biome_id = self.surface.biome_id(self.position)?;
@@ -271,6 +272,7 @@ impl<S: MaterialSurfaceQueries> Context<S> {
         self.noise_indices.insert(key, index);
         Ok(index)
     }
+    #[inline]
     fn noise(&mut self, index: usize) -> f64 {
         let noise = &mut self.noises[index];
         let revision = if noise.is_3d {
@@ -292,6 +294,7 @@ impl<S: MaterialSurfaceQueries> Context<S> {
         }
         noise.value
     }
+    #[inline]
     fn secondary(&mut self) -> f64 {
         if self.secondary_revision != self.column_revision {
             self.secondary_revision = self.column_revision;
@@ -563,29 +566,25 @@ impl<R: RandomSource> Compiled<R> {
         &mut self,
         context: &mut Context<S>,
     ) -> Result<bool, MaterialRuleError> {
-        if let Kind::Constant(value) = self.kind {
-            return Ok(value);
-        }
-        if matches!(
-            self.kind,
-            Kind::Simple(MaterialCondition::AbovePreliminarySurface)
-        ) {
-            return Ok(context.position.y >= context.minimum_surface_level()?);
-        }
-        if matches!(self.kind, Kind::Simple(MaterialCondition::Temperature)) {
-            let biome = context.biome()?.ok_or(MaterialRuleError::MissingBiome)?;
-            return context.surface.cold_enough_to_snow(
-                &biome,
-                context.position,
-                context.generation.sea_level,
-            );
-        }
-        if let Kind::Noise { sampler, min, max } = &self.kind {
-            let value = context.noise(*sampler);
-            return Ok(value >= *min && value <= *max);
-        }
-        if let Kind::Not(child) = &mut self.kind {
-            return child.test(context).map(|value| !value);
+        match &mut self.kind {
+            Kind::Constant(value) => return Ok(*value),
+            Kind::Simple(MaterialCondition::AbovePreliminarySurface) => {
+                return Ok(context.position.y >= context.minimum_surface_level()?);
+            }
+            Kind::Simple(MaterialCondition::Temperature) => {
+                let biome = context.biome()?.ok_or(MaterialRuleError::MissingBiome)?;
+                return context.surface.cold_enough_to_snow(
+                    &biome,
+                    context.position,
+                    context.generation.sea_level,
+                );
+            }
+            Kind::Noise { sampler, min, max } => {
+                let value = context.noise(*sampler);
+                return Ok(value >= *min && value <= *max);
+            }
+            Kind::Not(child) => return child.test(context).map(|value| !value),
+            _ => {}
         }
         let column = matches!(
             self.kind,
@@ -748,6 +747,7 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         self.conditions.push(compiled);
         Ok(index)
     }
+    #[inline]
     pub fn update_xz(&mut self, x: i32, z: i32, gradient_x: i32, gradient_z: i32) {
         self.context.column_revision = self.context.column_revision.wrapping_add(1);
         self.context.block_revision = self.context.block_revision.wrapping_add(1);
@@ -756,6 +756,7 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         self.context.gradient = [gradient_x, gradient_z];
         self.context.depth = self.context.surface.surface_depth(x, z);
     }
+    #[inline]
     pub fn update_y(&mut self, stone_above: i32, stone_below: i32, water_height: i32, y: i32) {
         self.context.block_revision = self.context.block_revision.wrapping_add(1);
         self.context.biome = None;
@@ -765,6 +766,7 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         self.context.stone_below = stone_below;
         self.context.water_height = water_height;
     }
+    #[inline]
     pub fn test(&mut self, index: usize) -> Result<bool, MaterialRuleError> {
         self.conditions
             .get_mut(index)
@@ -791,6 +793,7 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
     pub fn into_surface(self) -> S {
         self.context.surface
     }
+    #[inline]
     pub fn surface_depth(&self) -> i32 {
         self.context.depth
     }

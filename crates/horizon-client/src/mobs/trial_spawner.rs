@@ -156,10 +156,12 @@ impl TrialConfigExt for TrialConfig {
         }
         Tag::compound(out)
     }
+    #[inline]
     fn target_total_mobs(&self, additional_players: i32) -> i32 {
         (self.total_mobs + self.total_mobs_added_per_player * additional_players as f32).floor()
             as i32
     }
+    #[inline]
     fn target_simultaneous_mobs(&self, additional_players: i32) -> i32 {
         (self.simultaneous_mobs
             + self.simultaneous_mobs_added_per_player * additional_players as f32)
@@ -259,6 +261,7 @@ impl TrialState {
         Self::Cooldown,
     ];
     /// The `trial_spawner_state` block property.
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Self::Inactive => "inactive",
@@ -269,10 +272,12 @@ impl TrialState {
             Self::Cooldown => "cooldown",
         }
     }
+    #[inline]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.name() == name)
     }
     /// The spin speed of the mob shown inside, None when it shows none.
+    #[inline]
     pub fn spinning_mob_speed(self) -> Option<f64> {
         match self {
             Self::WaitingForPlayers => Some(200.0),
@@ -280,6 +285,7 @@ impl TrialState {
             _ => None,
         }
     }
+    #[inline]
     pub fn capable_of_spawning(self) -> bool {
         matches!(self, Self::WaitingForPlayers | Self::Active)
     }
@@ -599,6 +605,7 @@ impl TrialSpawnerExt for TrialSpawner {
         }
         Tag::Compound(out)
     }
+    #[inline]
     fn active_config(&self) -> &TrialConfig {
         if self.is_ominous {
             &self.ominous.config
@@ -659,6 +666,7 @@ impl TrialSpawnerExt for TrialSpawner {
             // WeightedList.isEmpty: a total weight of 0.
             || self.active_config().spawn_potentials.iter().any(|(_, w)| *w > 0)
     }
+    #[inline]
     fn can_spawn_in_level<L: TrialSpawnerLevel>(l: &L) -> bool {
         l.spawner_blocks_work() && !l.peaceful() && l.mob_spawning()
     }
@@ -955,13 +963,21 @@ impl TrialSpawnerExt for TrialSpawner {
                 if !self.has_mob_to_spawn(random, events) {
                     return S::Inactive;
                 }
-                let config = self.active_config().clone();
-                let additional = (self.detected_players.len() as i32 - 1).max(0);
+                let was_ominous = self.is_ominous;
+                let (target_total, target_simultaneous, ticks_between_spawn) = {
+                    let config = self.active_config();
+                    let additional = (self.detected_players.len() as i32 - 1).max(0);
+                    (
+                        config.target_total_mobs(additional),
+                        config.target_simultaneous_mobs(additional),
+                        config.ticks_between_spawn,
+                    )
+                };
                 self.try_detect_players(l, pos, state, events);
                 if self.is_ominous {
                     self.spawn_ominous_item_spawner(l, random, pos, events);
                 }
-                if self.total_mobs_spawned >= config.target_total_mobs(additional) {
+                if self.total_mobs_spawned >= target_total {
                     if self.current_mobs.is_empty() {
                         self.cooldown_ends_at = now + i64::from(self.target_cooldown_length);
                         self.total_mobs_spawned = 0;
@@ -969,18 +985,23 @@ impl TrialSpawnerExt for TrialSpawner {
                         return S::WaitingForRewardEjection;
                     }
                 } else if now >= self.next_mob_spawns_at
-                    && (self.current_mobs.len() as i32)
-                        < config.target_simultaneous_mobs(additional)
+                    && (self.current_mobs.len() as i32) < target_simultaneous
                     && let Some(uuid) = self.spawn_mob(l, random, pos, spawn, events)
                 {
                     self.current_mobs.push(uuid);
                     self.total_mobs_spawned += 1;
-                    self.next_mob_spawns_at = now + i64::from(config.ticks_between_spawn);
-                    let potentials = &config.spawn_potentials;
-                    if let Some(i) =
+                    self.next_mob_spawns_at = now + i64::from(ticks_between_spawn);
+                    let picked = {
+                        let potentials = if was_ominous {
+                            &self.ominous.config.spawn_potentials
+                        } else {
+                            &self.normal.config.spawn_potentials
+                        };
                         spawner::weighted_index(potentials.iter().map(|(_, w)| *w), random)
-                    {
-                        self.next_spawn_data = Some(potentials[i].0.clone());
+                            .map(|i| potentials[i].0.clone())
+                    };
+                    if let Some(next_data) = picked {
+                        self.next_spawn_data = Some(next_data);
                         events.push(TrialEvent::BlockUpdated);
                     }
                 }
@@ -1143,6 +1164,7 @@ fn hash_order(ids: &[Uuid]) -> Vec<Uuid> {
     out.sort_by_key(bucket);
     out
 }
+#[inline]
 fn center(pos: [i32; 3]) -> [f64; 3] {
     pos.map(|v| f64::from(v) + 0.5)
 }

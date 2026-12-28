@@ -761,7 +761,7 @@ impl Game<'_> {
             Ok(Tag::Compound(c)) if !options_text.is_empty() => Some(c),
             _ => None,
         };
-        let field = |key: &str| opts.as_ref().and_then(|c| c.get(&key.into()).cloned());
+        let field = |key: &str| opts.as_ref().and_then(|c| c.get(&key.into()));
         let number = |t: &Tag| -> Option<f32> {
             Some(match t {
                 Tag::Byte(v) => f32::from(*v),
@@ -797,7 +797,6 @@ impl Game<'_> {
             ParticleType::Dust => ParticleOptions::dust(
                 rgb,
                 field("scale")
-                    .as_ref()
                     .and_then(number)
                     .unwrap_or(1.0)
                     .clamp(0.01, 4.0),

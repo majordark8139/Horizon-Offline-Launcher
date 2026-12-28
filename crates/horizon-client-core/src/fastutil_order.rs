@@ -19,21 +19,25 @@ impl Default for OpenOrder {
     }
 }
 /// `String.hashCode`.
+#[inline]
 pub fn java_hash(s: &str) -> i32 {
     s.encode_utf16()
         .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
 }
 /// `HashCommon.mix`.
+#[inline]
 fn mix(x: i32) -> usize {
     let h = (x as u32).wrapping_mul(0x9E37_79B9);
     (h ^ (h >> 16)) as usize
 }
 /// `HashCommon.arraySize`.
+#[inline]
 fn array_size(expected: usize, f: f32) -> usize {
     let wanted = (expected as f64 / f64::from(f)).ceil() as usize;
     wanted.max(2).next_power_of_two()
 }
 /// `HashCommon.maxFill`.
+#[inline]
 fn max_fill(n: usize, f: f32) -> usize {
     ((n as f64 * f64::from(f)).ceil() as usize).min(n - 1)
 }
@@ -47,12 +51,15 @@ impl OpenOrder {
             load,
         }
     }
+    #[inline]
     pub fn len(&self) -> usize {
         self.size
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.size == 0
     }
+    #[inline]
     fn slot(&self, key: &str) -> usize {
         mix(java_hash(key)) & (self.keys.len() - 1)
     }
@@ -111,18 +118,18 @@ impl OpenOrder {
             let last = pos;
             pos = (last + 1) & mask;
             loop {
-                let Some(curr) = self.keys[pos].clone() else {
+                let Some(curr) = self.keys[pos].as_deref() else {
                     self.keys[last] = None;
                     return;
                 };
-                let slot = self.slot(&curr);
+                let slot = mix(java_hash(curr)) & mask;
                 let stop = if last <= pos {
                     last >= slot || slot > pos
                 } else {
                     last >= slot && slot > pos
                 };
                 if stop {
-                    self.keys[last] = Some(curr);
+                    self.keys[last] = self.keys[pos].take();
                     break;
                 }
                 pos = (pos + 1) & mask;
@@ -159,14 +166,17 @@ pub struct HashSetOrder {
     size: usize,
 }
 /// `HashMap.hash`.
+#[inline]
 fn spread(s: &str) -> usize {
     let h = java_hash(s) as u32;
     (h ^ (h >> 16)) as usize
 }
 impl HashSetOrder {
+    #[inline]
     pub fn len(&self) -> usize {
         self.size
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.size == 0
     }

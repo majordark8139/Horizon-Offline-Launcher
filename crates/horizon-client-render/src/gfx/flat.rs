@@ -285,24 +285,27 @@ fn plan(
     let mut total = 0u64;
     let mut by_source: Vec<(Source, Vec<Range>)> = Vec::new();
     for (i, (d, &(page, sorted))) in draws.iter().zip(pages).enumerate() {
+        let mut starts = false;
         if i == phase1_draws {
             phase1_calls.get_or_insert(calls.len());
+            starts = true;
         }
         if i == solid_draws {
             solid_calls = Some(calls.len());
+            starts = true;
         }
         for (k, &from) in shadow.iter().enumerate() {
             if i == from {
                 shadow_calls[k].get_or_insert(calls.len());
+                starts = true;
             }
         }
         for (k, &from) in passes.iter().enumerate() {
             if i == from {
                 pass_calls[k].get_or_insert(calls.len());
+                starts = true;
             }
         }
-        let starts =
-            i == phase1_draws || i == solid_draws || shadow.contains(&i) || passes.contains(&i);
         let page = key(page, sorted);
         match calls.last_mut() {
             Some(last) if last.page == page && !starts => last.count += d[0],
@@ -579,13 +582,24 @@ impl Flat {
             arena: None,
         });
         let first = start / GRAIN;
-        let ids = vec![id; vertices.div_ceil(GRAIN) as usize];
-        uploads.buffer(
-            encoder,
-            &table.blocks,
-            first * 4,
-            bytemuck::cast_slice(&ids),
-        );
+        let count = vertices.div_ceil(GRAIN) as usize;
+        if count <= 64 {
+            let mut ids = [id; 64];
+            uploads.buffer(
+                encoder,
+                &table.blocks,
+                first * 4,
+                bytemuck::cast_slice(&ids[..count]),
+            );
+        } else {
+            let ids = vec![id; count];
+            uploads.buffer(
+                encoder,
+                &table.blocks,
+                first * 4,
+                bytemuck::cast_slice(&ids),
+            );
+        }
     }
     /// The block table of the page keyed `page`, for tests that read it back.
     #[cfg(test)]
@@ -883,6 +897,7 @@ impl Flat {
     }
     /// The bind group of the section arena's page `page` (`bind_pages`), which the solid
     /// draws read their vertices through.
+    #[inline]
     pub fn page_group(&self, page: u32) -> Option<&wgpu::BindGroup> {
         self.pages.get(page as usize)?.as_ref()?.group.as_ref()
     }
@@ -905,6 +920,7 @@ impl Flat {
     }
 
     /// The camera's translucent calls.
+    #[inline]
     pub fn translucent_calls(&self) -> &[Call] {
         &self.calls[self.solid_calls..self.shadow_calls[0]]
     }
@@ -964,14 +980,17 @@ impl Flat {
     }
     /// The origins by section id, which the visibility buffer's resolve (`visbuffer`) reads
     /// in its fragment shader.
+    #[inline]
     pub(super) fn origins(&self) -> &wgpu::Buffer {
         &self.origins
     }
     /// The block table of the section arena's page `page` (`blocks_per_page` entries), which
     /// the visibility buffer copies into its table of every page.
+    #[inline]
     pub(super) fn block_table(&self, page: u32) -> Option<&wgpu::Buffer> {
         Some(&self.pages.get(page as usize)?.as_ref()?.blocks)
     }
+    #[inline]
     pub(super) fn blocks_per_page(&self) -> u64 {
         self.blocks_per_page
     }
@@ -1010,6 +1029,7 @@ impl Flat {
             pass.draw_indexed_indirect(&self.phase2_calls, (calls.start + k) as u64 * 20);
         }
     }
+    #[inline]
     fn bind_page<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,

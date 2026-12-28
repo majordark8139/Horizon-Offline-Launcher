@@ -11,6 +11,7 @@
 //! stride). Other layouts, runtime-sized arrays and blocks whose layout is not known up to the
 //! vector stay as written. The source keeps its lines.
 
+use horizon_core::fast_hash::FxHashSet;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -28,6 +29,30 @@ const ATOMICS: [&str; 8] = [
     "atomicExchange",
     "atomicCompSwap",
 ];
+
+#[inline]
+fn is_atomic(t: &str) -> bool {
+    matches!(
+        t,
+        "atomicAdd"
+            | "atomicMin"
+            | "atomicMax"
+            | "atomicAnd"
+            | "atomicOr"
+            | "atomicXor"
+            | "atomicExchange"
+            | "atomicCompSwap"
+    )
+}
+
+#[inline]
+fn keep_newlines(t: &mut String) {
+    if t.as_bytes().contains(&b'\n') {
+        t.retain(|c| c == '\n');
+    } else {
+        t.clear();
+    }
+}
 
 /// A vector rewritten: its type, size, array length if any, the elements'
 /// name (`sums_hz`, `buf.counts_hz`) and the name of its getter and setter (`hz_get_<key>`).
@@ -48,6 +73,7 @@ enum Path<'a> {
 }
 
 /// `ivecN`/`uvecN`: the scalar type and N.
+#[inline]
 fn integer_vector(ty: &str) -> Option<(&'static str, usize)> {
     let (scalar, n) = match ty {
         v if v.starts_with("ivec") => ("int", &v[4..]),
@@ -109,7 +135,7 @@ pub(super) fn rewrite(pp: &Preprocessed) -> Option<Preprocessed> {
     // What an atomic function takes a component of: its first name, and the name after a `.`.
     let mut used: Vec<(&str, Option<&str>)> = Vec::new();
     for (i, &t) in tokens.iter().enumerate() {
-        if ATOMICS.contains(&t)
+        if is_atomic(t)
             && let Some(open) = next(i).filter(|&j| tokens[j] == "(")
             && let Some(name) = next(open).filter(|&j| is_ident(tokens[j]))
         {
@@ -406,11 +432,25 @@ pub(super) fn rewrite(pp: &Preprocessed) -> Option<Preprocessed> {
         return None;
     }
     let mut out: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
-    for (start, end, decl) in &decls {
-        for t in &mut out[*start..=*end] {
-            *t = t.chars().filter(|&c| c == '\n').collect();
+    let mut in_decl = vec![false; tokens.len()];
+    let mut split_roots: FxHashSet<&str> =
+        FxHashSet::with_capacity_and_hasher(splits.len(), Default::default());
+    for path in splits.keys() {
+        match *path {
+            Path::Name(name) | Path::Member(name, _) => {
+                split_roots.insert(name);
+            }
         }
-        out[*start] = decl.clone() + &out[*start];
+    }
+    for (start, end, decl) in &decls {
+        in_decl[*start..=*end].fill(true);
+        for t in &mut out[*start..=*end] {
+            keep_newlines(t);
+        }
+        let mut combined = String::with_capacity(decl.len() + out[*start].len());
+        combined.push_str(decl);
+        combined.push_str(&out[*start]);
+        out[*start] = combined;
     }
     for (at, text) in &after {
         out[*at].push_str(text);
@@ -426,12 +466,15 @@ pub(super) fn rewrite(pp: &Preprocessed) -> Option<Preprocessed> {
     // or the whole vector.
     let mut i = 0;
     while i < tokens.len() {
-        let in_decl = decls.iter().any(|&(a, b, _)| (a..=b).contains(&i));
+        if in_decl[i] || !split_roots.contains(tokens[i]) {
+            i += 1;
+            continue;
+        }
         let member = next(i)
             .filter(|&j| tokens[j] == ".")
             .and_then(next)
             .filter(|&j| is_ident(tokens[j]));
-        let found = if in_decl || prev(i).is_some_and(|p| tokens[p] == ".") {
+        let found = if prev(i).is_some_and(|p| tokens[p] == ".") {
             None
         } else if let Some(m) = member
             && let Some(s) = splits.get(&Path::Member(tokens[i], tokens[m]))
@@ -453,7 +496,7 @@ pub(super) fn rewrite(pp: &Preprocessed) -> Option<Preprocessed> {
             if next(name_end).is_some_and(|j| tokens[j] == ".") {
                 out[i] = base;
                 for t in &mut out[i + 1..=name_end] {
-                    *t = t.chars().filter(|&c| c == '\n').collect();
+                    keep_newlines(t);
                 }
                 i = name_end + 1;
                 continue;
@@ -516,7 +559,7 @@ pub(super) fn rewrite(pp: &Preprocessed) -> Option<Preprocessed> {
             };
             out[i] = format!("hz_set_{key}({args}hz_get_{key}({getter_args}) {op} (");
             for t in &mut out[i + 1..=eq] {
-                *t = t.chars().filter(|&c| c == '\n').collect();
+                keep_newlines(t);
             }
             out[semi] = "));".into();
             i = eq + 1;
@@ -546,7 +589,7 @@ pub(super) fn rewrite(pp: &Preprocessed) -> Option<Preprocessed> {
             };
             out[i] = format!("hz_set_{key}({args}");
             for t in &mut out[i + 1..=eq] {
-                *t = t.chars().filter(|&c| c == '\n').collect();
+                keep_newlines(t);
             }
             out[semi] = ");".into();
             i = eq + 1;
@@ -556,7 +599,7 @@ pub(super) fn rewrite(pp: &Preprocessed) -> Option<Preprocessed> {
         }
         out[i] = replacement;
         for t in &mut out[i + 1..=end] {
-            *t = t.chars().filter(|&c| c == '\n').collect();
+            keep_newlines(t);
         }
         i = end + 1;
     }

@@ -135,6 +135,7 @@ const FLAT_LAKES: [&str; 2] = [
 impl FlatDecoration {
     /// The settings' `features` and `lakes`, for layers that are all air (`void_gen`) or not and a
     /// biome that is the_void or not.
+    #[inline]
     pub(super) fn new(features: bool, lakes: bool, void_gen: bool, the_void: bool) -> Self {
         Self {
             features: (!void_gen || the_void) && features,
@@ -142,6 +143,7 @@ impl FlatDecoration {
         }
     }
     /// Which of the biome's own entries step `step` keeps.
+    #[inline]
     fn keeps_biome_step(self, step: usize) -> bool {
         self.features
             && step != UNDERGROUND_STRUCTURES_STEP
@@ -552,6 +554,7 @@ impl Decoration {
         );
         // `FillLayerFeature.place` for the chunk: air at the layer's Y becomes the layer.
         if result.is_ok() && !structures_only {
+            let block_states = data.block_states();
             for &(y, state) in &self.top_layers {
                 for dz in 0..16 {
                     for dx in 0..16 {
@@ -559,7 +562,7 @@ impl Decoration {
                         let current = world
                             .block(at)
                             .map_err(|e| GeneratorError::Stage("features", e.to_string()))?;
-                        if data.block_states().get(current).is_air() {
+                        if block_states.get(current).is_air() {
                             world
                                 .set_block(at, state, 2)
                                 .map_err(|e| GeneratorError::Stage("features", e.to_string()))?;
@@ -604,6 +607,7 @@ impl Decoration {
 }
 
 /// `a`, and `b` when it differs.
+#[inline]
 fn span<T: PartialEq>(a: T, b: T) -> (T, Option<T>) {
     let b = (a != b).then_some(b);
     (a, b)
@@ -613,6 +617,7 @@ const MIXED_BIOMES: u32 = u32::MAX - 1;
 impl World<'_> {
     /// The biome of a biome section when all its quarts hold the same one
     /// (and its chunk has biomes); `None` when mixed or outside the region.
+    #[inline]
     fn uniform_section(&mut self, cx: i32, cz: i32, section: usize) -> Option<BiomeId> {
         let (dx, dz) = (
             i64::from(cx) - i64::from(self.center.x) + 1,
@@ -648,6 +653,7 @@ impl World<'_> {
     }
     /// BiomeManager.getBiome without the zoom when every quart it can pick
     /// lies in biome sections of one and the same biome.
+    #[inline]
     fn uniform_biome(&mut self, [x, y, z]: [i32; 3]) -> Option<BiomeId> {
         let base = [x, y, z].map(|v| v.wrapping_sub(2) >> 2);
         let (bottom, top) = self.biome_quarts;
@@ -741,21 +747,26 @@ struct ShapeLevel<'w, 'a> {
     random: horizon_core::random::LegacyRandom,
 }
 impl crate::level::LevelAccess for ShapeLevel<'_, '_> {
+    #[inline]
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world
             .region
             .block([pos.x, pos.y, pos.z])
             .unwrap_or(BlockStateId(0))
     }
+    #[inline]
     fn set_raw(&mut self, _: BlockPos, _: BlockStateId) -> Option<BlockStateId> {
         None
     }
+    #[inline]
     fn is_loaded(&self, pos: BlockPos) -> bool {
         self.world.region.block([pos.x, pos.y, pos.z]).is_ok()
     }
+    #[inline]
     fn min_y(&self) -> i32 {
         self.world.build.0
     }
+    #[inline]
     fn max_y(&self) -> i32 {
         self.world.build.1
     }
@@ -899,12 +910,13 @@ impl FeatureWorld for World<'_> {
         self.region.set_block_worldgen(position, state)?;
         // ProtoChunk keeps a block entity that already exists when the same kind
         // of block is set again (a chest turning waterlogged); other changes drop it.
-        let registry = self.decoration.bindings.registry();
-        let same_block = old == state
-            || registry.state(old).map(|s| s.name.as_str())
+        if !self.block_entities.is_empty() && old != state {
+            let registry = self.decoration.bindings.registry();
+            let same_block = registry.state(old).map(|s| s.name.as_str())
                 == registry.state(state).map(|s| s.name.as_str());
-        if !same_block {
-            self.block_entities.retain(|(p, _)| *p != position);
+            if !same_block {
+                self.block_entities.retain(|(p, _)| *p != position);
+            }
         }
         // WorldGenRegion.setBlock: BlockState.getPostProcessPos unless UPDATE_KNOWN_SHAPE.
         if flags & 16 == 0 {
@@ -933,37 +945,38 @@ fn query(e: impl std::fmt::Display) -> PlacementQueryError {
 /// dispenser, dropper, hopper, shulker box, crafter) and the decorated pot, which
 /// implements the interface on a plain `BlockEntity`. `RandomizableContainer`'s
 /// `setBlockEntityLootTable` hands a loot table to those and to nothing else.
-const RANDOMIZABLE_CONTAINERS: [&str; 25] = [
-    "minecraft:chest",
-    "minecraft:trapped_chest",
-    "minecraft:barrel",
-    "minecraft:dispenser",
-    "minecraft:dropper",
-    "minecraft:hopper",
-    "minecraft:shulker_box",
-    "minecraft:white_shulker_box",
-    "minecraft:orange_shulker_box",
-    "minecraft:magenta_shulker_box",
-    "minecraft:light_blue_shulker_box",
-    "minecraft:yellow_shulker_box",
-    "minecraft:lime_shulker_box",
-    "minecraft:pink_shulker_box",
-    "minecraft:gray_shulker_box",
-    "minecraft:light_gray_shulker_box",
-    "minecraft:cyan_shulker_box",
-    "minecraft:purple_shulker_box",
-    "minecraft:blue_shulker_box",
-    "minecraft:brown_shulker_box",
-    "minecraft:green_shulker_box",
-    "minecraft:red_shulker_box",
-    "minecraft:black_shulker_box",
-    "minecraft:crafter",
-    "minecraft:decorated_pot",
-];
 /// Whether the block entity of a block of this name is a `RandomizableContainer`.
 /// Every worldgen caller places a chest today, so the wider set is defensive.
+#[inline]
 fn randomizable_container(name: &str) -> bool {
-    RANDOMIZABLE_CONTAINERS.contains(&name)
+    matches!(
+        name,
+        "minecraft:chest"
+            | "minecraft:trapped_chest"
+            | "minecraft:barrel"
+            | "minecraft:dispenser"
+            | "minecraft:dropper"
+            | "minecraft:hopper"
+            | "minecraft:shulker_box"
+            | "minecraft:white_shulker_box"
+            | "minecraft:orange_shulker_box"
+            | "minecraft:magenta_shulker_box"
+            | "minecraft:light_blue_shulker_box"
+            | "minecraft:yellow_shulker_box"
+            | "minecraft:lime_shulker_box"
+            | "minecraft:pink_shulker_box"
+            | "minecraft:gray_shulker_box"
+            | "minecraft:light_gray_shulker_box"
+            | "minecraft:cyan_shulker_box"
+            | "minecraft:purple_shulker_box"
+            | "minecraft:blue_shulker_box"
+            | "minecraft:brown_shulker_box"
+            | "minecraft:green_shulker_box"
+            | "minecraft:red_shulker_box"
+            | "minecraft:black_shulker_box"
+            | "minecraft:crafter"
+            | "minecraft:decorated_pot"
+    )
 }
 
 /// `RandomizableContainer.setBlockEntityLootTable` for a world that keeps block
@@ -977,17 +990,18 @@ fn loot_table_nbt(
     random: &mut impl horizon_core::random::RandomSource,
 ) -> Option<crate::nbt::Compound> {
     use crate::nbt::Tag;
-    let name = registry.state(state)?.name.to_string();
-    if !randomizable_container(&name) {
+    let name = registry.state(state)?.name.as_str();
+    if !randomizable_container(name) {
         return None;
     }
     let mut nbt = crate::nbt::Compound::new();
-    nbt.insert("id".into(), Tag::String(name.as_str().into()));
+    nbt.insert("id".into(), Tag::String(name.into()));
     nbt.insert("LootTable".into(), Tag::String(table.into()));
     nbt.insert("LootTableSeed".into(), Tag::Long(random.next_long()));
     Some(nbt)
 }
 impl<'a> World<'a> {
+    #[inline]
     fn blocks(&self) -> Result<&'a BlockBehavior, PlacementQueryError> {
         self.blocks.ok_or(PlacementQueryError::Unavailable)
     }
@@ -1014,13 +1028,16 @@ impl DynamicCollisionWorld for World<'_> {
     }
 }
 impl SurvivalWorld for World<'_> {
+    #[inline]
     fn fluid_state(&mut self, position: [i32; 3]) -> Result<FluidState, PlacementQueryError> {
         self.region.fluid_state(position)
     }
     /// Unlit generation chunks report no sky or block light.
+    #[inline]
     fn raw_brightness(&mut self, _: [i32; 3], _: i32) -> Result<i32, PlacementQueryError> {
         Ok(0)
     }
+    #[inline]
     fn block_state(&mut self, position: [i32; 3]) -> Result<BlockStateId, PlacementQueryError> {
         self.region.block_state(position)
     }
@@ -1182,8 +1199,8 @@ impl PlacementContext for World<'_> {
             .state(state)
             .ok_or(PlacementQueryError::Unavailable)?
             .name
-            .clone();
-        Ok(properties.definition(&name).is_some_and(|d| d.can_occlude))
+            .as_str();
+        Ok(properties.definition(name).is_some_and(|d| d.can_occlude))
     }
     fn collision_full_block(
         &mut self,
@@ -1204,8 +1221,8 @@ impl PlacementContext for World<'_> {
             }))
     }
     fn add_entity(&mut self, mut nbt: crate::nbt::Compound) -> Result<(), PlacementQueryError> {
-        if let Some(mobs) = self.structure_mobs.clone()
-            && nbt.contains_key(&"horizon:finalize".into())
+        if nbt.contains_key(&"horizon:finalize".into())
+            && let Some(mobs) = self.structure_mobs.clone()
         {
             let at = block_of(&nbt).unwrap_or([0; 3]);
             let biome = self
@@ -1369,6 +1386,7 @@ impl PlacementContext for World<'_> {
         }
         Ok(())
     }
+    #[inline]
     fn ensure_can_write(&mut self, position: [i32; 3]) -> Result<bool, PlacementQueryError> {
         Ok(self
             .zone
@@ -1398,6 +1416,7 @@ impl PlacementContext for World<'_> {
         Ok(())
     }
     /// Generation regions contain no entities.
+    #[inline]
     fn unobstructed_block(&mut self, _: [i32; 3]) -> Result<bool, PlacementQueryError> {
         Ok(true)
     }
@@ -1459,12 +1478,14 @@ impl PlacementContext for World<'_> {
         result
     }
     /// Lighting has not run during FEATURES; block light reads zero.
+    #[inline]
     fn block_brightness(&mut self, _: [i32; 3]) -> Result<i32, PlacementQueryError> {
         Ok(0)
     }
     fn fluid_state(&mut self, position: [i32; 3]) -> Result<FluidState, PlacementQueryError> {
         self.region.fluid_state(position)
     }
+    #[inline]
     fn sea_level(&mut self) -> Result<i32, PlacementQueryError> {
         self.region.sea_level()
     }
@@ -1479,6 +1500,7 @@ impl PlacementContext for World<'_> {
     fn mark_postprocessing(&mut self, position: [i32; 3]) -> Result<(), PlacementQueryError> {
         self.region.mark_postprocessing(position)
     }
+    #[inline]
     fn water_at(&mut self, position: [i32; 3]) -> Result<bool, PlacementQueryError> {
         self.region.water_at(position)
     }
@@ -1490,6 +1512,7 @@ impl PlacementContext for World<'_> {
     ) -> Result<(), PlacementQueryError> {
         self.region.schedule_block_tick(position, block, delay)
     }
+    #[inline]
     fn biome_identity(&mut self, position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
         if let Some(biome) = self.uniform_biome(position) {
             return Ok(biome);
@@ -1502,6 +1525,7 @@ impl PlacementContext for World<'_> {
             .copied()
             .map_err(Into::into)
     }
+    #[inline]
     fn biome_allows_feature(
         &mut self,
         position: [i32; 3],
@@ -1520,18 +1544,23 @@ impl PlacementContext for World<'_> {
     ) -> Result<bool, PlacementQueryError> {
         self.region.block_matches_tag(position, tag)
     }
+    #[inline]
     fn max_y(&mut self) -> Result<i32, PlacementQueryError> {
         self.region.max_y()
     }
+    #[inline]
     fn layer_block(&mut self, position: [i32; 3]) -> Result<LayerBlock, PlacementQueryError> {
         self.region.layer_block(position)
     }
+    #[inline]
     fn generation(&self) -> WorldGenerationContext {
         self.region.generation()
     }
+    #[inline]
     fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
         self.region.min_y()
     }
+    #[inline]
     fn height(&mut self, kind: HeightmapType, x: i32, z: i32) -> Result<i32, PlacementQueryError> {
         self.region.height(kind, x, z)
     }
@@ -1576,6 +1605,7 @@ impl PlacementContext for World<'_> {
 }
 
 /// The block an entity's `Pos` is in.
+#[inline]
 fn block_of(nbt: &crate::nbt::Compound) -> Option<[i32; 3]> {
     let Some(crate::nbt::Tag::List(p)) = nbt.get(&"Pos".into()) else {
         return None;

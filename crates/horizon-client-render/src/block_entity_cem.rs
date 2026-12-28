@@ -162,8 +162,7 @@ fn reshape_all(
     vanilla: &HashMap<&'static str, ModelPart>,
 ) -> Option<(Reshaped, Vec<(String, String)>)> {
     let files = jem_files(root);
-    let named = |t: &Target| t.names.iter().any(|n| files.contains_key(*n));
-    if !TARGETS.iter().any(named) {
+    if files.is_empty() || !TARGETS.iter().any(|t| t.names.iter().any(|n| files.contains_key(*n))) {
         return None;
     }
     let mut models = vanilla.clone();

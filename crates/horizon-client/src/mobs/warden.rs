@@ -52,6 +52,7 @@ pub enum Pose {
     Sniffing,
 }
 impl Pose {
+    #[inline]
     fn code(self) -> i32 {
         match self {
             Self::Standing => 0,
@@ -61,6 +62,7 @@ impl Pose {
             Self::Sniffing => 4,
         }
     }
+    #[inline]
     fn from_code(code: i32) -> Self {
         match code {
             1 => Self::Emerging,
@@ -72,6 +74,7 @@ impl Pose {
     }
 }
 /// `Pose.id` of the poses a warden takes (`sync::pose_id`).
+#[inline]
 pub fn pose_id(m: &Mob) -> u8 {
     match pose(m) {
         Pose::Standing => 0,
@@ -96,9 +99,11 @@ pub(super) fn set_pose_id(m: &mut Mob, id: u8) {
 }
 /// The warden's pose (kept in `Extra.counter` so it can be read while the
 /// brain is being ticked).
+#[inline]
 pub fn pose(m: &Mob) -> Pose {
     Pose::from_code(m.extra.counter)
 }
+#[inline]
 pub fn digging_or_emerging(m: &Mob) -> bool {
     matches!(pose(m), Pose::Digging | Pose::Emerging)
 }
@@ -125,6 +130,7 @@ pub enum AngerLevel {
     Angry,
 }
 impl AngerLevel {
+    #[inline]
     pub fn by_anger(anger: i32) -> Self {
         if anger >= 80 {
             Self::Angry
@@ -134,6 +140,7 @@ impl AngerLevel {
             Self::Calm
         }
     }
+    #[inline]
     pub fn minimum(self) -> i32 {
         match self {
             Self::Calm => 0,
@@ -141,9 +148,11 @@ impl AngerLevel {
             Self::Angry => 80,
         }
     }
+    #[inline]
     pub fn is_angry(self) -> bool {
         self == Self::Angry
     }
+    #[inline]
     pub fn ambient_sound(self) -> &'static str {
         match self {
             Self::Calm => "entity.warden.ambient",
@@ -151,6 +160,7 @@ impl AngerLevel {
             Self::Angry => "entity.warden.angry",
         }
     }
+    #[inline]
     pub fn listening_sound(self) -> &'static str {
         match self {
             Self::Calm => "entity.warden.listening",
@@ -163,7 +173,7 @@ impl AngerLevel {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AngerManagement {
     suspects: Vec<Who>,
-    anger: HashMap<Who, i32>,
+    anger: crate::fast_hash::FxHashMap<Who, i32>,
     /// `angerByUuid`: the suspects that are not in the level, kept by UUID so
     /// their anger goes on calming down while they are away and finds them
     /// again when they come back. `Who` cannot carry one of those (its mobs are
@@ -217,17 +227,18 @@ impl AngerManagement {
             *anger -= 1;
             true
         });
-        let mut dropped = Vec::new();
-        for (who, anger) in self.anger.iter_mut() {
+        let mut any_dropped = false;
+        self.anger.retain(|who, anger| {
             if *anger > 1 && valid(*who) {
                 *anger -= 1;
+                true
             } else {
-                dropped.push(*who);
+                any_dropped = true;
+                false
             }
-        }
-        for who in dropped {
-            self.anger.remove(&who);
-            self.suspects.retain(|s| *s != who);
+        });
+        if any_dropped {
+            self.suspects.retain(|s| self.anger.contains_key(s));
         }
         self.sort_and_update_highest();
     }
@@ -257,7 +268,7 @@ impl AngerManagement {
     fn sort_and_update_highest(&mut self) {
         // AngerManagement.Sorter: the angry first, then players, then the
         // angriest; a stable sort keeps the order of ties.
-        let anger = self.anger.clone();
+        let anger = &self.anger;
         let level = |w: &Who| anger.get(w).copied().unwrap_or(0);
         self.suspects.sort_by(|a, b| {
             let (aa, ab) = (level(a), level(b));
@@ -396,6 +407,7 @@ fn sound(m: &Mob, name: &'static str, volume: f32, pitch: f32, events: &mut Vec<
 fn voice_pitch(m: &mut Mob) -> f32 {
     (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0
 }
+#[inline]
 fn closer_than(m: &Mob, p: Vec3, horizontal: f64, vertical: f64) -> bool {
     let (dx, dy, dz) = (p.x - m.position.x, p.y - m.position.y, p.z - m.position.z);
     dx * dx + dz * dz < horizontal * horizontal && dy * dy < vertical * vertical
@@ -405,6 +417,7 @@ fn closer_than(m: &Mob, p: Vec3, horizontal: f64, vertical: f64) -> bool {
 
 /// `Warden.canTargetEntity`: living, neither creative nor spectator, not a
 /// warden, alive.
+#[inline]
 pub fn can_target(w: &MobWorld, who: Who) -> bool {
     match who {
         Who::Player => w
@@ -460,6 +473,7 @@ pub(super) fn entity_angry_at(m: &Mob, w: &MobWorld) -> Option<Who> {
     }
 }
 /// `Warden.getAngerLevel`.
+#[inline]
 pub fn anger_level(m: &Mob) -> AngerLevel {
     m.extra.warden.as_ref().map_or(AngerLevel::Calm, |s| {
         AngerLevel::by_anger(s.anger.active_anger(s.target()))
@@ -469,6 +483,7 @@ pub fn anger_level(m: &Mob) -> AngerLevel {
 // ---- damage ----
 
 /// `Warden.isInvulnerableTo`: while digging or emerging.
+#[inline]
 pub fn accepts_damage(m: &Mob, source: &Damage) -> bool {
     !(digging_or_emerging(m) && !source.kind.bypasses_invulnerability())
 }
@@ -551,6 +566,7 @@ pub(super) fn do_hurt_target(
 }
 
 /// The brain's attack target (`Warden.getTarget` before `asValidTarget`).
+#[inline]
 pub fn brain_target(m: &Mob) -> Option<Who> {
     warden_brain::mem_ref(m).and_then(|mem| mem.attack_target.value())
 }
@@ -587,10 +603,10 @@ pub fn listen(
     if st.vibration.current.is_some() {
         return false;
     }
-    let block = |p: [f64; 3]| p.map(|v| i64::from(v.floor() as i32));
-    let (source, listener) = (block(pos), block(eye));
-    let d = [0, 1, 2].map(|i| source[i] - listener[i]);
-    if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 256 {
+    let dx = i64::from(pos[0].floor() as i32) - i64::from(eye[0].floor() as i32);
+    let dy = i64::from(pos[1].floor() as i32) - i64::from(eye[1].floor() as i32);
+    let dz = i64::from(pos[2].floor() as i32) - i64::from(eye[2].floor() as i32);
+    if dx * dx + dy * dy + dz * dz > 256 {
         return false;
     }
     // isValidVibration: the warden can trigger avoid vibration.
@@ -628,6 +644,9 @@ pub fn listen(
 /// `Level.gameEvent` for the mobs' own movement events from `from` on, as
 /// the mob AI probe has no sculk layer: every warden's listener hears them.
 pub fn hear_mob_events(mobs: &mut [Mob], events: &[MobEvent], from: usize, w: &MobWorld) {
+    if !mobs.iter().any(|m| m.extra.warden.is_some()) {
+        return;
+    }
     for e in &events[from..] {
         let MobEvent::GameEvent {
             event,
@@ -976,60 +995,63 @@ pub fn heart_animation(m: &Mob, partial: f32) -> f32 {
 
 /// `WardenModel.setupAnim`.
 pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Animation>) {
-    p.xrot("head", s.x_rot.to_radians());
-    p.yrot("head", s.y_rot.to_radians());
     // animateWalk
     let speed_modifier = (3.0 * s.speed).min(0.5);
     let adjusted = s.pos * 0.8662;
     let (cos, sin) = (adjusted.mcos(), adjusted.msin());
     let speed_min = speed_modifier.min(0.35);
-    let head_z = p.get("head")[5] + 0.3 * sin * speed_modifier;
-    p.zrot("head", head_z);
-    let head_x = p.get("head")[3] + 1.2 * (adjusted + PI / 2.0).mcos() * speed_min;
-    p.xrot("head", head_x);
-    p.zrot("body", 0.1 * sin * speed_modifier);
-    p.xrot("body", cos * speed_min);
-    p.xrot("left_leg", cos * speed_modifier);
-    p.xrot("right_leg", (adjusted + PI).mcos() * speed_modifier);
-    p.xrot("left_arm", -(0.8 * cos * speed_modifier));
-    p.zrot("left_arm", 0.0);
-    p.xrot("right_arm", -(0.8 * sin * speed_modifier));
-    p.zrot("right_arm", 0.0);
-    for (arm, x) in [("left_arm", 13.0), ("right_arm", -13.0)] {
-        let a = p.get(arm);
-        a[4] = 0.0;
-        a[2] = 1.0;
-        a[0] = x;
-        a[1] = -13.0;
-    }
     // animateIdlePose
     let scaled = s.age * 0.1;
     let (wobble_cos, wobble_sin) = (scaled.mcos(), scaled.msin());
-    let head_z = p.get("head")[5] + 0.06 * wobble_cos;
-    p.zrot("head", head_z);
-    let head_x = p.get("head")[3] + 0.06 * wobble_sin;
-    p.xrot("head", head_x);
-    let body_z = p.get("body")[5] + 0.025 * wobble_sin;
-    p.zrot("body", body_z);
-    let body_x = p.get("body")[3] + 0.025 * wobble_cos;
-    p.xrot("body", body_x);
+    {
+        let head = p.get("head");
+        let head_x = s.x_rot.to_radians() + 1.2 * (adjusted + PI / 2.0).mcos() * speed_min;
+        let head_z = head[5] + 0.3 * sin * speed_modifier;
+        head[4] = s.y_rot.to_radians();
+        head[3] = head_x + 0.06 * wobble_sin;
+        head[5] = head_z + 0.06 * wobble_cos;
+    }
+    {
+        let body = p.get("body");
+        body[5] = 0.1 * sin * speed_modifier + 0.025 * wobble_sin;
+        body[3] = cos * speed_min + 0.025 * wobble_cos;
+    }
+    p.xrot("left_leg", cos * speed_modifier);
+    p.xrot("right_leg", (adjusted + PI).mcos() * speed_modifier);
+    {
+        let la = p.get("left_arm");
+        la[0] = 13.0;
+        la[1] = -13.0;
+        la[2] = 1.0;
+        la[3] = -(0.8 * cos * speed_modifier);
+        la[4] = 0.0;
+        la[5] = 0.0;
+    }
+    {
+        let ra = p.get("right_arm");
+        ra[0] = -13.0;
+        ra[1] = -13.0;
+        ra[2] = 1.0;
+        ra[3] = -(0.8 * sin * speed_modifier);
+        ra[4] = 0.0;
+        ra[5] = 0.0;
+    }
     // animateTendrils
     let tendril = tendril_animation(m, s.partial)
         * ((f64::from(s.age) * 2.25).cos() * std::f64::consts::PI * f64::from(0.1f32)) as f32;
     p.xrot("left_tendril", tendril);
     p.xrot("right_tendril", -tendril);
-    for (slot, name) in [
-        (ATTACK, "WARDEN_ATTACK"),
-        (SONIC_BOOM, "WARDEN_SONIC_BOOM"),
-        (DIGGING, "WARDEN_DIG"),
-        (EMERGE, "WARDEN_EMERGE"),
-        (ROAR, "WARDEN_ROAR"),
-        (SNIFF, "WARDEN_SNIFF"),
+    for (slot, key) in [
+        (ATTACK, "WardenAnimation.WARDEN_ATTACK"),
+        (SONIC_BOOM, "WardenAnimation.WARDEN_SONIC_BOOM"),
+        (DIGGING, "WardenAnimation.WARDEN_DIG"),
+        (EMERGE, "WardenAnimation.WARDEN_EMERGE"),
+        (ROAR, "WardenAnimation.WARDEN_ROAR"),
+        (SNIFF, "WardenAnimation.WARDEN_SNIFF"),
     ] {
-        if let (Some(ms), Some(a)) = (
-            m.anim.states[slot].millis(s.age),
-            animations.get(&format!("WardenAnimation.{name}")),
-        ) {
+        if let Some(ms) = m.anim.states[slot].millis(s.age)
+            && let Some(a) = animations.get(key)
+        {
             a.apply(ms, 1.0, p);
         }
     }

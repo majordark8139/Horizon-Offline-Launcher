@@ -20,8 +20,9 @@ pub const NONE: u8 = 0;
 pub const NITWIT: u8 = 11;
 
 /// `PoiTypes`: the job site block of each profession.
+#[inline]
 pub fn job_site_profession(block: &str) -> Option<u8> {
-    Some(match block.trim_start_matches("minecraft:") {
+    Some(match block.strip_prefix("minecraft:").unwrap_or(block) {
         "blast_furnace" => 1,
         "smoker" => 2,
         "cartography_table" => 3,
@@ -52,6 +53,7 @@ pub fn register(m: &mut Mob) {
 /// `LivingEntity.addParticlesAroundSelf`: five particles about the body.
 pub fn particles_around(m: &mut Mob, kind: &'static str, events: &mut Vec<MobEvent>) {
     let (w, h) = (f64::from(m.width()), f64::from(m.height()));
+    events.reserve(5);
     for _ in 0..5 {
         let at = [
             m.position.x + w * (2.0 * m.random.next_double() - 1.0),
@@ -70,9 +72,11 @@ pub enum Activity {
     Meet,
     Rest,
 }
+#[inline]
 pub fn activity(m: &Mob, day_time: i64) -> Activity {
     activity_at(m.is_baby(), day_time)
 }
+#[inline]
 pub fn activity_at(baby: bool, day_time: i64) -> Activity {
     let t = day_time.rem_euclid(24000);
     if baby {
@@ -90,8 +94,9 @@ pub fn activity_at(baby: bool, day_time: i64) -> Activity {
         }
     }
 }
+#[inline]
 pub fn sleeping(m: &Mob) -> bool {
-    matches!(m.species(), Species::Villager | Species::WanderingTrader) && m.extra.ints[1] != 0
+    m.extra.ints[1] != 0 && matches!(m.species(), Species::Villager | Species::WanderingTrader)
 }
 /// `LivingEntity.startSleeping`: lie in the bed (`setPosToBed`), whose
 /// head becomes `occupied`.
@@ -170,12 +175,17 @@ fn set_wake_pose(m: &mut Mob, bed: [i32; 3], stand: horizon_core::geometry::Vec3
     m.head_pitch = 0.0;
 }
 /// `LivingEntity.getSleepingPos`: the bed head a sleeper lies in.
+#[inline]
 pub fn sleeping_pos(m: &Mob) -> Option<[i32; 3]> {
-    ext(m).and_then(|e| e.sleeping_pos).filter(|_| sleeping(m))
+    if !sleeping(m) {
+        return None;
+    }
+    ext(m).and_then(|e| e.sleeping_pos)
 }
 /// `LivingEntityRenderer.sleepDirectionToRotation` and the bed's direction
 /// (the body is shifted back from the pillow by the standing eye height).
 /// A bed's `facing` as `sleep_pose` keeps it in `ints[1]`.
+#[inline]
 pub fn bed_facing_code(facing: Option<&str>) -> i32 {
     match facing {
         Some("north") => 1,
@@ -184,6 +194,7 @@ pub fn bed_facing_code(facing: Option<&str>) -> i32 {
         _ => 4,
     }
 }
+#[inline]
 pub fn sleep_pose(m: &Mob) -> Option<(f32, [f32; 2])> {
     Some(match m.extra.ints[1] {
         1 => (270.0, [0.0, -1.0]),
@@ -201,17 +212,18 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if m.extra.ints[0] > 0 {
         m.extra.ints[0] -= 1;
     }
-    if m.species() == Species::Villager {
+    let species = m.species();
+    if species == Species::Villager {
         ext_mut(m).maybe_decay(w.game_time);
     }
-    if sleeping(m) {
-        let bed = sleeping_pos(m).filter(|p| w.block_name(p[0], p[1], p[2]).ends_with("_bed"));
-        if let Some(p) = bed {
-            m.extra.ints[1] = bed_facing_code(w.prop(p[0], p[1], p[2], "facing"));
-        }
+    if m.extra.ints[1] != 0 && matches!(species, Species::Villager | Species::WanderingTrader) {
         if m.hurt_time > 0 {
             stop_sleeping(m, w, events);
             super::villager_brain::woken(m, w.game_time);
+        } else if let Some(p) = ext(m).and_then(|e| e.sleeping_pos)
+            && w.block_name(p[0], p[1], p[2]).ends_with("_bed")
+        {
+            m.extra.ints[1] = bed_facing_code(w.prop(p[0], p[1], p[2], "facing"));
         }
     }
 }
@@ -230,19 +242,16 @@ pub fn set_unhappy(m: &mut Mob, events: &mut Vec<MobEvent>) {
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     let awake = !sleeping(m);
     p.yrot("head", if awake { s.y_rot.to_radians() } else { 0.0 });
-    p.xrot("head", if awake { s.x_rot.to_radians() } else { 0.0 });
     if m.extra.ints[0] > 0 {
-        p.zrot("head", 0.3 * (0.45 * s.age).msin());
         p.xrot("head", 0.4);
+        p.zrot("head", 0.3 * (0.45 * s.age).msin());
     } else {
+        p.xrot("head", if awake { s.x_rot.to_radians() } else { 0.0 });
         p.zrot("head", 0.0);
     }
-    let leg = (s.pos * 0.6662).mcos() * 1.4 * s.speed * 0.5;
-    p.xrot("right_leg", leg);
-    p.xrot(
-        "left_leg",
-        (s.pos * 0.6662 + PI).mcos() * 1.4 * s.speed * 0.5,
-    );
+    let phase = s.pos * 0.6662;
+    p.xrot("right_leg", phase.mcos() * 1.4 * s.speed * 0.5);
+    p.xrot("left_leg", (phase + PI).mcos() * 1.4 * s.speed * 0.5);
     p.yrot("right_leg", 0.0);
     p.yrot("left_leg", 0.0);
 }
@@ -293,31 +302,38 @@ pub struct Ext {
     /// Saved memories awaiting the first brain initialization.
     pub saved_memories: Option<Box<super::villager_brain::Memories>>,
 }
+#[inline]
 pub fn ext(m: &Mob) -> Option<&Ext> {
     m.extra.villager.as_deref()
 }
+#[inline]
 pub fn ext_mut(m: &mut Mob) -> &mut Ext {
     m.extra.villager.get_or_insert_with(Box::default)
 }
 /// The raid where the villager stands (`RAID_NONE` ... `RAID_LOSS`).
+#[inline]
 pub fn raid_status(m: &Mob) -> u8 {
     ext(m).map_or(RAID_NONE, |e| e.raid)
 }
 /// `ServerLevel.getRaidAt(blockPosition)` is a raid.
+#[inline]
 pub fn raid_nearby(m: &Mob) -> bool {
     ext(m).is_some_and(|e| e.raid != RAID_NONE)
 }
 /// `ResetRaidStatus`: no raid, a stopped one or a lost one.
+#[inline]
 pub fn raid_over_or_lost(m: &Mob) -> bool {
     matches!(raid_status(m), RAID_NONE | RAID_LOSS)
 }
 /// `SetRaidStatus`: `Some(true)` while a wave is on
 /// (`hasFirstWaveSpawned && !isBetweenWaves`), `Some(false)` otherwise.
+#[inline]
 pub fn raid_state(m: &Mob) -> Option<bool> {
     let e = ext(m)?;
     (e.raid != RAID_NONE).then_some(e.raid_wave)
 }
 /// `Villager.getVillagerXp`.
+#[inline]
 pub fn xp(m: &Mob) -> i32 {
     m.extra.trade.as_ref().map_or(0, |t| t.xp)
 }
@@ -353,6 +369,7 @@ pub fn work_sound(profession: u8) -> Option<&'static str> {
     })
 }
 /// A `CropBlock` at `p`.
+#[inline]
 pub fn crop(w: &MobWorld, p: [i32; 3]) -> bool {
     w.facts
         .get(w.world.block(p[0], p[1], p[2]))
@@ -374,21 +391,30 @@ pub fn ripe_crop(w: &MobWorld, p: [i32; 3]) -> bool {
         7
     };
     w.prop(p[0], p[1], p[2], "age")
-        .and_then(|age| age.parse::<i32>().ok())
+        .and_then(|age| match age.as_bytes() {
+            [b @ b'0'..=b'9'] => Some(i32::from(b - b'0')),
+            _ => age.parse::<i32>().ok(),
+        })
         .is_some_and(|age| age >= max)
 }
 
 /// The gift loot table of a villager (`GiveGiftToHero.getLootTableToThrow`).
 pub fn gift_table(m: &Mob) -> String {
-    if m.is_baby() {
-        return "minecraft:gameplay/hero_of_the_village/baby_gift".into();
-    }
-    let profession = super::render::PROFESSIONS[m.extra.variant2 as usize % 15];
-    let name = match profession {
-        "none" | "nitwit" => "unemployed",
-        other => other,
+    const PREFIX: &str = "minecraft:gameplay/hero_of_the_village/";
+    const SUFFIX: &str = "_gift";
+    let name = if m.is_baby() {
+        "baby"
+    } else {
+        match super::render::PROFESSIONS[m.extra.variant2 as usize % 15] {
+            "none" | "nitwit" => "unemployed",
+            other => other,
+        }
     };
-    format!("minecraft:gameplay/hero_of_the_village/{name}_gift")
+    let mut out = String::with_capacity(PREFIX.len() + name.len() + SUFFIX.len());
+    out.push_str(PREFIX);
+    out.push_str(name);
+    out.push_str(SUFFIX);
+    out
 }
 // ---- Gossip, food, breeding and golems.
 
@@ -397,8 +423,9 @@ pub fn gift_table(m: &Mob) -> String {
 /// The item registry's value: a data pack's or a mod's item with the component
 /// counts, as one with vanilla's four does. Until a registry is loaded (tests)
 /// those four.
+#[inline]
 pub fn food_points(item: &str) -> i32 {
-    horizon_items::items::villager_food(item).unwrap_or(match item {
+    horizon_items::items::villager_food(item).unwrap_or_else(|| match item {
         "minecraft:bread" => 4,
         "minecraft:potato" | "minecraft:carrot" | "minecraft:beetroot" => 1,
         _ => 0,
@@ -406,6 +433,7 @@ pub fn food_points(item: &str) -> i32 {
 }
 /// The farmer's `requestedItems` (`VillagerProfession.FARMER`). Food is picked
 /// up and traded separately, through its villager food value.
+#[inline]
 pub fn farmer_items() -> &'static [&'static str] {
     &[
         "minecraft:wheat",
@@ -415,6 +443,7 @@ pub fn farmer_items() -> &'static [&'static str] {
     ]
 }
 /// A villager's `requestedItems` by profession.
+#[inline]
 pub fn requested_items(m: &Mob) -> &'static [&'static str] {
     if super::render::PROFESSIONS[m.extra.variant2 as usize % 15] == "farmer" {
         farmer_items()
@@ -422,6 +451,7 @@ pub fn requested_items(m: &Mob) -> &'static [&'static str] {
         &[]
     }
 }
+#[inline]
 pub fn is_farmer(m: &Mob) -> bool {
     super::render::PROFESSIONS[m.extra.variant2 as usize % 15] == "farmer"
 }
@@ -430,6 +460,7 @@ const INVENTORY_SLOTS: usize = 8;
 
 impl Ext {
     /// `countFoodPointsInInventory`.
+    #[inline]
     pub fn food_in_inventory(&self) -> i32 {
         self.inventory
             .iter()
@@ -437,12 +468,15 @@ impl Ext {
             .sum()
     }
     /// `hasExcessFood` and `wantsMoreFood`.
+    #[inline]
     pub fn has_excess_food(&self) -> bool {
         self.food_in_inventory() >= 24
     }
+    #[inline]
     pub fn wants_more_food(&self) -> bool {
         self.food_in_inventory() < 12
     }
+    #[inline]
     fn hungry(&self) -> bool {
         self.food_level < 12
     }
@@ -453,11 +487,16 @@ impl Ext {
             while slot < self.inventory.len() && self.hungry() {
                 let points = food_points(&self.inventory[slot].item);
                 if points > 0 {
-                    while self.inventory[slot].count > 0 && self.hungry() {
-                        self.food_level += points;
-                        self.inventory[slot].count -= 1;
+                    let s = &mut self.inventory[slot];
+                    if s.count > 0 {
+                        let deficit = 12_i64 - i64::from(self.food_level);
+                        let pts = i64::from(points);
+                        let needed = (deficit + pts - 1) / pts;
+                        let take = needed.min(i64::from(s.count)) as u32;
+                        self.food_level += take as i32 * points;
+                        s.count -= take;
                     }
-                    if self.inventory[slot].count == 0 {
+                    if s.count == 0 {
                         self.inventory.remove(slot);
                         continue;
                     }
@@ -473,25 +512,31 @@ impl Ext {
             || self
                 .inventory
                 .iter()
-                .any(|s| s.same_item_same_components(stack) && s.count < max_stack)
+                .any(|s| s.count < max_stack && s.same_item_same_components(stack))
     }
     /// `SimpleContainer.addItem`: merge into stacks, then free slots; the
     /// part that did not fit is returned.
     pub fn add_item(&mut self, mut stack: ItemStack, max_stack: u32) -> Option<ItemStack> {
         for s in &mut self.inventory {
-            if stack.count > 0 && s.same_item_same_components(&stack) && s.count < max_stack {
+            if stack.count == 0 {
+                return None;
+            }
+            if s.count < max_stack && s.same_item_same_components(&stack) {
                 let n = (max_stack - s.count).min(stack.count);
                 s.count += n;
                 stack.count -= n;
             }
         }
         while stack.count > 0 && self.inventory.len() < INVENTORY_SLOTS {
-            let n = stack.count.min(max_stack);
+            if stack.count <= max_stack {
+                self.inventory.push(stack);
+                return None;
+            }
             self.inventory.push(ItemStack {
-                count: n,
+                count: max_stack,
                 ..stack.clone()
             });
-            stack.count -= n;
+            stack.count -= max_stack;
         }
         (stack.count > 0).then_some(stack)
     }
@@ -550,10 +595,12 @@ impl Ext {
     }
     /// `Villager.wantsToSpawnGolem`: slept within the last day and no golem
     /// seen lately.
+    #[inline]
     pub fn wants_golem(&self, now: i64) -> bool {
         self.last_slept.is_some_and(|t| now - t < 24000) && now >= self.golem_until
     }
     /// `maybeDecayGossip`: once a day.
+    #[inline]
     pub fn maybe_decay(&mut self, now: i64) {
         if self.last_gossip_decay == 0 {
             self.last_gossip_decay = now;
@@ -563,6 +610,7 @@ impl Ext {
         }
     }
     /// `Villager.gossip` timing: hearing again waits 1200 ticks.
+    #[inline]
     pub fn can_gossip(&self, now: i64) -> bool {
         now < self.last_gossip_time || now >= self.last_gossip_time + 1200
     }
@@ -585,10 +633,12 @@ pub struct Seen {
 }
 impl Seen {
     /// `Villager.wantsToSpawnGolem`.
+    #[inline]
     pub fn wants_golem(&self, now: i64) -> bool {
         self.last_slept.is_some_and(|t| now - t < 24000) && !self.golem_detected
     }
     /// `Villager.wantsMoreFood`.
+    #[inline]
     pub fn wants_more_food(&self) -> bool {
         self.food_points < 12
     }
@@ -597,14 +647,25 @@ pub fn seen(m: &Mob) -> Seen {
     let e = ext(m);
     let (interaction_target, path_nodes, golem_detected, last_slept) =
         super::villager_brain::seen_memories(m);
-    Seen {
-        gossips: e.map(|e| e.gossips.clone()).unwrap_or_default(),
-        last_gossip_time: e.map_or(0, |e| e.last_gossip_time),
-        food_points: e.map_or(0, Ext::food_in_inventory),
-        interaction_target,
-        path_nodes,
-        last_slept: last_slept.or(e.and_then(|e| e.last_slept)),
-        golem_detected,
+    match e {
+        Some(e) => Seen {
+            gossips: e.gossips.clone(),
+            last_gossip_time: e.last_gossip_time,
+            food_points: e.food_in_inventory(),
+            interaction_target,
+            path_nodes,
+            last_slept: last_slept.or(e.last_slept),
+            golem_detected,
+        },
+        None => Seen {
+            gossips: crate::gossip::Gossips::default(),
+            last_gossip_time: 0,
+            food_points: 0,
+            interaction_target,
+            path_nodes,
+            last_slept,
+            golem_detected,
+        },
     }
 }
 /// What `TradeWithVillager.tick` hands over: stacks tossed from the first

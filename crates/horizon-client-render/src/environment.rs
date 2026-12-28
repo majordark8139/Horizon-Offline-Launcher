@@ -92,17 +92,13 @@ impl Track {
         }
         let t = ticks.rem_euclid(period);
         let (first, last) = (k[0], k[k.len() - 1]);
-        let mut segments = vec![(last.1, last.0 - period, first.1, first.0)];
-        for pair in k.windows(2) {
-            segments.push((pair[0].1, pair[0].0, pair[1].1, pair[1].0));
-        }
-        segments.push((last.1, last.0, first.1, first.0 + period));
-        let segment = segments
-            .iter()
-            .find(|s| t < s.3)
-            .copied()
-            .unwrap_or(segments[segments.len() - 1]);
-        let (from, from_t, to, to_t) = segment;
+        let (from, from_t, to, to_t) = if t < first.0 {
+            (last.1, last.0 - period, first.1, first.0)
+        } else if let Some(i) = k[1..].iter().position(|&(kt, _)| t < kt) {
+            (k[i].1, k[i].0, k[i + 1].1, k[i + 1].0)
+        } else {
+            (last.1, last.0, first.1, first.0 + period)
+        };
         if t <= from_t {
             return from;
         }
@@ -112,7 +108,12 @@ impl Track {
         let alpha = self
             .easing
             .apply((t - from_t) as f32 / (to_t - from_t) as f32);
-        std::array::from_fn(|i| from[i] + (to[i] - from[i]) * alpha)
+        [
+            from[0] + (to[0] - from[0]) * alpha,
+            from[1] + (to[1] - from[1]) * alpha,
+            from[2] + (to[2] - from[2]) * alpha,
+            from[3] + (to[3] - from[3]) * alpha,
+        ]
     }
 }
 pub struct Environment {
@@ -237,6 +238,17 @@ impl Environment {
         let b = self.base(name);
         [b[0], b[1], b[2]]
     }
+    #[inline]
+    fn scalar(&self, name: &str, ticks: i64) -> f32 {
+        match self.tracks.get(name) {
+            Some(t) if t.multiply => {
+                let b = self.base.get(name).map_or(1.0, |v| v[0]);
+                b * t.sample(ticks, self.period)[0]
+            }
+            Some(t) => t.sample(ticks, self.period)[0],
+            None => self.base.get(name).map_or(1.0, |v| v[0]),
+        }
+    }
     /// Sky state for a time of day, with the biomes' (blended) sky and fog
     /// colours as base values.
     pub fn sample(
@@ -248,20 +260,6 @@ impl Environment {
         let rgb = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
         let v = |name: &str, base: [f32; 4]| self.value(name, base, ticks);
         let three = |a: [f32; 4]| [a[0], a[1], a[2]];
-        let scalar = |name: &str| {
-            let b = self.base(name);
-            let b = if self.base.contains_key(name) {
-                b
-            } else {
-                [1.0, 0.0, 0.0, 0.0]
-            };
-            let t = self.tracks.get(name);
-            match t {
-                Some(t) if t.multiply => b[0] * t.sample(ticks, self.period)[0],
-                Some(t) => t.sample(ticks, self.period)[0],
-                None => b[0],
-            }
-        };
         let angle = |name: &str| {
             self.tracks
                 .get(name)
@@ -276,7 +274,7 @@ impl Environment {
                 "minecraft:visual/fog_color",
                 biome_fog.map_or_else(|| self.base("minecraft:visual/fog_color"), rgb),
             )),
-            sky_light_factor: scalar("minecraft:visual/sky_light_factor"),
+            sky_light_factor: self.scalar("minecraft:visual/sky_light_factor", ticks),
             sky_light_color: three(v(
                 "minecraft:visual/sky_light_color",
                 self.base("minecraft:visual/sky_light_color"),
@@ -298,7 +296,7 @@ impl Environment {
                     .copied()
                     .unwrap_or([0.0; 4]),
             ),
-            sky_light_level: scalar("minecraft:gameplay/sky_light_level") / 15.0,
+            sky_light_level: self.scalar("minecraft:gameplay/sky_light_level", ticks) / 15.0,
             fog_start: self
                 .base
                 .get("minecraft:visual/fog_start_distance")
@@ -321,6 +319,9 @@ impl Environment {
 /// WeatherAttributes: rain then thunder layers lerped by their levels
 /// (rain counts only the part not covered by thunder).
 pub fn apply_weather(sky: &mut Sky, rain: f32, thunder: f32) {
+    if rain - thunder <= 0.0 && thunder <= 0.0 {
+        return;
+    }
     let grey = |c: [f32; 3]| c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11;
     let lerp3 = |t: f32, a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
         std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
@@ -397,10 +398,20 @@ pub fn apply_weather(sky: &mut Sky, rain: f32, thunder: f32) {
 }
 
 pub fn sky_darken(environment: &Environment, day_time: i64, rain: f32, thunder: f32) -> i32 {
-    let mut sky = environment.sample(day_time, None, None);
-    apply_weather(&mut sky, rain, thunder);
+    let mut sky_light_level =
+        environment.scalar("minecraft:gameplay/sky_light_level", day_time) / 15.0;
+    let lerp = |t: f32, a: f32, b: f32| a + (b - a) * t;
+    let rain_layer = rain - thunder;
+    if rain_layer > 0.0 {
+        let target_level = lerp(0.3125, sky_light_level * 15.0, 4.0) / 15.0;
+        sky_light_level = lerp(rain_layer, sky_light_level, target_level);
+    }
+    if thunder > 0.0 {
+        let target_level = lerp(0.527_343_75, sky_light_level * 15.0, 4.0) / 15.0;
+        sky_light_level = lerp(thunder, sky_light_level, target_level);
+    }
     // Level.updateSkyBrightness: darkening from the sky light level.
-    (15.0 - 15.0 * sky.sky_light_level).round() as i32
+    (15.0 - 15.0 * sky_light_level).round() as i32
 }
 
 #[cfg(test)]

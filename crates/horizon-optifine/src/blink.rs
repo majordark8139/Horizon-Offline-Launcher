@@ -9,7 +9,7 @@
 //!
 //! Written from ETF's README ("Blinking textures"); no mod's source was read.
 
-use std::collections::HashMap;
+use horizon_core::fast_hash::FxHashMap;
 use std::fs;
 use std::path::Path;
 
@@ -23,7 +23,7 @@ pub const FREQUENCY: u32 = 150;
 /// The pack's blinking textures, by the atlas name of the texture they replace.
 #[derive(Debug, Default)]
 pub struct Blinks {
-    blinks: HashMap<String, Blink>,
+    blinks: FxHashMap<String, Blink>,
     /// The blink frames of random variants: file and atlas name, for the atlas to pack.
     files: Vec<(String, String)>,
 }
@@ -60,14 +60,14 @@ impl Blinks {
             let Some(stem) = file.strip_suffix(".png") else {
                 continue;
             };
-            if !root.join(format!("{stem}_blink.png")).is_file() {
+            let shut_path = format!("{stem}_blink.png");
+            if !root.join(&shut_path).is_file() {
                 continue;
             }
             let frame = |path: &str| format!("{name}{}", &path[stem.len()..]);
             let blink = Blink::read(root, stem, frame);
             if !file.contains("/textures/") {
-                out.files
-                    .push((format!("{stem}_blink.png"), blink.shut.clone()));
+                out.files.push((shut_path, blink.shut.clone()));
                 if let Some(half) = &blink.half {
                     out.files.push((format!("{stem}_blink2.png"), half.clone()));
                 }
@@ -77,16 +77,19 @@ impl Blinks {
         out
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.blinks.is_empty()
     }
 
+    #[inline]
     pub fn get(&self, texture: &str) -> Option<&Blink> {
         self.blinks.get(texture)
     }
 
     /// The frames of random variants' blinks: file and atlas name, for the entity atlas to pack
     /// (it walks `textures/` itself).
+    #[inline]
     pub fn files(&self) -> impl Iterator<Item = (&str, &str)> {
         self.files.iter().map(|(f, n)| (f.as_str(), n.as_str()))
     }
@@ -121,6 +124,7 @@ impl Blink {
 
     /// The frame an entity shows `tick` ticks into its life: `None` with its eyes open. `phase`
     /// spreads entities' blinks apart.
+    #[inline]
     pub fn frame(&self, tick: u32, phase: u32) -> Option<&str> {
         let t = (u64::from(tick) + u64::from(phase)) % u64::from(self.frequency);
         let t = t as u32;

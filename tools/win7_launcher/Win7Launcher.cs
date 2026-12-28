@@ -2,10 +2,107 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 public class Win7Launcher : Form
 {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private class MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+        public MEMORYSTATUSEX()
+        {
+            this.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+
+    private static ulong GetTotalRamMiB()
+    {
+        try
+        {
+            MEMORYSTATUSEX status = new MEMORYSTATUSEX();
+            if (GlobalMemoryStatusEx(status))
+            {
+                return status.ullTotalPhys / (1024UL * 1024UL);
+            }
+        }
+        catch { }
+        return 0UL;
+    }
+
+    private static void WriteFirstRunLowEndConfigs(string baseDir)
+    {
+        ulong ramMiB = GetTotalRamMiB();
+        bool lowEnd = Environment.ProcessorCount <= 4 || (ramMiB > 0UL && ramMiB <= 4608UL);
+        if (!lowEnd) return;
+
+        // Only create default files when missing so player choices are never overwritten.
+        try
+        {
+            string graphicsPath = Path.Combine(baseDir, "horizon-graphics.txt");
+            if (!File.Exists(graphicsPath))
+            {
+                string[] graphicsLines = new string[]
+                {
+                    "preset:performance",
+                    "caveCulling:true",
+                    "entityCulling:async",
+                    "particleCulling:async",
+                    "leafCulling:solid",
+                    "animatedTextures:true",
+                    "sky:true",
+                    "fog:true",
+                    "weather:true",
+                    "presentMode:immediate",
+                    "framePacing:efficient",
+                    "workers:2",
+                    "resolutionScale:75"
+                };
+                File.WriteAllLines(graphicsPath, graphicsLines);
+            }
+        }
+        catch { }
+
+        try
+        {
+            string optionsPath = Path.Combine(baseDir, "options.txt");
+            if (!File.Exists(optionsPath))
+            {
+                string[] optionLines = new string[]
+                {
+                    "renderDistance:8",
+                    "simulationDistance:6",
+                    "renderClouds:false",
+                    "particles:2",
+                    "entityShadows:false",
+                    "biomeBlendRadius:0",
+                    "mipmapLevels:0",
+                    "entityDistanceScaling:0.5",
+                    "cutoutLeaves:false",
+                    "weatherRadius:3",
+                    "vignette:false",
+                    "chunkSectionFadeInTime:0.0",
+                    "enableVsync:false",
+                    "maxFps:120"
+                };
+                File.WriteAllLines(optionsPath, optionLines);
+            }
+        }
+        catch { }
+    }
     private TextBox txtUsername;
     private RadioButton rbOpenGL;
     private RadioButton rbVulkan;
@@ -340,6 +437,8 @@ public class Win7Launcher : Form
         if (rbOpenGL.Checked)
         {
             psi.EnvironmentVariables["WGPU_BACKEND"] = "gl";
+            // Keep GL commands on the render thread to avoid cross-thread wglMakeCurrent stalls on Win7 drivers.
+            psi.EnvironmentVariables["HORIZON_SUBMIT_THREAD"] = "0";
         }
         else
         {
@@ -349,8 +448,22 @@ public class Win7Launcher : Form
         psi.EnvironmentVariables["WGPU_VALIDATION"] = "0";
         psi.EnvironmentVariables["WGPU_DEBUG"] = "0";
         psi.EnvironmentVariables["WGPU_DISCARD_HAL_LABELS"] = "1";
-        psi.EnvironmentVariables["MIMALLOC_PURGE_DELAY"] = "100";
+        // Balance Win7 VirtualFree/page-fault churn (~24 frames at 120 FPS) against 4 GB RAM pressure.
+        psi.EnvironmentVariables["MIMALLOC_PURGE_DELAY"] = "200";
         psi.EnvironmentVariables["MIMALLOC_EAGER_COMMIT"] = "0";
+        // Cap worker pools on dual-core / 4-thread CPUs to avoid L3 cache and 4 GB RAM thrashing.
+        if (Environment.ProcessorCount <= 4)
+        {
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HORIZON_JOB_THREADS")))
+            {
+                psi.EnvironmentVariables["HORIZON_JOB_THREADS"] = "2";
+            }
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HORIZON_WORKER_THREADS")))
+            {
+                psi.EnvironmentVariables["HORIZON_WORKER_THREADS"] = "2";
+            }
+        }
+        WriteFirstRunLowEndConfigs(AppDomain.CurrentDomain.BaseDirectory);
         psi.EnvironmentVariables["HORIZON_OFFLINE_NAME"] = user;
         psi.EnvironmentVariables["HORIZON_TELEMETRY_URL"] = "off";
         psi.UseShellExecute = false;
@@ -362,6 +475,11 @@ public class Win7Launcher : Form
             Process p = Process.Start(psi);
             if (p != null)
             {
+                try
+                {
+                    p.PriorityClass = ProcessPriorityClass.AboveNormal;
+                }
+                catch { }
                 p.EnableRaisingEvents = true;
                 p.Exited += (s, ev) =>
                 {

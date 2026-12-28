@@ -30,6 +30,20 @@ pub const TEXTURE_URIS: [&str; 2] = [
     "http://textures.minecraft.net/texture/{textureId}",
 ];
 
+use crate::fast_hash::{FxHashMap, FxHashSet};
+
+/// Whether `url` starts with one of `valid_uris` after removing `{textureId}`.
+fn url_allowed(url: &str, valid_uris: &[&str]) -> bool {
+    valid_uris.iter().any(|u| match u.split_once("{textureId}") {
+        Some((prefix, "")) => url.starts_with(prefix),
+        Some((prefix, suffix)) if !suffix.contains("{textureId}") => {
+            url.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(suffix))
+        }
+        Some(_) => url.starts_with(&u.replace("{textureId}", "")),
+        None => url.starts_with(u),
+    })
+}
+
 /// `java.util.Base64.getDecoder().decode`.
 pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     use base64::{
@@ -47,8 +61,7 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 pub fn unpack(value: &str, signature: Signature, valid_uris: &[&str]) -> Textures {
     let empty = Textures::default();
     let Some(json) = base64_decode(value)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|b| serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&b)).ok())
     else {
         return empty;
     };
@@ -66,9 +79,7 @@ pub fn unpack(value: &str, signature: Signature, valid_uris: &[&str]) -> Texture
         let Some(url) = texture.get("url").and_then(|u| u.as_str()) else {
             return empty;
         };
-        let allowed = valid_uris
-            .iter()
-            .any(|u| url.starts_with(&u.replace("{textureId}", "")));
+        let allowed = url_allowed(url, valid_uris);
         if !allowed {
             return empty;
         }
@@ -113,11 +124,7 @@ pub fn services_profile_textures(profile: &serde_json::Value) -> Textures {
     let skin = skin_entry
         .and_then(|t| t.get("url"))
         .and_then(|u| u.as_str())
-        .filter(|url| {
-            TEXTURE_URIS
-                .iter()
-                .any(|u| url.starts_with(&u.replace("{textureId}", "")))
-        })
+        .filter(|url| url_allowed(url, &TEXTURE_URIS))
         .map(str::to_owned);
     let slim = skin_entry
         .and_then(|t| t.get("variant"))
@@ -126,11 +133,7 @@ pub fn services_profile_textures(profile: &serde_json::Value) -> Textures {
     let cape = active("capes")
         .and_then(|t| t.get("url"))
         .and_then(|u| u.as_str())
-        .filter(|url| {
-            TEXTURE_URIS
-                .iter()
-                .any(|u| url.starts_with(&u.replace("{textureId}", "")))
-        })
+        .filter(|url| url_allowed(url, &TEXTURE_URIS))
         .map(str::to_owned);
     Textures {
         skin,
@@ -233,7 +236,7 @@ pub enum Resolve {
 /// at most 256 entries kept 10 minutes after their last use, fetched on
 /// background threads.
 pub struct Resolver {
-    entries: std::collections::HashMap<NameOrId, Entry>,
+    entries: FxHashMap<NameOrId, Entry>,
     done: std::sync::mpsc::Receiver<(NameOrId, Option<ResolvedProfile>)>,
     send: std::sync::mpsc::Sender<(NameOrId, Option<ResolvedProfile>)>,
     last_sweep: std::time::Instant,
@@ -487,9 +490,9 @@ fn prepare_head(profile: &serde_json::Value) -> HeadProfile {
 
 #[derive(Default)]
 struct HeadProfiles {
-    entries: std::collections::HashMap<serde_json::Value, std::sync::Arc<HeadProfile>>,
-    nbt: std::collections::HashMap<horizon_world::nbt::Tag, std::sync::Arc<serde_json::Value>>,
-    resolved: [std::collections::HashMap<String, std::sync::Arc<HeadProfile>>; 2],
+    entries: FxHashMap<serde_json::Value, std::sync::Arc<HeadProfile>>,
+    nbt: FxHashMap<horizon_world::nbt::Tag, std::sync::Arc<serde_json::Value>>,
+    resolved: [FxHashMap<String, std::sync::Arc<HeadProfile>>; 2],
 }
 
 impl HeadProfiles {
@@ -622,11 +625,11 @@ fn valid_texture_id(namespace: &str, path: &str) -> bool {
     let segment = |s: &str| !s.is_empty() && s != "." && s != "..";
     !namespace.is_empty()
         && namespace
-            .chars()
-            .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-' | '.'))
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.'))
         && path
-            .chars()
-            .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-' | '.' | '/'))
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/'))
         && segment(namespace)
         && path.split('/').all(segment)
 }
@@ -650,13 +653,19 @@ fn resample_64(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `MinecraftProfileTexture.getHash`: the base name of the URL's path.
-pub fn texture_hash(url: &str) -> Option<String> {
+/// Zero-alloc core of [`texture_hash`].
+#[inline]
+fn texture_hash_str(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
     let path = &rest[rest.find('/').unwrap_or(rest.len())..];
     let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
     let name = &path[path.rfind(['/', '\\']).map_or(0, |i| i + 1)..];
-    Some(name[..name.rfind('.').unwrap_or(name.len())].to_owned())
+    Some(&name[..name.rfind('.').unwrap_or(name.len())])
+}
+
+/// `MinecraftProfileTexture.getHash`: the base name of the URL's path.
+pub fn texture_hash(url: &str) -> Option<String> {
+    texture_hash_str(url).map(str::to_owned)
 }
 
 /// `SkinManager.TextureCache.registerTexture`: the texture id of a skin,
@@ -669,11 +678,26 @@ pub fn cape_location(hash: &str) -> String {
     location("capes/", hash)
 }
 fn location(prefix: &str, hash: &str) -> String {
-    let units: Vec<u8> = hash.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let digest = sha1(&units);
-    let mut out = String::from(prefix);
+    let digest = if hash.len() <= 128 {
+        let mut buf = [0u8; 256];
+        let mut n = 0;
+        for u in hash.encode_utf16() {
+            let [lo, hi] = u.to_le_bytes();
+            buf[n] = lo;
+            buf[n + 1] = hi;
+            n += 2;
+        }
+        sha1(&buf[..n])
+    } else {
+        let units: Vec<u8> = hash.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        sha1(&units)
+    };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(prefix.len() + 40);
+    out.push_str(prefix);
     for b in digest {
-        out.push_str(&format!("{b:02x}"));
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
 }
@@ -684,8 +708,8 @@ pub fn cape(textures: &Textures) -> Option<String> {
     textures
         .cape
         .as_deref()
-        .and_then(texture_hash)
-        .map(|hash| cape_location(&hash))
+        .and_then(texture_hash_str)
+        .map(cape_location)
 }
 
 /// A cape in a 64x64 skin slot: the 64x32 picture (or the older 22x17,
@@ -793,9 +817,9 @@ pub fn lookup(
         let Some(url) = url else { continue };
         // registerTexture computes the hash first: a bad URL, even a cape's,
         // fails the whole lookup.
-        let hash = texture_hash(url)?;
+        let hash = texture_hash_str(url)?;
         if kind == Kind::Skin {
-            skin = Some(skin_location(&hash));
+            skin = Some(skin_location(hash));
         }
         match download(kind, url) {
             // `SkinManager.registerTextures` joins the skin, cape and elytra
@@ -879,26 +903,26 @@ pub fn process_legacy_skin(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u
 /// be fetched fails, and the player keeps their default skin.
 pub struct Downloader {
     root: std::path::PathBuf,
-    states: std::collections::HashMap<(Kind, String), Download>,
+    states: [FxHashMap<String, Download>; 3],
     done: std::sync::mpsc::Receiver<((Kind, String), Option<Vec<u8>>)>,
     send: std::sync::mpsc::Sender<((Kind, String), Option<Vec<u8>>)>,
     ready: Vec<(String, Vec<u8>)>,
     /// Locations already in `ready`, so `again` does not double-queue.
-    queued: std::collections::HashSet<String>,
+    queued: FxHashSet<String>,
     /// Decoded skin images by location, kept so a skin evicted from the
     /// atlas uploads again (`again`); the disk cache backs anything dropped.
-    images: std::collections::HashMap<String, Vec<u8>>,
+    images: FxHashMap<String, Vec<u8>>,
     image_order: std::collections::VecDeque<String>,
     /// Skins and capes drawn from the atlas since `take_drawn`.
     drawn: std::collections::HashSet<String>,
     /// The resource packs' root, where a profile's `texture` patch is read.
     resource_root: std::path::PathBuf,
     /// How each `patch/` texture of the resource packs loaded, by location.
-    resources: std::collections::HashMap<String, Download>,
+    resources: FxHashMap<String, Download>,
     /// When each failed texture download was last tried, so it can be retried:
     /// a transient network error must not pin a player to the default skin for
     /// the rest of the session.
-    failed: std::collections::HashMap<(Kind, String), std::time::Instant>,
+    failed: [FxHashMap<String, std::time::Instant>; 3],
     /// How long a failed texture download waits before it is tried again.
     retry_after: std::time::Duration,
 }
@@ -976,45 +1000,47 @@ impl Downloader {
     /// How the download of `url` stands, starting it the first time. A
     /// failure is permanent for `retry_after`, then tried again.
     pub fn state(&mut self, kind: Kind, url: &str) -> Download {
-        while let Ok((key, image)) = self.done.try_recv() {
+        while let Ok(((done_kind, done_hash), image)) = self.done.try_recv() {
+            let bucket = done_kind as usize;
             let state = match image {
                 Some(rgba) => {
-                    match key.0 {
-                        Kind::Skin => self.queue(skin_location(&key.1), rgba),
-                        Kind::Cape => self.queue(cape_location(&key.1), rgba),
+                    match done_kind {
+                        Kind::Skin => self.queue(skin_location(&done_hash), rgba),
+                        Kind::Cape => self.queue(cape_location(&done_hash), rgba),
                         Kind::Elytra => {}
                     }
-                    self.failed.remove(&key);
+                    self.failed[bucket].remove(&done_hash);
                     Download::Ready
                 }
                 None => {
-                    self.failed.insert(key.clone(), std::time::Instant::now());
+                    self.failed[bucket].insert(done_hash.clone(), std::time::Instant::now());
                     Download::Failed
                 }
             };
-            self.states.insert(key, state);
+            self.states[bucket].insert(done_hash, state);
         }
-        let Some(hash) = texture_hash(url) else {
+        let Some(hash) = texture_hash_str(url) else {
             return Download::Failed;
         };
-        let key = (kind, hash);
-        if let Some(state) = self.states.get(&key).copied() {
-            let due = self
-                .failed
-                .get(&key)
-                .is_none_or(|at| at.elapsed() >= self.retry_after);
-            if state != Download::Failed || !due {
+        let bucket = kind as usize;
+        if let Some(state) = self.states[bucket].get(hash).copied() {
+            let due = state == Download::Failed
+                && self.failed[bucket]
+                    .get(hash)
+                    .is_none_or(|at| at.elapsed() >= self.retry_after);
+            if !due {
                 return state;
             }
-            self.states.remove(&key);
-            self.failed.remove(&key);
+            self.states[bucket].remove(hash);
+            self.failed[bucket].remove(hash);
         }
-        self.states.insert(key.clone(), Download::Pending);
-        let digest: String = skin_location(&key.1)["skins/".len()..].to_owned();
+        let hash_owned = hash.to_owned();
+        self.states[bucket].insert(hash_owned.clone(), Download::Pending);
+        let digest: String = skin_location(&hash_owned)["skins/".len()..].to_owned();
         let (url, send, root) = (url.to_owned(), self.send.clone(), self.root.clone());
         std::thread::spawn(move || {
             let image = Self::load_texture(&root, kind, &digest, &url, http_get);
-            let _ = send.send((key, image));
+            let _ = send.send(((kind, hash_owned), image));
         });
         Download::Pending
     }
@@ -1161,11 +1187,20 @@ impl SkinSlots {
     /// (`Downloader::take_drawn`) become the most recently drawn, and keep
     /// their slots through this frame's `place`s.
     pub fn next_frame(&mut self, drawn: std::collections::HashSet<String>) {
-        let (recent, old): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slots)
-            .into_iter()
-            .partition(|(l, _)| drawn.contains(l));
-        self.slots = old;
-        self.slots.extend(recent);
+        if !drawn.is_empty() && !self.slots.is_empty() {
+            let len = self.slots.len();
+            let mut ordered = Vec::with_capacity(len);
+            let mut recent = Vec::new();
+            for entry in self.slots.drain(..) {
+                if drawn.contains(&entry.0) {
+                    recent.push(entry);
+                } else {
+                    ordered.push(entry);
+                }
+            }
+            ordered.extend(recent);
+            self.slots = ordered;
+        }
         self.kept = drawn;
     }
     /// A slot for `location`: its own, a free one, else the least recently

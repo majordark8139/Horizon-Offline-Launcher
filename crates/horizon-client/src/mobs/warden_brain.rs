@@ -755,7 +755,6 @@ impl B {
                 mm.is_sniffing.set(());
                 // UniformInt.of(100, 200).sample(level.getRandom())
                 let cooldown = 100 + cx.lr.next_int_bound(101).unwrap_or(0);
-                let mm = mem(m);
                 mm.sniff_cooldown.set_ttl((), i64::from(cooldown));
                 mm.walk_target.clear();
                 warden::set_pose(m, Pose::Sniffing);
@@ -772,7 +771,13 @@ impl B {
                     let r = g.random.next_float();
                     k.2 = -horizon_core::jmath::pow(f64::from(r), f64::from(1.0_f32 / k.1 as f32));
                 }
-                g.kids.sort_by(|a, b| a.2.total_cmp(&b.2));
+                if g.kids.len() == 2 {
+                    if g.kids[0].2.total_cmp(&g.kids[1].2).is_gt() {
+                        g.kids.swap(0, 1);
+                    }
+                } else if g.kids.len() > 2 {
+                    g.kids.sort_by(|a, b| a.2.total_cmp(&b.2));
+                }
                 for k in &mut g.kids {
                     if !k.0.running() && k.0.try_start(m, cx) {
                         break;
@@ -846,7 +851,6 @@ impl B {
                     return false;
                 };
                 t.begin(cx.lr, cx.now);
-                let mm = mem(m);
                 mm.roar_sound_delay.set_ttl((), ROAR_SOUND_DELAY);
                 mm.walk_target.clear();
                 // BehaviorUtils.lookAtEntity
@@ -863,10 +867,11 @@ impl B {
                 let Some(target) = mem(m).attack_target.value() else {
                     return false;
                 };
-                let alive = cx.w.target_info(target).is_some_and(|t| t.alive);
                 let can = warden::can_target(cx.w, target);
-                let angry = warden::anger_level(m).is_angry();
-                if can && alive && angry {
+                if can
+                    && warden::anger_level(m).is_angry()
+                    && cx.w.target_info(target).is_some_and(|t| t.alive)
+                {
                     return true;
                 }
                 // WardenAi.onTargetInvalid
@@ -882,15 +887,20 @@ impl B {
                 if mm.look_target.present() || !mm.visible_mobs.present() {
                     return false;
                 }
-                let target = mm.attack_target.value();
+                let Some(target) = mm.attack_target.value() else {
+                    return false;
+                };
                 let max = (FOLLOW_RANGE as f32 * FOLLOW_RANGE as f32) as f64;
                 let w = cx.w;
-                let found = find_closest(m, w, |m, who| {
-                    Some(who) == target
-                        && w.target_info(who)
-                            .is_some_and(|t| m.distance_sqr(t.position) <= max)
-                });
-                let Some(found) = found else { return false };
+                if !w
+                    .target_info(target)
+                    .is_some_and(|t| m.distance_sqr(t.position) <= max)
+                {
+                    return false;
+                }
+                let Some(found) = find_closest(m, w, |_, who| who == target) else {
+                    return false;
+                };
                 mem(m).look_target.set(Tracker::Entity(found, true));
                 true
             }),
@@ -898,11 +908,12 @@ impl B {
                 let Some(target) = mem(m).attack_target.value() else {
                     return false;
                 };
+                let has_visible = mm.visible_mobs.present();
                 let w = cx.w;
-                let in_reach = mem(m).visible_mobs.present()
-                    && visible_contains(m, w, target)
+                let in_reach = has_visible
                     && w.target_info(target)
-                        .is_some_and(|t| m.within_melee_range(w, &t));
+                        .is_some_and(|t| m.within_melee_range(w, &t))
+                    && visible_contains(m, w, target);
                 let mm = mem(m);
                 if in_reach {
                     mm.walk_target.clear();
@@ -983,15 +994,18 @@ impl B {
                 }
             }
             B::LookAtTargetSink(t) => {
-                let target = mem(m).look_target.value();
-                let visible = match target {
-                    Some(tr) => tracker_visible(m, cx.w, tr),
-                    None => false,
-                };
-                if now > t.end || !visible {
+                if now > t.end {
                     self.do_stop(m, cx);
-                } else if let Some(at) = target.and_then(|tr| tr.position(cx.w)) {
-                    m.look_at(at);
+                    return;
+                }
+                if let Some(tr) = mem(m).look_target.value()
+                    && tracker_visible(m, cx.w, tr)
+                {
+                    if let Some(at) = tr.position(cx.w) {
+                        m.look_at(at);
+                    }
+                } else {
+                    self.do_stop(m, cx);
                 }
             }
             B::MoveToTargetSink {
@@ -1001,26 +1015,30 @@ impl B {
                 speed,
                 ..
             } => {
-                let still = path.is_some()
+                let walk = if now <= t.end
+                    && path.is_some()
                     && last_target.is_some()
-                    && mem(m).walk_target.value().is_some_and(|walk| {
-                        !m.ai.nav.is_done()
-                            && !reached(m, cx.w, &walk)
-                            && !matches!(walk.target, Tracker::Entity(Who::Player, _)
-                                if cx.w.player.as_ref().is_some_and(|p| p.spectator))
-                    });
-                if now > t.end || !still {
+                    && !m.ai.nav.is_done()
+                {
+                    mem(m).walk_target.value().filter(|walk| {
+                        !matches!(walk.target, Tracker::Entity(Who::Player, _)
+                            if cx.w.player.as_ref().is_some_and(|p| p.spectator))
+                            && !reached(m, cx.w, walk)
+                    })
+                } else {
+                    None
+                };
+                let Some(walk) = walk else {
                     self.do_stop(m, cx);
                     return;
-                }
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                };
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if m.ai.nav.path.is_some()
                     && let Some(last) = *last_target
-                    && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
                     && dist_sqr(now_target, last) > 4
                     && compute_path(m, cx.w, cx.now, &walk, path, speed, cant_reach)
@@ -1052,12 +1070,16 @@ impl B {
                 }
             }
             B::RunOne(g) => {
+                let mut any_running = false;
                 for k in &mut g.kids {
                     if k.0.running() {
                         k.0.tick_or_stop(m, cx);
+                        if k.0.running() {
+                            any_running = true;
+                        }
                     }
                 }
-                if !g.kids.iter().any(|k| k.0.running()) {
+                if !any_running {
                     self.do_stop(m, cx);
                 }
             }
@@ -1097,9 +1119,9 @@ impl B {
                 t, cooldown, path, ..
             } => {
                 t.running = false;
-                if let Some(walk) = mem(m).walk_target.value()
+                if m.ai.nav.stuck
+                    && let Some(walk) = mem(m).walk_target.value()
                     && !reached(m, cx.w, &walk)
-                    && m.ai.nav.stuck
                 {
                     *cooldown = cx.lr.next_int_bound(40).unwrap_or(0);
                 }
@@ -1132,9 +1154,13 @@ impl B {
                 if warden::pose(m) == Pose::Sniffing {
                     warden::set_pose(m, Pose::Standing);
                 }
-                mem(m).is_sniffing.clear();
+                let entity = {
+                    let mm = mem(m);
+                    mm.is_sniffing.clear();
+                    mm.nearest_attackable.value()
+                };
                 let w = cx.w;
-                if let Some(entity) = mem(m).nearest_attackable.value()
+                if let Some(entity) = entity
                     && warden::can_target(w, entity)
                     && let Some(info) = w.target_info(entity)
                 {
@@ -1175,6 +1201,7 @@ impl B {
 }
 
 /// `OneShot.tryStart`: running when the trigger fires.
+#[inline]
 fn one(running: &mut bool, f: impl FnOnce() -> bool) -> bool {
     if f() {
         *running = true;
@@ -1184,10 +1211,12 @@ fn one(running: &mut bool, f: impl FnOnce() -> bool) -> bool {
     }
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
+#[inline]
 fn swim_condition(m: &Mob) -> bool {
     m.fluids.water > m.fluid_jump_threshold() || m.fluids.in_lava
 }
 /// The `Cx` the mob library's attacks take.
+#[inline]
 pub(super) fn cx<'a, 'w>(
     w: &'a MobWorld<'w>,
     lr: &'a mut LegacyRandom,

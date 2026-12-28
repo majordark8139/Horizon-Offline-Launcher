@@ -12,11 +12,8 @@ use crate::{
     scoreboard::{Comp, NumberFormat, Objective, RenderType, Scoreboard, comp_text},
     text::Text,
 };
-use std::{
-    borrow::Cow,
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-};
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
+use std::{borrow::Cow, cmp::Ordering};
 
 /// `GameType.SPECTATOR` id.
 pub const SPECTATOR: i32 = 3;
@@ -58,6 +55,7 @@ impl TabPlayer {
 }
 
 /// `DefaultPlayerSkin.get(UUID)`: the default skin by `UUID.hashCode`.
+#[inline]
 pub fn default_skin(uuid: u128) -> &'static str {
     const SKINS: [&str; 18] = [
         "entity/player/slim/alex",
@@ -132,6 +130,7 @@ pub fn face(
 /// only calls it inside `if (!isHidden)`, so F1 takes the list away whatever
 /// else holds it up. A single-player world shows it only with another listed
 /// player or a `list` objective.
+#[inline]
 pub fn visible(
     hud_shown: bool,
     key_down: bool,
@@ -143,6 +142,7 @@ pub fn visible(
 }
 
 /// `Options.getBackgroundColor(553648127)`: the row background.
+#[inline]
 pub fn row_background(background_for_chat_only: bool, text_background_opacity: f64) -> u32 {
     if background_for_chat_only {
         0x20FF_FFFF
@@ -283,6 +283,7 @@ pub fn name_for_display(p: &TabPlayer, board: &Scoreboard) -> Text {
 }
 
 /// `PlayerTabOverlay.extractPingIcon`'s sprite.
+#[inline]
 pub fn ping_sprite(latency: i32) -> &'static str {
     match latency {
         i32::MIN..=-1 => "icon/ping_unknown",
@@ -303,6 +304,7 @@ struct HealthState {
     blink_until_tick: i64,
 }
 impl HealthState {
+    #[inline]
     fn new(value: i32) -> Self {
         Self {
             last_value: value,
@@ -311,6 +313,7 @@ impl HealthState {
             blink_until_tick: 0,
         }
     }
+    #[inline]
     fn update(&mut self, value: i32, tick: i64) {
         if value != self.last_value {
             let duration = if value < self.last_value { 20 } else { 10 };
@@ -322,6 +325,7 @@ impl HealthState {
             self.displayed_value = value;
         }
     }
+    #[inline]
     fn is_blinking(&self, tick: i64) -> bool {
         self.blink_until_tick > tick && (self.blink_until_tick - tick) % 6 >= 3
     }
@@ -354,7 +358,7 @@ pub struct TabList {
     pub header: Option<Text>,
     pub footer: Option<Text>,
     visible: bool,
-    health: HashMap<u128, HealthState>,
+    health: FxHashMap<u128, HealthState>,
     cache: Option<LayoutCache>,
     order: Option<(Vec<TabPlayer>, Scoreboard, Vec<u128>)>,
 }
@@ -423,11 +427,6 @@ impl TabList {
     pub fn layout(&mut self, i: &TabInputs, font: &Font) -> Vec<GuiDraw> {
         let language = crate::lang::current();
         let dimensions = (i.screen_width, i.online_mode, i.background, font.epoch());
-        let flags: Vec<_> = i
-            .players
-            .iter()
-            .map(|p| ((i.upside_down)(p.uuid), (i.horizon)(p.uuid)))
-            .collect();
         let valid = self.cache.as_ref().is_some_and(|c| {
             c.players == i.players
                 && c.board == *i.board
@@ -435,14 +434,23 @@ impl TabList {
                 && c.header == self.header
                 && c.footer == self.footer
                 && c.dimensions == dimensions
-                && c.flags == flags
                 && match (&c.language, &language) {
                     (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
                     (None, None) => true,
                     _ => false,
                 }
+                && c.flags.len() == i.players.len()
+                && c.flags
+                    .iter()
+                    .zip(i.players)
+                    .all(|(&(ud, hz), p)| ud == (i.upside_down)(p.uuid) && hz == (i.horizon)(p.uuid))
         });
         if !valid {
+            let flags: Vec<_> = i
+                .players
+                .iter()
+                .map(|p| ((i.upside_down)(p.uuid), (i.horizon)(p.uuid)))
+                .collect();
             let mut hearts = Vec::new();
             let draws = self.build_layout(i, font, &mut hearts);
             self.cache = Some(LayoutCache {
@@ -478,7 +486,7 @@ impl TabList {
     ) -> Vec<GuiDraw> {
         let width = |t: &Text| font.width_text(t) as i32;
         let ids = self.displayed_ids(i.players, i.board);
-        let by_id: HashMap<_, _> = i.players.iter().map(|p| (p.uuid, p)).collect();
+        let by_id: FxHashMap<_, _> = i.players.iter().map(|p| (p.uuid, p)).collect();
         let players: Vec<_> = ids.iter().map(|id| by_id[id]).collect();
         let spacer = font.width(" ") as i32;
         let mut max_name = 0;
@@ -522,7 +530,7 @@ impl TabList {
             entries.push(entry);
         }
         if !self.health.is_empty() {
-            let displayed: HashSet<_> = players.iter().map(|p| p.uuid).collect();
+            let displayed: FxHashSet<_> = players.iter().map(|p| p.uuid).collect();
             self.health.retain(|id, _| displayed.contains(id));
         }
         let slots = players.len() as i32;

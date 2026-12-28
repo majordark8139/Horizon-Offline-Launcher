@@ -40,9 +40,13 @@ impl Tracker {
     /// fight) forget them all. Vanilla also forgets them once the mob is
     /// dead, after `die` has read them; Horizon's `die` runs after the tick,
     /// so a dead mob's hits stay for it.
+    #[inline]
     pub fn recheck(&mut self, alive: bool, tick: u32) {
+        if !self.taking_damage || !alive {
+            return;
+        }
         let reset = if self.in_combat { 300 } else { 100 };
-        if alive && self.taking_damage && tick.wrapping_sub(self.last_damage_time) > reset {
+        if tick.wrapping_sub(self.last_damage_time) > reset {
             self.taking_damage = false;
             self.in_combat = false;
             self.entries.clear();

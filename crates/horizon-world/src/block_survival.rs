@@ -14,6 +14,26 @@ use std::{
     io,
     sync::Arc,
 };
+
+/// Compact O(1) membership bitset over `BlockStateId` (replaces B-tree sets).
+struct StateSet(Box<[u64]>);
+impl StateSet {
+    fn from_len(len: usize, mut pred: impl FnMut(BlockStateId) -> bool) -> Self {
+        let mut words = vec![0u64; len.div_ceil(64)].into_boxed_slice();
+        for i in 0..len {
+            if pred(BlockStateId(i as u32)) {
+                words[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        Self(words)
+    }
+    #[inline]
+    fn contains(&self, id: &BlockStateId) -> bool {
+        let i = id.0 as usize;
+        let w = i >> 6;
+        w < self.0.len() && (self.0[w] >> (i & 63)) & 1 != 0
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SurvivalRule {
     Fire,
@@ -164,36 +184,36 @@ pub struct BlockSurvivalRegistry<'r> {
     solid: BoundBlockProperty,
     liquid: BoundBlockProperty,
     solid_render: BoundBlockProperty,
-    flammable: BTreeSet<BlockStateId>,
-    fence_gates: BTreeSet<BlockStateId>,
-    cactus_support: BTreeSet<BlockStateId>,
-    mushroom_light_override: BTreeSet<BlockStateId>,
+    flammable: StateSet,
+    fence_gates: StateSet,
+    cactus_support: StateSet,
+    mushroom_light_override: StateSet,
     rules: Vec<Option<Rule>>,
-    unstable_bottom_center: BTreeSet<BlockStateId>,
-    supports_bamboo: BTreeSet<BlockStateId>,
-    bound_tags: Vec<BTreeSet<BlockStateId>>,
-    cactus_flower: BTreeSet<BlockStateId>,
-    no_seagrass: BTreeSet<BlockStateId>,
-    vegetation: BTreeSet<BlockStateId>,
-    dripleaf: BTreeSet<BlockStateId>,
-    maintains_farmland: BTreeSet<BlockStateId>,
-    cocoa: BTreeSet<BlockStateId>,
-    crops: BTreeSet<BlockStateId>,
-    no_snow: BTreeSet<BlockStateId>,
-    snow_override: BTreeSet<BlockStateId>,
-    mangrove: BTreeSet<BlockStateId>,
-    hanging_mangrove: BTreeSet<BlockStateId>,
-    no_kelp: BTreeSet<BlockStateId>,
-    chorus_plant: BTreeSet<BlockStateId>,
-    chorus_flower: BTreeSet<BlockStateId>,
-    lily_pad: BTreeSet<BlockStateId>,
-    frogspawn: BTreeSet<BlockStateId>,
-    small_dripleaf: BTreeSet<BlockStateId>,
-    sugar_cane: BTreeSet<BlockStateId>,
-    sugar_cane_adjacent: BTreeSet<BlockStateId>,
+    unstable_bottom_center: StateSet,
+    supports_bamboo: StateSet,
+    bound_tags: Vec<StateSet>,
+    cactus_flower: StateSet,
+    no_seagrass: StateSet,
+    vegetation: StateSet,
+    dripleaf: StateSet,
+    maintains_farmland: StateSet,
+    cocoa: StateSet,
+    crops: StateSet,
+    no_snow: StateSet,
+    snow_override: StateSet,
+    mangrove: StateSet,
+    hanging_mangrove: StateSet,
+    no_kelp: StateSet,
+    chorus_plant: StateSet,
+    chorus_flower: StateSet,
+    lily_pad: StateSet,
+    frogspawn: StateSet,
+    small_dripleaf: StateSet,
+    sugar_cane: StateSet,
+    sugar_cane_adjacent: StateSet,
     fluid_tags: [u8; 5],
-    bubble_up: BTreeSet<BlockStateId>,
-    bubble_down: BTreeSet<BlockStateId>,
+    bubble_up: StateSet,
+    bubble_down: StateSet,
 }
 impl<'r> BlockSurvivalRegistry<'r> {
     pub fn new(
@@ -428,7 +448,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 SurvivalRule::SupportsBamboo => Rule::SupportsBamboo,
             }));
         }
-        let tag_states = |name: &str| -> io::Result<BTreeSet<BlockStateId>> {
+        let tag_states = |name: &str| -> io::Result<StateSet> {
             let names = tags
                 .get(name)
                 .into_iter()
@@ -439,10 +459,9 @@ impl<'r> BlockSurvivalRegistry<'r> {
                     return Err(invalid("unknown survival tag member"));
                 }
             }
-            Ok((0..registry.len())
-                .map(|i| BlockStateId(i as u32))
-                .filter(|id| names.contains(&registry.state(*id).unwrap().name))
-                .collect())
+            Ok(StateSet::from_len(registry.len(), |id| {
+                names.contains(&registry.state(id).unwrap().name)
+            }))
         };
         let fluid_tag = |name: &str| -> io::Result<u8> {
             fluid_tags
@@ -463,28 +482,22 @@ impl<'r> BlockSurvivalRegistry<'r> {
             solid: properties.bind(BlockProperty::Solid),
             liquid: properties.bind(BlockProperty::Liquid),
             solid_render: properties.bind(BlockProperty::SolidRender),
-            flammable: (0..registry.len())
-                .map(|i| BlockStateId(i as u32))
-                .filter(|id| {
-                    let state = registry.state(*id).unwrap();
-                    definitions
-                        .ignition_odds
-                        .get(&state.name)
-                        .is_some_and(|value| *value > 0)
-                        && state
-                            .properties
-                            .get("waterlogged")
-                            .is_none_or(|value| value != "true")
-                })
-                .collect(),
-            fence_gates: (0..registry.len())
-                .map(|i| BlockStateId(i as u32))
-                .filter(|id| {
-                    definitions
-                        .fence_gates
-                        .contains(&registry.state(*id).unwrap().name)
-                })
-                .collect(),
+            flammable: StateSet::from_len(registry.len(), |id| {
+                let state = registry.state(id).unwrap();
+                definitions
+                    .ignition_odds
+                    .get(&state.name)
+                    .is_some_and(|value| *value > 0)
+                    && state
+                        .properties
+                        .get("waterlogged")
+                        .is_none_or(|value| value != "true")
+            }),
+            fence_gates: StateSet::from_len(registry.len(), |id| {
+                definitions
+                    .fence_gates
+                    .contains(&registry.state(id).unwrap().name)
+            }),
             cactus_support: tag_states("minecraft:supports_cactus")?,
             mushroom_light_override: tag_states("minecraft:overrides_mushroom_light_requirement")?,
             rules,
@@ -556,6 +569,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
             .is_face_sturdy(world, state, position, face, kind)
             .map_err(SurvivalError::Support)
     }
+    #[inline]
     fn is_air(&self, state: BlockStateId) -> bool {
         matches!(
             self.registry.state(state).unwrap().name.as_str(),
@@ -606,9 +620,11 @@ impl<'r> BlockSurvivalRegistry<'r> {
             .is_supporting(&shape, face)
             .map_err(|error| SurvivalError::Registry(invalid(error.to_string())))
     }
+    #[inline]
     fn is_named(&self, state: BlockStateId, name: &str) -> bool {
         self.registry.state(state).unwrap().name == name
     }
+    #[inline]
     fn same_block(&self, first: BlockStateId, second: BlockStateId) -> bool {
         self.registry.state(first).unwrap().name == self.registry.state(second).unwrap().name
     }
@@ -634,6 +650,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 .get("half")
                 .is_some_and(|v| v == "lower")
     }
+    #[inline]
     fn fluid_matches(&self, tag: usize, fluid: FluidState) -> bool {
         self.fluid_tags[tag] & fluid.kind().mask() != 0
     }
@@ -744,11 +761,6 @@ impl<'r> BlockSurvivalRegistry<'r> {
                     let at = relative(position, direction);
                     let neighbor = self.read(world, at)?;
                     let mut valid = self.can_attach(world, neighbor, at, direction)?;
-                    if !valid {
-                        let neighbor = self.read(world, above)?;
-                        valid = self.same_block(neighbor, state)
-                            && self.face_property(neighbor, direction);
-                    }
                     if !valid {
                         let neighbor = match cached_above {
                             Some(neighbor) => neighbor,
@@ -1017,19 +1029,28 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 let below = relative(position, Direction::Down);
                 let neighbor = self.read(world, below)?;
                 let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
-                let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
-                Ok(
-                    (self.fluid_matches(1, fluid_below) || self.lily_pad.contains(&neighbor))
-                        && fluid_here.kind() == FluidKind::Empty,
-                )
+                if !self.fluid_matches(1, fluid_below) && !self.lily_pad.contains(&neighbor) {
+                    return Ok(false);
+                }
+                Ok(world
+                    .fluid_state(position)
+                    .map_err(SurvivalError::World)?
+                    .kind()
+                    == FluidKind::Empty)
             }
             Rule::Frogspawn => {
                 let below = relative(position, Direction::Down);
                 let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
-                let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
-                Ok((self.fluid_matches(2, fluid_below)
-                    || self.frogspawn.contains(&self.read(world, below)?))
-                    && fluid_here.kind() == FluidKind::Empty)
+                if !self.fluid_matches(2, fluid_below)
+                    && !self.frogspawn.contains(&self.read(world, below)?)
+                {
+                    return Ok(false);
+                }
+                Ok(world
+                    .fluid_state(position)
+                    .map_err(SurvivalError::World)?
+                    .kind()
+                    == FluidKind::Empty)
             }
             Rule::SporeBlossom => Ok(self.support(
                 world,
@@ -1061,13 +1082,13 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 }
                 let fluid = world.fluid_state(position).map_err(SurvivalError::World)?;
                 let neighbor = self.read(world, below)?;
-                Ok(self
-                    .support
-                    .is_face_sturdy(world, neighbor, below, Direction::Up, SupportType::Full)
-                    .map_err(SurvivalError::Support)?
-                    && !self.no_seagrass.contains(&neighbor)
+                Ok(!self.no_seagrass.contains(&neighbor)
                     && self.fluid_matches(0, fluid)
-                    && fluid.is_full())
+                    && fluid.is_full()
+                    && self
+                        .support
+                        .is_face_sturdy(world, neighbor, below, Direction::Up, SupportType::Full)
+                        .map_err(SurvivalError::Support)?)
             }
             Rule::BigDripleaf => {
                 let below = self.read(world, relative(position, Direction::Down))?;
@@ -1090,8 +1111,8 @@ impl<'r> BlockSurvivalRegistry<'r> {
             }
             Rule::Farmland => {
                 let above = relative(position, Direction::Up);
-                Ok(!self.solid.contains(self.read(world, above)?)
-                    || self.maintains_farmland.contains(&self.read(world, above)?))
+                let neighbor = self.read(world, above)?;
+                Ok(!self.solid.contains(neighbor) || self.maintains_farmland.contains(&neighbor))
             }
             Rule::Cocoa(direction) => Ok(self
                 .cocoa
@@ -1130,7 +1151,6 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 .contains(&self.read(world, relative(position, Direction::Down))?)),
             Rule::CactusFlower => {
                 let below = relative(position, Direction::Down);
-                self.read(world, below)?;
                 let neighbor = self.read(world, below)?;
                 Ok(self.cactus_flower.contains(&neighbor)
                     || self
@@ -1203,11 +1223,13 @@ impl<'r> BlockSurvivalRegistry<'r> {
         }
     }
 }
+#[inline]
 fn relative(position: [i32; 3], direction: Direction) -> [i32; 3] {
     let normal = direction.normal();
     std::array::from_fn(|i| position[i].wrapping_add(normal[i]))
 }
 
+#[inline]
 fn direction_name(direction: Direction) -> &'static str {
     match direction {
         Direction::Down => "down",

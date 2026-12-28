@@ -99,10 +99,12 @@ impl Category {
             .find(|c| c.name() == name)
             .unwrap_or(Self::Misc)
     }
+    #[inline]
     fn index(self) -> usize {
         self as usize
     }
     /// `getMaxInstancesPerChunk`.
+    #[inline]
     pub fn max(self) -> i32 {
         match self {
             Self::Monster => 70,
@@ -113,12 +115,15 @@ impl Category {
             Self::Misc => -1,
         }
     }
+    #[inline]
     pub fn friendly(self) -> bool {
         self != Self::Monster
     }
+    #[inline]
     pub fn persistent(self) -> bool {
         matches!(self, Self::Creature | Self::Misc)
     }
+    #[inline]
     pub fn despawn_distance(self) -> i32 {
         if self == Self::WaterAmbient { 64 } else { 128 }
     }
@@ -142,6 +147,7 @@ enum WalkTarget {
     Bee,
     HappyGhast,
 }
+#[inline]
 fn walk_target(s: Species) -> WalkTarget {
     use Species as S;
     use WalkTarget as W;
@@ -226,6 +232,7 @@ enum Obstruction {
     Ocelot,
     NoLiquid,
 }
+#[inline]
 fn obstruction(s: Species) -> Obstruction {
     use Species as S;
     match s {
@@ -252,6 +259,7 @@ fn obstruction(s: Species) -> Obstruction {
     }
 }
 /// `Mob.removeWhenFarAway` of a freshly created mob.
+#[inline]
 fn removed_when_far(s: Species) -> bool {
     use Species as S;
     match s {
@@ -278,6 +286,7 @@ fn removed_when_far(s: Species) -> bool {
         _ => !is_animal(s),
     }
 }
+#[inline]
 fn is_animal(s: Species) -> bool {
     use Species as S;
     matches!(walk_target(s), WalkTarget::Animal)
@@ -295,6 +304,7 @@ fn is_animal(s: Species) -> bool {
         )
 }
 /// `Mob.getMaxSpawnClusterSize`.
+#[inline]
 pub fn max_cluster_size(s: Species) -> u32 {
     use Species as S;
     match s {
@@ -314,6 +324,7 @@ pub fn max_cluster_size(s: Species) -> u32 {
     }
 }
 /// `EntityType.canSpawnFarFromPlayer`: creatures, misc, pillagers, shulkers.
+#[inline]
 fn spawns_far_from_player(s: Species, category: Category) -> bool {
     matches!(category, Category::Creature | Category::Misc)
         || matches!(s, Species::Pillager | Species::Shulker)
@@ -419,6 +430,7 @@ pub fn heightmap_blocks<L: SpawnLevel>(l: &L, kind: Heightmap, x: i32, y: i32, z
     }
 }
 /// `LevelReader.getLightLevelDependentMagicValue`.
+#[inline]
 fn magic_light<L: NaturalLevel>(l: &L, x: i32, y: i32, z: i32) -> f32 {
     let raw = l
         .block_light(x, y, z)
@@ -427,12 +439,15 @@ fn magic_light<L: NaturalLevel>(l: &L, x: i32, y: i32, z: i32) -> f32 {
     let curved = v / (4.0 - 3.0 * v);
     curved + l.ambient_light() * (1.0 - curved)
 }
+#[inline]
 fn cost_from_light<L: NaturalLevel>(l: &L, x: i32, y: i32, z: i32) -> f32 {
     magic_light(l, x, y, z) - 0.5
 }
+#[inline]
 fn name_at<L: NaturalLevel>(l: &L, x: i32, y: i32, z: i32) -> &str {
     &l.facts().get(l.state(x, y, z)).name
 }
+#[inline]
 fn fluid_at<L: NaturalLevel>(l: &L, x: i32, y: i32, z: i32) -> crate::blocks::Fluid {
     l.facts().get(l.state(x, y, z)).fluid
 }
@@ -543,13 +558,15 @@ pub fn contains_any_liquid<L: SpawnLevel>(l: &L, b: Aabb) -> bool {
         hi.y.floor() as i32,
         hi.z.floor() as i32,
     );
+    let facts = l.facts();
     (x0..=x1).any(|x| {
         (y0..=y1).any(|y| {
-            (z0..=z1).any(|z| l.facts().get(l.state(x, y, z)).fluid != crate::blocks::Fluid::None)
+            (z0..=z1).any(|z| facts.get(l.state(x, y, z)).fluid != crate::blocks::Fluid::None)
         })
     })
 }
 /// `EntityDimensions.makeBoundingBox`: the half width is a float.
+#[inline]
 pub fn spawn_box(x: f64, y: f64, z: f64, width: f32, height: f32) -> Aabb {
     let half = f64::from(width / 2.0);
     Aabb::new(
@@ -567,6 +584,7 @@ fn spawn_dimensions_scale(s: Species) -> f32 {
     }
 }
 /// `EntityType.getSpawnAABB`.
+#[inline]
 pub fn spawn_aabb(s: Species, x: f64, y: f64, z: f64, width: f32, height: f32) -> Aabb {
     let scale = spawn_dimensions_scale(s);
     let half = f64::from(scale * width / 2.0);
@@ -731,11 +749,12 @@ fn vanilla_mobs_at<L: NaturalLevel>(
     // change the list, so only theirs are looked up (the references reaching
     // most chunks are mineshafts, which override nothing).
     let overrides = l.structure_spawns();
+    let cat_name = category.name();
     let monster = category == Category::Monster;
     let structures = l.structures_at(x, y, z, &|id| {
-        (monster && id == "minecraft:fortress") || overrides.get(id, category.name()).is_some()
+        (monster && id == "minecraft:fortress") || overrides.get(id, cat_name).is_some()
     });
-    if category == Category::Monster
+    if monster
         && name_at(l, x, y - 1, z) == "minecraft:nether_bricks"
         && structures
             .iter()
@@ -744,14 +763,14 @@ fn vanilla_mobs_at<L: NaturalLevel>(
         return fortress_enemies();
     }
     for s in &structures {
-        if let Some(o) = overrides.get(&s.id, category.name())
+        if let Some(o) = overrides.get(&s.id, cat_name)
             && (if o.piece { s.in_piece } else { s.in_bounds })
         {
             return &o.spawns;
         }
     }
     l.biome_spawns(x, y, z)
-        .and_then(|b| b.get(category.name()))
+        .and_then(|b| b.get(cat_name))
         .map_or(&[], Vec::as_slice)
 }
 
@@ -836,7 +855,9 @@ impl PlayerCells {
                 );
             }
         }
-        out.sort_unstable();
+        if out.len() > 1 {
+            out.sort_unstable();
+        }
     }
 }
 
@@ -920,6 +941,19 @@ impl SpawnState {
         let (list, players, cells) = (&mut self.near_list, &self.players, &self.cells);
         let (start, len) = *self.players_near.entry((cx, cz)).or_insert_with(|| {
             let start = list.len() as u32;
+            if players.len() == 1 {
+                let p = &players[0];
+                if !p.spectator {
+                    let (dx, dz) = (
+                        f64::from(cx * 16 + 8) - p.position[0],
+                        f64::from(cz * 16 + 8) - p.position[2],
+                    );
+                    if dx * dx + dz * dz < 16384.0 {
+                        list.push(0);
+                    }
+                }
+                return (start, list.len() as u32 - start);
+            }
             // Every player within 128 blocks of the chunk's centre stands in
             // a chunk within 8 of it: those 8 chunks hold every answer.
             let mut tracked = Vec::new();
@@ -972,14 +1006,24 @@ impl SpawnState {
     }
     /// `SpawnState.canSpawn`: the spawn potential's energy change must stay
     /// within the type's budget where it has a spawn cost.
+    fn set_last_checked(&mut self, pos: [i32; 3], entity: &str, charge: f64) {
+        if let Some((p, s, c)) = self.last_checked.as_mut() {
+            *p = pos;
+            s.clear();
+            s.push_str(entity);
+            *c = charge;
+        } else {
+            self.last_checked = Some((pos, entity.to_owned(), charge));
+        }
+    }
     fn can_spawn<L: NaturalLevel>(&mut self, l: &L, entity: &str, pos: [i32; 3]) -> bool {
         match l.spawn_cost(entity, pos[0], pos[1], pos[2]) {
             None => {
-                self.last_checked = Some((pos, entity.to_owned(), 0.0));
+                self.set_last_checked(pos, entity, 0.0);
                 true
             }
             Some(cost) => {
-                self.last_checked = Some((pos, entity.to_owned(), cost.charge));
+                self.set_last_checked(pos, entity, cost.charge);
                 self.energy_change(pos, cost.charge) <= cost.energy_budget
             }
         }
@@ -1247,7 +1291,13 @@ impl Nearest {
         if all.is_empty() {
             return None;
         }
-        let distance = |p: &[f64; 3]| (p[0] - x).powi(2) + (p[1] - y).powi(2) + (p[2] - z).powi(2);
+        let distance = |p: &[f64; 3]| {
+            let (dx, dy, dz) = (p[0] - x, p[1] - y, p[2] - z);
+            dx * dx + dy * dy + dz * dz
+        };
+        if all.len() == 1 {
+            return Some(distance(&all[0]));
+        }
         let (sx, sz) = self.start;
         if (x - sx).abs() > Self::MARGIN || (z - sz).abs() > Self::MARGIN {
             return all.iter().map(distance).reduce(f64::min);
@@ -1366,18 +1416,16 @@ pub fn spawn_mobs_for_chunk_generation<L: NaturalLevel, R: RandomSource, Q: Rand
         return;
     }
     let [sx, sy, sz] = source;
-    let mobs = l
-        .biome_spawns(sx, sy, sz)
-        .and_then(|b| b.get("creature"))
-        .cloned()
-        .unwrap_or_default();
+    let Some(mobs) = l.biome_spawns(sx, sy, sz).and_then(|b| b.get("creature")) else {
+        return;
+    };
     if mobs.iter().map(|e| e.weight).sum::<u32>() == 0 {
         return;
     }
     let probability = l.creature_probability(sx, sy, sz);
     let (xo, zo) = (chunk.0 * 16, chunk.1 * 16);
     while random.next_float() < probability {
-        let Some(entry) = weighted_pick(&mobs, random) else {
+        let Some(entry) = weighted_pick(mobs, random) else {
             continue;
         };
         let count = sample_count(&entry, random);
@@ -1458,15 +1506,17 @@ fn top_non_colliding<L: NaturalLevel>(l: &L, entity: &str, x: i32, z: i32) -> [i
     let heightmap = Heightmap::from_name(l.mob_data().heightmap(entity));
     let mut y = l.heightmap(heightmap, x, z);
     if l.has_ceiling() {
+        let facts = l.facts();
+        let min_y = l.min_y();
         loop {
             y -= 1;
-            if l.facts().is_air(l.state(x, y, z)) {
+            if facts.is_air(l.state(x, y, z)) {
                 break;
             }
         }
         loop {
             y -= 1;
-            if !(l.facts().is_air(l.state(x, y, z)) && y > l.min_y()) {
+            if !(facts.is_air(l.state(x, y, z)) && y > min_y) {
                 break;
             }
         }

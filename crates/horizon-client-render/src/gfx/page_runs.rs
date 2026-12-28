@@ -16,8 +16,30 @@
 
 /// The width of a band, in blocks.
 const BAND: f64 = 64.0;
+/// Exact power-of-two reciprocal of `BAND` to avoid floating-point division.
+const INV_BAND: f64 = 1.0 / BAND;
 /// Where a run's group sits in its sort key, above band and page.
 const GROUP_SHIFT: u32 = 62;
+/// Mask selecting group and page bits from a run's sort key.
+const PAGE_MASK: u64 = (3 << GROUP_SHIFT) | u64::from(u32::MAX);
+
+/// Distance band `floor(sqrt(d) / 64.0)`, avoiding `sqrt` for the common
+/// near bands (0..256 blocks) while matching `(d.sqrt() / BAND) as u64`
+/// exactly across all `f64` values including boundary ULPs.
+#[inline]
+fn distance_band(d: f64) -> u64 {
+    if d < 4_095.0 {
+        0
+    } else if (4_096.0..16_383.0).contains(&d) {
+        1
+    } else if (16_384.0..36_863.0).contains(&d) {
+        2
+    } else if (36_864.0..65_535.0).contains(&d) {
+        3
+    } else {
+        (d.sqrt() * INV_BAND) as u64
+    }
+}
 
 /// One section's draws: `start..start + len` of the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +54,8 @@ pub(super) struct Run {
 #[derive(Default)]
 pub(super) struct PageRuns {
     runs: Vec<Run>,
-    scratch: Vec<([u32; 5], (u32, Option<u32>))>,
+    scratch_draws: Vec<[u32; 5]>,
+    scratch_pages: Vec<(u32, Option<u32>)>,
 }
 
 impl PageRuns {
@@ -42,12 +65,14 @@ impl PageRuns {
 
     /// The draws `start..start + len` of a section `distance` from the
     /// camera (squared, as bits) in arena `page`; runs come nearest first.
+    #[inline]
     pub fn push(&mut self, distance: u64, page: u32, start: usize, len: usize, tag: [u32; 3]) {
         self.push_in(0, distance, page, start, len, tag);
     }
 
     /// As `push`, in `group` (0 to 3): regrouping puts each group's runs
     /// before the next group's, then bands and pages within it.
+    #[inline]
     pub fn push_in(
         &mut self,
         group: u8,
@@ -58,7 +83,7 @@ impl PageRuns {
         tag: [u32; 3],
     ) {
         if len > 0 {
-            let band = (f64::from_bits(distance).sqrt() / BAND) as u64;
+            let band = distance_band(f64::from_bits(distance));
             self.runs.push(Run {
                 key: u64::from(group) << GROUP_SHIFT | band << 32 | u64::from(page),
                 start: start as u32,
@@ -77,24 +102,45 @@ impl PageRuns {
         pages: &mut [(u32, Option<u32>)],
         base: usize,
     ) -> &[Run] {
-        // Group and page: one of each needs no reordering.
-        let page = |r: &Run| r.key & (3 << GROUP_SHIFT | u64::from(u32::MAX));
-        if self.runs.windows(2).all(|w| page(&w[0]) == page(&w[1])) {
+        if self.runs.len() <= 1 {
             return &self.runs;
         }
-        // Stable: within a band and page the runs stay nearest first.
-        self.runs.sort_by_key(|r| r.key);
-        self.scratch.clear();
+        // Fast path: one (group, page) needs no reordering, and runs already
+        // sorted by key and contiguous from `base` are a no-op.
+        let first = &self.runs[0];
+        let first_page = first.key & PAGE_MASK;
+        let mut one_page = true;
+        let mut sorted = first.start as usize == base;
+        let mut prev_key = first.key;
+        let mut expected_start = first.start.wrapping_add(first.len);
+        let mut total_draws = first.len as usize;
+        for r in &self.runs[1..] {
+            one_page &= (r.key & PAGE_MASK) == first_page;
+            sorted &= prev_key <= r.key && r.start == expected_start;
+            prev_key = r.key;
+            expected_start = r.start.wrapping_add(r.len);
+            total_draws += r.len as usize;
+        }
+        if one_page || sorted {
+            return &self.runs;
+        }
+        // Tie-breaking by original `start` preserves nearest-first order within
+        // each band and page while sorting in-place with zero heap allocation.
+        self.runs.sort_unstable_by_key(|r| (r.key, r.start));
+        self.scratch_draws.clear();
+        self.scratch_pages.clear();
+        self.scratch_draws.reserve(total_draws);
+        self.scratch_pages.reserve(total_draws);
         for r in &mut self.runs {
-            let (s, e) = (r.start as usize, (r.start + r.len) as usize);
-            r.start = (base + self.scratch.len()) as u32;
-            self.scratch
-                .extend(draws[s..e].iter().copied().zip(pages[s..e].iter().copied()));
+            let s = r.start as usize;
+            let e = s + r.len as usize;
+            r.start = (base + self.scratch_draws.len()) as u32;
+            self.scratch_draws.extend_from_slice(&draws[s..e]);
+            self.scratch_pages.extend_from_slice(&pages[s..e]);
         }
-        for (i, &(draw, p)) in self.scratch.iter().enumerate() {
-            draws[base + i] = draw;
-            pages[base + i] = p;
-        }
+        let total = self.scratch_draws.len();
+        draws[base..base + total].copy_from_slice(&self.scratch_draws);
+        pages[base..base + total].copy_from_slice(&self.scratch_pages);
         &self.runs
     }
 }

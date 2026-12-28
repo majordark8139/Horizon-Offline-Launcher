@@ -73,6 +73,7 @@ impl Reason {
         Self::Load,
         Self::DimensionTravel,
     ];
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Self::Natural => "NATURAL",
@@ -96,8 +97,30 @@ impl Reason {
             Self::DimensionTravel => "DIMENSION_TRAVEL",
         }
     }
+    #[inline]
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|r| r.name() == name)
+        Some(match name {
+            "NATURAL" => Self::Natural,
+            "CHUNK_GENERATION" => Self::ChunkGeneration,
+            "SPAWNER" => Self::Spawner,
+            "STRUCTURE" => Self::Structure,
+            "BREEDING" => Self::Breeding,
+            "MOB_SUMMONED" => Self::MobSummoned,
+            "JOCKEY" => Self::Jockey,
+            "EVENT" => Self::Event,
+            "CONVERSION" => Self::Conversion,
+            "REINFORCEMENT" => Self::Reinforcement,
+            "TRIGGERED" => Self::Triggered,
+            "BUCKET" => Self::Bucket,
+            "SPAWN_ITEM_USE" => Self::SpawnItemUse,
+            "COMMAND" => Self::Command,
+            "DISPENSER" => Self::Dispenser,
+            "PATROL" => Self::Patrol,
+            "TRIAL_SPAWNER" => Self::TrialSpawner,
+            "LOAD" => Self::Load,
+            "DIMENSION_TRAVEL" => Self::DimensionTravel,
+            _ => return None,
+        })
     }
 }
 
@@ -178,6 +201,7 @@ pub enum Group {
     School(u32, Option<(u8, u8, u8)>),
 }
 impl Group {
+    #[inline]
     fn ageable(&mut self) -> Option<&mut Ageable> {
         match self {
             Self::Ageable(a)
@@ -218,7 +242,7 @@ impl VariantRegistry {
                     .map(str::to_owned)
             })
             .collect();
-        names.sort();
+        names.sort_unstable();
         let mut selectors = Vec::new();
         for (i, name) in names.iter().enumerate() {
             let Ok(bytes) = fs::read(dir.join(format!("{name}.json"))) else {
@@ -263,8 +287,11 @@ impl VariantRegistry {
                 selectors.push((i, condition, priority));
             }
         }
+        // Pre-sort descending by priority (stable) so `select` avoids per-spawn Vec + sort.
+        selectors.sort_by_key(|s| std::cmp::Reverse(s.2));
         Self { names, selectors }
     }
+    #[inline]
     pub fn index(&self, name: &str) -> Option<usize> {
         let name = name.strip_prefix("minecraft:").unwrap_or(name);
         self.names.iter().position(|n| n == name)
@@ -277,40 +304,86 @@ impl VariantRegistry {
         pos: [i32; 3],
         random: &mut impl RandomSource,
     ) -> Option<usize> {
-        let mut unpacked: Vec<&(usize, Option<Condition>, i32)> = self.selectors.iter().collect();
-        unpacked.sort_by_key(|s| std::cmp::Reverse(s.2));
+        if self.selectors.is_empty() {
+            return None;
+        }
+        let mut biome: Option<String> = None;
+        let mut structures: Option<Vec<String>> = None;
+        let mut moon: Option<f64> = None;
         let mut highest = i32::MIN;
-        let mut selected = Vec::new();
-        for (entry, condition, priority) in unpacked {
-            if *priority < highest {
-                continue;
+        let mut stack = [0usize; 16];
+        let mut len = 0usize;
+        let mut heap: Vec<usize> = Vec::new();
+        let mut eval = |entry: usize, condition: &Option<Condition>, priority: i32| -> bool {
+            if priority < highest {
+                return false;
             }
             let ok = match condition {
                 None => true,
                 Some(Condition::Biome(list)) => list.iter().any(|b| match b.strip_prefix('#') {
                     Some(tag) => level.biome_tag(tag, pos),
-                    None => level.biome(pos) == *b,
+                    None => {
+                        let here = biome.get_or_insert_with(|| level.biome(pos));
+                        here.as_str() == b.as_str()
+                    }
                 }),
                 Some(Condition::Structure(list)) => {
-                    let here = level.structures_with_piece_at(pos);
-                    here.iter().any(|s| list.contains(s))
+                    !list.is_empty() && {
+                        let here = structures
+                            .get_or_insert_with(|| level.structures_with_piece_at(pos));
+                        here.iter().any(|s| list.contains(s))
+                    }
                 }
                 Some(Condition::Moon(min, max)) => {
-                    let b = f64::from(super::spawning::MOON_BRIGHTNESS[level.moon_phase(pos) & 7]);
+                    let b = *moon.get_or_insert_with(|| {
+                        f64::from(super::spawning::MOON_BRIGHTNESS[level.moon_phase(pos) & 7])
+                    });
                     min.is_none_or(|m| b >= m) && max.is_none_or(|m| b <= m)
                 }
             };
             if ok {
-                highest = *priority;
-                selected.push(*entry);
+                highest = priority;
+                if !heap.is_empty() {
+                    heap.push(entry);
+                } else if len < stack.len() {
+                    stack[len] = entry;
+                    len += 1;
+                } else {
+                    heap.reserve(stack.len() + 1);
+                    heap.extend_from_slice(&stack);
+                    heap.push(entry);
+                }
+            }
+            true
+        };
+        if self.selectors.is_sorted_by_key(|s| std::cmp::Reverse(s.2)) {
+            for (entry, condition, priority) in &self.selectors {
+                if !eval(*entry, condition, *priority) {
+                    break;
+                }
+            }
+        } else {
+            let mut unpacked: Vec<&(usize, Option<Condition>, i32)> =
+                self.selectors.iter().collect();
+            unpacked.sort_by_key(|s| std::cmp::Reverse(s.2));
+            for (entry, condition, priority) in unpacked {
+                if !eval(*entry, condition, *priority) {
+                    break;
+                }
             }
         }
+        let selected: &[usize] = if !heap.is_empty() {
+            &heap
+        } else {
+            &stack[..len]
+        };
         if selected.is_empty() {
             return None;
         }
         Some(selected[random.next_int_bound(selected.len() as i32).unwrap_or(0) as usize])
     }
     /// `Registry.getRandom`: any entry.
+    #[inline]
     pub fn random(&self, random: &mut impl RandomSource) -> usize {
         if self.names.is_empty() {
             return 0;
@@ -425,6 +498,7 @@ impl Attr {
         Self::BurningTime,
         Self::FlyingSpeed,
     ];
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Self::MaxHealth => "max_health",
@@ -441,6 +515,7 @@ impl Attr {
     }
     /// The attribute's registry id (`minecraft:` and its name), without
     /// building it: mob ticks and entity tracking ask for every mob.
+    #[inline]
     pub fn id(self) -> &'static str {
         match self {
             Self::MaxHealth => "minecraft:max_health",
@@ -456,6 +531,7 @@ impl Attr {
         }
     }
     /// `RangedAttribute` bounds.
+    #[inline]
     fn range(self) -> (f64, f64) {
         match self {
             Self::MaxHealth => (1.0, 1024.0),
@@ -494,27 +570,40 @@ pub struct Attributes {
 /// The attribute `/attribute` names (`follow_range`, not
 /// `minecraft:follow_range`) when gameplay reads it from this store. Armor
 /// has its own map (`armor_attributes`).
+#[inline]
 pub fn command_attr(short: &str) -> Option<Attr> {
-    Attr::ALL
-        .into_iter()
-        .find(|a| *a != Attr::Armor && a.name() == short)
+    Some(match short {
+        "max_health" => Attr::MaxHealth,
+        "movement_speed" => Attr::MovementSpeed,
+        "follow_range" => Attr::FollowRange,
+        "attack_damage" => Attr::AttackDamage,
+        "knockback_resistance" => Attr::KnockbackResistance,
+        "spawn_reinforcements" => Attr::SpawnReinforcements,
+        "jump_strength" => Attr::JumpStrength,
+        "burning_time" => Attr::BurningTime,
+        "flying_speed" => Attr::FlyingSpeed,
+        _ => return None,
+    })
 }
 /// The type's default value of an attribute, if the mob has it.
+#[inline]
 pub fn default_value(m: &Mob, a: Attr) -> Option<f64> {
     m.kind.attributes.get(a.id()).copied()
 }
+#[inline]
 pub fn base_value(m: &Mob, a: Attr) -> f64 {
     base_value_with(m, a, || default_value(m, a))
 }
 /// [`base_value`] with the type's default given (`default_value`), for a
 /// caller that already looked it up for the mob's type.
+#[inline]
 pub fn base_value_with(m: &Mob, a: Attr, default: impl FnOnce() -> Option<f64>) -> f64 {
     m.extra
         .attributes
         .as_ref()
         .and_then(|s| s.bases.iter().find(|(x, _)| *x == a).map(|(_, v)| *v))
         .or_else(default)
-        .unwrap_or(match a {
+        .unwrap_or_else(|| match a {
             Attr::BurningTime => 1.0,
             // The registry's default, as the type's `flying_speed` falls back to.
             Attr::FlyingSpeed => 0.4,
@@ -522,6 +611,7 @@ pub fn base_value_with(m: &Mob, a: Attr, default: impl FnOnce() -> Option<f64>) 
         })
 }
 /// The transient modifiers of the mob's state (`SPEED_MODIFIER_BABY`).
+#[inline]
 pub fn transient(m: &Mob, a: Attr) -> Option<(f64, Op)> {
     if a != Attr::MovementSpeed || !m.is_baby() {
         return None;
@@ -538,63 +628,139 @@ pub fn transient(m: &Mob, a: Attr) -> Option<(f64, Op)> {
 }
 /// The attribute modifier one status effect grants (`MobEffect.addAttributeModifier`),
 /// scaled by the amplifier plus one; `None` when the effect does not touch `a`.
+#[inline]
 fn effect_modifier(effect: &str, amplifier: i32, a: Attr) -> Option<(f64, Op)> {
-    let level = f64::from(amplifier + 1);
-    match (effect.trim_start_matches("minecraft:"), a) {
-        ("strength", Attr::AttackDamage) => Some((3.0 * level, Op::AddValue)),
-        ("weakness", Attr::AttackDamage) => Some((-4.0 * level, Op::AddValue)),
-        ("speed", Attr::MovementSpeed) => Some((f64::from(0.2f32) * level, Op::AddMultipliedTotal)),
-        ("slowness", Attr::MovementSpeed) => {
-            Some((f64::from(-0.15f32) * level, Op::AddMultipliedTotal))
-        }
-        ("health_boost", Attr::MaxHealth) => Some((4.0 * level, Op::AddValue)),
+    match a {
+        Attr::AttackDamage => match effect.strip_prefix("minecraft:").unwrap_or(effect) {
+            "strength" => Some((3.0 * f64::from(amplifier + 1), Op::AddValue)),
+            "weakness" => Some((-4.0 * f64::from(amplifier + 1), Op::AddValue)),
+            _ => None,
+        },
+        Attr::MovementSpeed => match effect.strip_prefix("minecraft:").unwrap_or(effect) {
+            "speed" => Some((
+                f64::from(0.2f32) * f64::from(amplifier + 1),
+                Op::AddMultipliedTotal,
+            )),
+            "slowness" => Some((
+                f64::from(-0.15f32) * f64::from(amplifier + 1),
+                Op::AddMultipliedTotal,
+            )),
+            _ => None,
+        },
+        Attr::MaxHealth => match effect.strip_prefix("minecraft:").unwrap_or(effect) {
+            "health_boost" => Some((4.0 * f64::from(amplifier + 1), Op::AddValue)),
+            _ => None,
+        },
         _ => None,
     }
 }
-/// The attribute modifiers of the mob's effects (`MobEffect.addAttributeModifier`),
-/// scaled by the amplifier plus one.
-fn effect_modifiers(m: &Mob, a: Attr) -> impl Iterator<Item = (f64, Op)> + '_ {
-    m.extra
-        .effects
-        .iter()
-        .filter_map(move |&(effect, _, amplifier)| effect_modifier(effect, amplifier, a))
-}
 /// `AttributeInstance.getValue`: the base, then the modifiers by operation.
+#[inline]
 pub fn value(m: &Mob, a: Attr) -> f64 {
     compute(m, a, true, &[])
 }
 /// `value` with more modifiers, such as the ones worn equipment grants.
+#[inline]
 pub fn value_with(m: &Mob, a: Attr, extra: &[(f64, Op)]) -> f64 {
     compute(m, a, true, extra)
 }
 fn compute(m: &Mob, a: Attr, with_transient: bool, extra: &[(f64, Op)]) -> f64 {
     let mut base = base_value(m, a);
-    let empty = Vec::new();
-    let mods = m.extra.attributes.as_ref().map_or(&empty, |s| &s.modifiers);
-    let mut ops: Vec<(f64, Op)> = mods
-        .iter()
-        .filter(|x| x.attr == a)
-        .map(|x| (x.amount, x.op))
-        .collect();
-    if with_transient {
-        ops.extend(transient(m, a));
-        ops.extend(effect_modifiers(m, a));
+    let mods: &[Modifier] = m
+        .extra
+        .attributes
+        .as_ref()
+        .map_or(&[], |s| s.modifiers.as_slice());
+    let trans = if with_transient { transient(m, a) } else { None };
+    let check_effects = with_transient
+        && !m.extra.effects.is_empty()
+        && matches!(
+            a,
+            Attr::AttackDamage | Attr::MovementSpeed | Attr::MaxHealth
+        );
+    let mut has_mul_base = false;
+    let mut has_mul_total = false;
+    for x in mods {
+        if x.attr == a {
+            match x.op {
+                Op::AddValue => base += x.amount,
+                Op::AddMultipliedBase => has_mul_base = true,
+                Op::AddMultipliedTotal => has_mul_total = true,
+            }
+        }
     }
-    ops.extend(extra.iter().copied());
-    for (amount, op) in &ops {
-        if *op == Op::AddValue {
-            base += amount;
+    if let Some((amount, op)) = trans {
+        match op {
+            Op::AddValue => base += amount,
+            Op::AddMultipliedBase => has_mul_base = true,
+            Op::AddMultipliedTotal => has_mul_total = true,
+        }
+    }
+    if check_effects {
+        for &(effect, _, amplifier) in &m.extra.effects {
+            if let Some((amount, op)) = effect_modifier(effect, amplifier, a) {
+                match op {
+                    Op::AddValue => base += amount,
+                    Op::AddMultipliedBase => has_mul_base = true,
+                    Op::AddMultipliedTotal => has_mul_total = true,
+                }
+            }
+        }
+    }
+    for &(amount, op) in extra {
+        match op {
+            Op::AddValue => base += amount,
+            Op::AddMultipliedBase => has_mul_base = true,
+            Op::AddMultipliedTotal => has_mul_total = true,
         }
     }
     let mut result = base;
-    for (amount, op) in &ops {
-        if *op == Op::AddMultipliedBase {
+    if has_mul_base {
+        for x in mods {
+            if x.attr == a && x.op == Op::AddMultipliedBase {
+                result += base * x.amount;
+            }
+        }
+        if let Some((amount, Op::AddMultipliedBase)) = trans {
             result += base * amount;
         }
+        if check_effects {
+            for &(effect, _, amplifier) in &m.extra.effects {
+                if let Some((amount, Op::AddMultipliedBase)) =
+                    effect_modifier(effect, amplifier, a)
+                {
+                    result += base * amount;
+                }
+            }
+        }
+        for &(amount, op) in extra {
+            if op == Op::AddMultipliedBase {
+                result += base * amount;
+            }
+        }
     }
-    for (amount, op) in &ops {
-        if *op == Op::AddMultipliedTotal {
+    if has_mul_total {
+        for x in mods {
+            if x.attr == a && x.op == Op::AddMultipliedTotal {
+                result *= 1.0 + x.amount;
+            }
+        }
+        if let Some((amount, Op::AddMultipliedTotal)) = trans {
             result *= 1.0 + amount;
+        }
+        if check_effects {
+            for &(effect, _, amplifier) in &m.extra.effects {
+                if let Some((amount, Op::AddMultipliedTotal)) =
+                    effect_modifier(effect, amplifier, a)
+                {
+                    result *= 1.0 + amount;
+                }
+            }
+        }
+        for &(amount, op) in extra {
+            if op == Op::AddMultipliedTotal {
+                result *= 1.0 + amount;
+            }
         }
     }
     let (lo, hi) = a.range();
@@ -622,6 +788,7 @@ fn refresh(m: &mut Mob, a: Attr) {
 }
 /// The value without the transient baby modifier (`speed_bonus` applies
 /// that one to movement speed).
+#[inline]
 fn base_with_modifiers(m: &Mob, a: Attr) -> f64 {
     compute(m, a, false, &[])
 }
@@ -634,6 +801,7 @@ pub fn set_base(m: &mut Mob, a: Attr, v: f64) {
     }
     refresh(m, a);
 }
+#[inline]
 pub fn has_modifier(m: &Mob, a: Attr, id: &str) -> bool {
     m.extra
         .attributes
@@ -641,6 +809,7 @@ pub fn has_modifier(m: &Mob, a: Attr, id: &str) -> bool {
         .is_some_and(|s| s.modifiers.iter().any(|x| x.attr == a && x.id == id))
 }
 /// The amount of a permanent modifier, if the mob has it.
+#[inline]
 pub fn modifier_amount(m: &Mob, a: Attr, id: &str) -> Option<f64> {
     m.extra
         .attributes
@@ -658,15 +827,16 @@ pub fn add_modifier(
 ) {
     let id = id.into();
     let s = m.extra.attributes.get_or_insert_with(Box::default);
-    let new = Modifier {
-        attr: a,
-        id: id.clone(),
-        amount,
-        op,
-    };
-    match s.modifiers.iter_mut().find(|x| x.attr == a && x.id == id) {
-        Some(x) => *x = new,
-        None => s.modifiers.push(new),
+    if let Some(x) = s.modifiers.iter_mut().find(|x| x.attr == a && x.id == id) {
+        x.amount = amount;
+        x.op = op;
+    } else {
+        s.modifiers.push(Modifier {
+            attr: a,
+            id,
+            amount,
+            op,
+        });
     }
     refresh(m, a);
 }
@@ -741,11 +911,12 @@ pub fn zombie_attributes(m: &mut Mob, special: f32, reason: Reason) {
             reason,
             Reason::Conversion | Reason::Load | Reason::DimensionTravel
         ) {
-            m.health = max_health(m);
+            m.health = m.attrs.max_health;
         }
         super::doors::set_can_break_doors(m, true);
     }
 }
+#[inline]
 pub fn max_health(m: &Mob) -> f32 {
     value(m, Attr::MaxHealth) as f32
 }
@@ -753,6 +924,7 @@ pub fn max_health(m: &Mob) -> f32 {
 // ---- species facts --------------------------------------------------------
 
 /// `AgeableMob` subclasses.
+#[inline]
 pub fn ageable(s: Species) -> bool {
     use Species as S;
     matches!(
@@ -801,6 +973,7 @@ pub fn ageable(s: Species) -> bool {
             | S::SkeletonHorse
     )
 }
+#[inline]
 fn zombie(s: Species) -> bool {
     matches!(
         s,
@@ -811,6 +984,7 @@ fn zombie(s: Species) -> bool {
             | Species::ZombifiedPiglin
     )
 }
+#[inline]
 fn skeleton(s: Species) -> bool {
     matches!(
         s,
@@ -821,10 +995,12 @@ fn skeleton(s: Species) -> bool {
             | Species::WitherSkeleton
     )
 }
+#[inline]
 fn raider(s: Species) -> bool {
     super::raider::is_raider(s)
 }
 /// `EntityType.isAllowedInPeaceful`: the types built with `notInPeaceful`.
+#[inline]
 pub fn allowed_in_peaceful(kind: &str) -> bool {
     !matches!(
         kind.strip_prefix("minecraft:").unwrap_or(kind),
@@ -869,6 +1045,7 @@ pub fn allowed_in_peaceful(kind: &str) -> bool {
     )
 }
 /// `AgeableMob.getBabyStartAge` (a sniffer's is -48000).
+#[inline]
 pub fn baby_start_age(s: Species) -> i32 {
     if s == Species::Sniffer {
         super::sniffer::BABY_START_AGE
@@ -975,6 +1152,7 @@ pub const CHEST: usize = 4;
 pub const HEAD: usize = 5;
 const SADDLE: usize = 7;
 /// The `gear` slot of an `EquipmentSlot`.
+#[inline]
 fn gear_slot(slot: usize) -> usize {
     match slot {
         MAINHAND => gear::MAIN,
@@ -983,6 +1161,19 @@ fn gear_slot(slot: usize) -> usize {
         LEGS => gear::LEGS,
         CHEST => gear::CHEST,
         _ => gear::HEAD,
+    }
+}
+#[inline]
+fn item_ref(m: &Mob, slot: usize) -> Option<&str> {
+    match slot {
+        MAINHAND => m.extra.main_hand.as_deref(),
+        OFFHAND => m.extra.off_hand.as_deref(),
+        FEET => m.extra.feet.as_deref(),
+        LEGS => m.extra.legs.as_deref(),
+        CHEST => m.extra.chest.as_deref(),
+        HEAD => m.extra.head.as_deref(),
+        SADDLE => m.extra.saddled.then_some("minecraft:saddle"),
+        _ => None,
     }
 }
 pub fn item(m: &Mob, slot: usize) -> Option<Arc<str>> {
@@ -1000,14 +1191,15 @@ pub fn item(m: &Mob, slot: usize) -> Option<Arc<str>> {
 /// The whole stack a mob keeps in `slot` (damage, name, components, count,
 /// enchantments and trim), when it kept more than the item id.
 pub fn stored_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
-    let id = item(m, slot)?;
+    let id = item_ref(m, slot)?;
     let index = gear_slot(slot);
     let mut stack = if slot == MAINHAND {
         m.extra.main_hand_stack()?.clone()
     } else {
         gear::gear(m)?.stacks[index]
+            .as_ref()
+            .filter(|s| s.item.as_str() == id)?
             .clone()
-            .filter(|s| s.item == id)?
     };
     if let Some(g) = gear::gear(m) {
         if !g.slots[index].is_empty() {
@@ -1023,7 +1215,7 @@ pub fn stored_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
 /// its enchantments.
 pub fn item_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
     stored_stack(m, slot).or_else(|| {
-        let mut stack = crate::items::ItemStack::new(&item(m, slot)?, 1);
+        let mut stack = crate::items::ItemStack::new(item_ref(m, slot)?, 1);
         stack.set_crafting_enchantments(slot_enchantments(m, slot));
         Some(stack)
     })
@@ -1042,17 +1234,21 @@ pub fn set_item_stack(m: &mut Mob, slot: usize, stack: crate::items::ItemStack) 
 /// `ItemStack.setDamageValue` on what `m` has in `slot` (one of the hands or
 /// the armour): its enchantments and trim stay.
 pub fn set_slot_damage(m: &mut Mob, slot: usize, damage: u32) {
-    let Some(id) = item(m, slot).filter(|_| slot <= HEAD) else {
+    if slot > HEAD {
+        return;
+    }
+    let Some(id) = item_ref(m, slot) else {
         return;
     };
     let kept = if slot == MAINHAND {
-        m.extra.main_hand_stack().cloned()
+        m.extra.main_hand_stack()
     } else {
-        gear::gear(m).and_then(|g| g.stacks[gear_slot(slot)].clone())
+        gear::gear(m).and_then(|g| g.stacks[gear_slot(slot)].as_ref())
     };
     let mut stack = kept
-        .filter(|s| s.item == id)
-        .unwrap_or_else(|| crate::items::ItemStack::new(&id, 1));
+        .filter(|s| s.item.as_str() == id)
+        .cloned()
+        .unwrap_or_else(|| crate::items::ItemStack::new(id, 1));
     stack.damage = damage;
     if slot == MAINHAND {
         m.extra.set_main_hand_stack(Some(stack));
@@ -1129,6 +1325,7 @@ pub fn set_drop_chance(m: &mut Mob, slot: usize, chance: f32) {
     c[slot] = chance;
 }
 /// The drop chance stored for a slot (`DropChances.byEquipment`).
+#[inline]
 pub fn stored_drop_chance(m: &Mob, slot: usize) -> f32 {
     m.extra
         .drop_chances
@@ -1166,16 +1363,20 @@ pub fn halloween_head(m: &mut Mob, random: &mut impl RandomSource, halloween: bo
 }
 
 impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
+    #[inline]
     fn float(&mut self) -> f32 {
         self.random.next_float()
     }
+    #[inline]
     fn int(&mut self, bound: i32) -> i32 {
         self.random.next_int_bound(bound).unwrap_or(0)
     }
+    #[inline]
     fn special(&self) -> f32 {
         self.difficulty.special()
     }
     /// `UniformInt.sample`.
+    #[inline]
     fn uniform(&mut self, min: i32, max: i32) -> i32 {
         self.random
             .next_int_between_inclusive(min, max)
@@ -1217,30 +1418,55 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             }
         }
         let partial = if self.difficulty.hard { 0.1 } else { 0.25 };
-        const MATERIAL: [&str; 6] = [
-            "leather",
-            "copper",
-            "golden",
-            "chainmail",
-            "iron",
-            "diamond",
+        const ARMOR_IDS: [[&str; 4]; 6] = [
+            [
+                "minecraft:leather_helmet",
+                "minecraft:leather_chestplate",
+                "minecraft:leather_leggings",
+                "minecraft:leather_boots",
+            ],
+            [
+                "minecraft:copper_helmet",
+                "minecraft:copper_chestplate",
+                "minecraft:copper_leggings",
+                "minecraft:copper_boots",
+            ],
+            [
+                "minecraft:golden_helmet",
+                "minecraft:golden_chestplate",
+                "minecraft:golden_leggings",
+                "minecraft:golden_boots",
+            ],
+            [
+                "minecraft:chainmail_helmet",
+                "minecraft:chainmail_chestplate",
+                "minecraft:chainmail_leggings",
+                "minecraft:chainmail_boots",
+            ],
+            [
+                "minecraft:iron_helmet",
+                "minecraft:iron_chestplate",
+                "minecraft:iron_leggings",
+                "minecraft:iron_boots",
+            ],
+            [
+                "minecraft:diamond_helmet",
+                "minecraft:diamond_chestplate",
+                "minecraft:diamond_leggings",
+                "minecraft:diamond_boots",
+            ],
         ];
         let mut first = true;
         // EQUIPMENT_POPULATION_ORDER: head, chest, legs, feet.
-        for (slot, piece) in [
-            (HEAD, "helmet"),
-            (CHEST, "chestplate"),
-            (LEGS, "leggings"),
-            (FEET, "boots"),
-        ] {
+        for (i, slot) in [HEAD, CHEST, LEGS, FEET].into_iter().enumerate() {
             if !first && self.float() < partial {
                 break;
             }
             first = false;
-            if item(m, slot).is_none()
-                && let Some(material) = MATERIAL.get(kind as usize)
+            if item_ref(m, slot).is_none()
+                && let Some(row) = ARMOR_IDS.get(kind as usize)
             {
-                set_item(m, slot, &format!("minecraft:{material}_{piece}"));
+                set_item(m, slot, row[i]);
             }
         }
     }
@@ -1291,14 +1517,14 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             }
             S::Piglin => {
                 if !m.is_baby() {
-                    for (slot, piece) in [
-                        (HEAD, "helmet"),
-                        (CHEST, "chestplate"),
-                        (LEGS, "leggings"),
-                        (FEET, "boots"),
+                    for (slot, id) in [
+                        (HEAD, "minecraft:golden_helmet"),
+                        (CHEST, "minecraft:golden_chestplate"),
+                        (LEGS, "minecraft:golden_leggings"),
+                        (FEET, "minecraft:golden_boots"),
                     ] {
                         if self.float() < 0.1 {
-                            set_item(m, slot, &format!("minecraft:golden_{piece}"));
+                            set_item(m, slot, id);
                         }
                     }
                 }
@@ -1346,7 +1572,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
         // (`pillager_spawn_crossbow`).
         if m.species() == Species::Pillager
             && self.int(300) == 0
-            && item(m, MAINHAND).as_deref() == Some("minecraft:crossbow")
+            && item_ref(m, MAINHAND) == Some("minecraft:crossbow")
         {
             gear::upgrade(m, gear::MAIN, "minecraft:piercing", 1);
         }
@@ -1528,18 +1754,13 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             set_item(m, OFFHAND, "minecraft:nautilus_shell");
             set_drop_chance(m, OFFHAND, 2.0);
         }
-        let at = [
-            m.position.x.floor() as i32,
-            m.position.y.floor() as i32,
-            m.position.z.floor() as i32,
-        ];
         if matches!(reason, Reason::Natural | Reason::Structure)
             && m.extra.main_hand.as_deref() == Some("minecraft:trident")
             && self.float() < 0.5
             && !m.is_baby()
             && !self
                 .level
-                .biome_tag("minecraft:more_frequent_drowned_spawns", at)
+                .biome_tag("minecraft:more_frequent_drowned_spawns", block(m))
             && let Some(mut nautilus) = self.create("minecraft:zombie_nautilus", Reason::Jockey, m)
         {
             if reason == Reason::Structure {
@@ -1590,20 +1811,22 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
     }
     /// `Raider` then `PatrollingMonster.finalizeSpawn`.
     fn raider(&mut self, m: &mut Mob, g: Option<Group>, reason: Reason) -> Option<Group> {
-        let witch = m.species() == Species::Witch;
-        super::raider::state_mut(m).can_join_raid = !witch || reason != Reason::Natural;
-        if !matches!(reason, Reason::Patrol | Reason::Event | Reason::Structure)
+        let species = m.species();
+        let become_leader = !matches!(reason, Reason::Patrol | Reason::Event | Reason::Structure)
             && self.float() < 0.06
-            && super::raider::can_be_leader(m.species())
-        {
-            super::raider::state_mut(m).patrol_leader = true;
-        }
-        if super::raider::state(m).is_some_and(|s| s.patrol_leader) {
-            set_item(m, HEAD, super::raider::BANNER);
-            set_drop_chance(m, HEAD, 2.0);
+            && super::raider::can_be_leader(species);
+        let r = super::raider::state_mut(m);
+        r.can_join_raid = species != Species::Witch || reason != Reason::Natural;
+        if become_leader {
+            r.patrol_leader = true;
         }
         if reason == Reason::Patrol {
-            super::raider::state_mut(m).patrolling = true;
+            r.patrolling = true;
+        }
+        let is_leader = r.patrol_leader;
+        if is_leader {
+            set_item(m, HEAD, super::raider::BANNER);
+            set_drop_chance(m, HEAD, 2.0);
         }
         self.mob(m, g)
     }
@@ -1736,8 +1959,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
         let r = registry(self.data.registries);
         let at = block(m);
         if let Some(i) = r.select(&*self.level, at, self.random) {
-            let name = r.names[i].clone();
-            m.extra.variant = variant_index(m.species(), &name);
+            m.extra.variant = variant_index(m.species(), &r.names[i]);
         }
     }
     fn sound(&mut self, m: &mut Mob, registry: fn(&SpawnRegistries) -> &VariantRegistry) {
@@ -1811,14 +2033,15 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                 self.ageable(m, g)
             }
             S::Sheep => {
+                let at = block(m);
                 let climate = if self
                     .level
-                    .biome_tag("minecraft:spawns_warm_variant_farm_animals", block(m))
+                    .biome_tag("minecraft:spawns_warm_variant_farm_animals", at)
                 {
                     Climate::Warm
                 } else if self
                     .level
-                    .biome_tag("minecraft:spawns_cold_variant_farm_animals", block(m))
+                    .biome_tag("minecraft:spawns_cold_variant_farm_animals", at)
                 {
                     Climate::Cold
                 } else {
@@ -2159,6 +2382,7 @@ pub fn finalize<L: FinalizeLevel + ?Sized, R: RandomSource>(
     cx.finalize(m, reason, g)
 }
 
+#[inline]
 fn block(m: &Mob) -> [i32; 3] {
     [
         m.position.x.floor() as i32,
@@ -2183,6 +2407,7 @@ pub fn goat_init_memories(m: &mut Mob, random: &mut impl RandomSource) {
 }
 /// `Panda.Gene.getRandom` (enum order: normal, lazy, worried, playful,
 /// brown, weak, aggressive).
+#[inline]
 pub fn panda_gene(roll: i32) -> u8 {
     match roll {
         0 => 1,
@@ -2195,6 +2420,7 @@ pub fn panda_gene(roll: i32) -> u8 {
     }
 }
 /// `Panda.Gene.getVariantFromGenes`: a recessive gene shows when both match.
+#[inline]
 pub fn panda_variant(main: u8, hidden: u8) -> u8 {
     let recessive = matches!(main, 4 | 5);
     if recessive && main != hidden { 0 } else { main }
@@ -2212,6 +2438,7 @@ fn sulfur_size(m: &mut Mob, size: i32) {
     );
     m.health = max_health(m);
 }
+#[inline]
 fn cube_size(m: &mut Mob, size: i32) {
     super::cube::set_size(m, size);
 }
@@ -2259,13 +2486,18 @@ pub fn species_variant_component(s: Species, variant: u8) -> Option<(&'static st
         Species::Llama | Species::TraderLlama => "minecraft:llama/variant",
         _ => return None,
     };
-    Some((component, format!("minecraft:{}", variant_name(s, variant))))
+    let v = variant_name(s, variant);
+    let mut id = String::with_capacity("minecraft:".len() + v.len());
+    id.push_str("minecraft:");
+    id.push_str(v);
+    Some((component, id))
 }
 /// Whether the mob's save keeps its variant under `variant` — the registry
 /// id `VariantUtils.writeVariant` stores — rather than under its own key (a
 /// fox's and a mooshroom's `Type`) or a packed int (a horse's and a llama's
 /// `Variant`). Only these seven classes call `writeVariant`, so reporting the
 /// component does not mean the save carries the name.
+#[inline]
 pub fn saves_variant_name(s: Species) -> bool {
     matches!(
         s,
@@ -2279,6 +2511,7 @@ pub fn saves_variant_name(s: Species) -> bool {
     )
 }
 /// The `*_sound_variant` registry of a species, in registry order.
+#[inline]
 pub fn sound_variants(s: Species) -> &'static [&'static str] {
     match s {
         Species::Pig => &["big", "classic", "mini"],
@@ -2297,7 +2530,8 @@ pub fn sound_variants(s: Species) -> &'static [&'static str] {
 /// footsteps that every variant shares (not the cow's). None for a species
 /// without sound variants.
 pub fn variant_sound(m: &Mob, kind: &str) -> Option<&'static str> {
-    use std::{collections::HashMap, sync::Mutex};
+    use crate::fast_hash::FxHashMap;
+    use std::{io::Write, sync::Mutex};
     let species = m.species();
     let name = match species {
         Species::Pig => "pig",
@@ -2313,23 +2547,47 @@ pub fn variant_sound(m: &Mob, kind: &str) -> Option<&'static str> {
         .and_then(|i| sound_variants(species).get(i as usize))
         .copied()
         .unwrap_or("classic");
-    let id = if m.is_baby() && species != Species::Cow {
+    let is_baby = m.is_baby() && species != Species::Cow;
+    let is_classic = variant == "classic" || (kind == "step" && species != Species::Cow);
+    // A handful of ids in all: keep each one as a `&'static str` and look up via stack buffer.
+    static IDS: Mutex<Option<FxHashMap<String, &'static str>>> = Mutex::new(None);
+    let mut buf = [0u8; 96];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let wrote = if is_baby {
+        write!(cur, "entity.baby_{name}.{kind}")
+    } else if is_classic {
+        write!(cur, "entity.{name}.{kind}")
+    } else {
+        write!(cur, "entity.{name}_{variant}.{kind}")
+    };
+    let mut ids = IDS.lock().ok()?;
+    let ids = ids.get_or_insert_with(FxHashMap::default);
+    if wrote.is_ok() {
+        let len = cur.position() as usize;
+        if let Ok(key) = std::str::from_utf8(&buf[..len]) {
+            if let Some(&s) = ids.get(key) {
+                return Some(s);
+            }
+            let owned = key.to_owned();
+            let leaked: &'static str = Box::leak(owned.clone().into_boxed_str());
+            ids.insert(owned, leaked);
+            return Some(leaked);
+        }
+    }
+    let id = if is_baby {
         format!("entity.baby_{name}.{kind}")
-    } else if variant == "classic" || (kind == "step" && species != Species::Cow) {
+    } else if is_classic {
         format!("entity.{name}.{kind}")
     } else {
         format!("entity.{name}_{variant}.{kind}")
     };
-    // A handful of ids in all: keep each one as a `&'static str`.
-    static IDS: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
-    let mut ids = IDS.lock().ok()?;
-    let ids = ids.get_or_insert_with(HashMap::new);
     Some(
         *ids.entry(id)
             .or_insert_with_key(|k| Box::leak(k.clone().into_boxed_str())),
     )
 }
 /// The registry name of the game's variant index.
+#[inline]
 pub fn variant_name(s: Species, index: u8) -> &'static str {
     let i = index as usize;
     match s {

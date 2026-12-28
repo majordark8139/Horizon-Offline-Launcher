@@ -71,33 +71,88 @@ impl PathType {
         }
     }
     /// PathType's default malus.
+    #[inline]
     pub fn malus(self) -> f32 {
-        match self {
-            Self::Blocked | Self::PowderSnow | Self::Fence | Self::Lava | Self::UnpassableRail => {
-                -1.0
-            }
-            Self::Damaging | Self::DoorWoodClosed | Self::DoorIronClosed | Self::Leaves => -1.0,
-            Self::Water
-            | Self::WaterBorder
-            | Self::FireInNeighbor
-            | Self::DamagingInNeighbor
-            | Self::StickyHoney => 8.0,
-            Self::Fire => 16.0,
-            Self::Breach | Self::BigMobsCloseToDanger => 4.0,
-            _ => 0.0,
-        }
+        const MALUS: [f32; PATH_TYPES] = [
+            -1.0, // Blocked
+            0.0,  // Open
+            0.0,  // Walkable
+            0.0,  // WalkableDoor
+            0.0,  // Trapdoor
+            -1.0, // PowderSnow
+            0.0,  // OnTopOfPowderSnow
+            -1.0, // Fence
+            -1.0, // Lava
+            8.0,  // Water
+            8.0,  // WaterBorder
+            0.0,  // Rail
+            -1.0, // UnpassableRail
+            8.0,  // FireInNeighbor
+            16.0, // Fire
+            8.0,  // DamagingInNeighbor
+            -1.0, // Damaging
+            0.0,  // DoorOpen
+            -1.0, // DoorWoodClosed
+            -1.0, // DoorIronClosed
+            4.0,  // Breach
+            -1.0, // Leaves
+            8.0,  // StickyHoney
+            0.0,  // Cocoa
+            0.0,  // DamageCautious
+            0.0,  // OnTopOfTrapdoor
+            4.0,  // BigMobsCloseToDanger
+        ];
+        MALUS[self as usize]
     }
 }
 
+const ALL_PATH_TYPES: [PathType; PATH_TYPES] = [
+    PathType::Blocked,
+    PathType::Open,
+    PathType::Walkable,
+    PathType::WalkableDoor,
+    PathType::Trapdoor,
+    PathType::PowderSnow,
+    PathType::OnTopOfPowderSnow,
+    PathType::Fence,
+    PathType::Lava,
+    PathType::Water,
+    PathType::WaterBorder,
+    PathType::Rail,
+    PathType::UnpassableRail,
+    PathType::FireInNeighbor,
+    PathType::Fire,
+    PathType::DamagingInNeighbor,
+    PathType::Damaging,
+    PathType::DoorOpen,
+    PathType::DoorWoodClosed,
+    PathType::DoorIronClosed,
+    PathType::Breach,
+    PathType::Leaves,
+    PathType::StickyHoney,
+    PathType::Cocoa,
+    PathType::DamageCautious,
+    PathType::OnTopOfTrapdoor,
+    PathType::BigMobsCloseToDanger,
+];
+
 impl MobWorld<'_> {
+    #[inline]
     pub fn path_type_from_state(&self, x: i32, y: i32, z: i32) -> PathType {
         self.data.state(self.world.block(x, y, z)).path
     }
     /// WalkNodeEvaluator.getPathTypeStatic.
     pub fn path_type_static(&self, x: i32, y: i32, z: i32) -> PathType {
-        let t = self.path_type_from_state(x, y, z);
+        let chunk = self.world.chunks.get(&(x >> 4, z >> 4));
+        let state = chunk.map_or(horizon_world::registry::BlockStateId(0), |c| {
+            c.block(x, y, z)
+        });
+        let t = self.data.state(state).path;
         if t == PathType::Open && y > self.world.bottom_y() {
-            match self.path_type_from_state(x, y - 1, z) {
+            let below_state = chunk.map_or(horizon_world::registry::BlockStateId(0), |c| {
+                c.block(x, y - 1, z)
+            });
+            match self.data.state(below_state).path {
                 PathType::Open | PathType::Water | PathType::Lava | PathType::Walkable => {
                     PathType::Open
                 }
@@ -115,16 +170,119 @@ impl MobWorld<'_> {
     }
     /// WalkNodeEvaluator.checkNeighbourBlocks.
     pub fn check_neighbours(&self, x: i32, y: i32, z: i32, t: PathType) -> PathType {
+        #[inline(always)]
+        fn check_path(pt: PathType) -> Option<PathType> {
+            match pt {
+                PathType::Damaging => Some(PathType::DamagingInNeighbor),
+                PathType::Fire | PathType::Lava => Some(PathType::FireInNeighbor),
+                PathType::Water => Some(PathType::WaterBorder),
+                PathType::DamageCautious => Some(PathType::DamageCautious),
+                _ => None,
+            }
+        }
+        let lx = x & 15;
+        let lz = z & 15;
+        if (1..=14).contains(&lx) && (1..=14).contains(&lz) {
+            let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4)) else {
+                return check_path(
+                    self.data
+                        .state(horizon_world::registry::BlockStateId(0))
+                        .path,
+                )
+                .unwrap_or(t);
+            };
+            let ly = y & 15;
+            if (1..=14).contains(&ly) {
+                let Some(s) = chunk.section_index(y) else {
+                    return check_path(
+                        self.data
+                            .state(horizon_world::registry::BlockStateId(0))
+                            .path,
+                    )
+                    .unwrap_or(t);
+                };
+                let section = &chunk.sections[s];
+                if let Some(v) = section.blocks.uniform() {
+                    return check_path(
+                        self.data
+                            .state(horizon_world::registry::BlockStateId(v))
+                            .path,
+                    )
+                    .unwrap_or(t);
+                }
+                for dx in -1..=1 {
+                    let nx = (lx + dx) as usize;
+                    for dy in -1..=1 {
+                        let base = (((ly + dy) as usize) << 8) | nx;
+                        for dz in -1..=1 {
+                            if dx != 0 || dz != 0 {
+                                let state = section.get(base | (((lz + dz) as usize) << 4));
+                                if let Some(hit) = check_path(
+                                    self.data
+                                        .state(horizon_world::registry::BlockStateId(state))
+                                        .path,
+                                ) {
+                                    return hit;
+                                }
+                            }
+                        }
+                    }
+                }
+                return t;
+            }
+            for dx in -1..=1 {
+                let nx = x + dx;
+                for dy in -1..=1 {
+                    let ny = y + dy;
+                    for dz in -1..=1 {
+                        if dx != 0 || dz != 0 {
+                            let state = chunk.block(nx, ny, z + dz);
+                            if let Some(hit) = check_path(self.data.state(state).path) {
+                                return hit;
+                            }
+                        }
+                    }
+                }
+            }
+            return t;
+        }
+        let cx0 = (x - 1) >> 4;
+        let cx1 = (x + 1) >> 4;
+        let cz0 = (z - 1) >> 4;
+        let cz1 = (z + 1) >> 4;
+        let c00 = self.world.chunks.get(&(cx0, cz0)).map(|c| &**c);
+        let c01 = if cz1 != cz0 {
+            self.world.chunks.get(&(cx0, cz1)).map(|c| &**c)
+        } else {
+            c00
+        };
+        let c10 = if cx1 != cx0 {
+            self.world.chunks.get(&(cx1, cz0)).map(|c| &**c)
+        } else {
+            c00
+        };
+        let c11 = if cx1 != cx0 && cz1 != cz0 {
+            self.world.chunks.get(&(cx1, cz1)).map(|c| &**c)
+        } else if cx1 != cx0 {
+            c10
+        } else {
+            c01
+        };
+        let chunks = [[c00, c01], [c10, c11]];
         for dx in -1..=1 {
+            let nx = x + dx;
+            let row = &chunks[((nx >> 4) - cx0) as usize];
             for dy in -1..=1 {
+                let ny = y + dy;
                 for dz in -1..=1 {
                     if dx != 0 || dz != 0 {
-                        match self.path_type_from_state(x + dx, y + dy, z + dz) {
-                            PathType::Damaging => return PathType::DamagingInNeighbor,
-                            PathType::Fire | PathType::Lava => return PathType::FireInNeighbor,
-                            PathType::Water => return PathType::WaterBorder,
-                            PathType::DamageCautious => return PathType::DamageCautious,
-                            _ => {}
+                        let nz = z + dz;
+                        let state = row[((nz >> 4) - cz0) as usize]
+                            .map_or(horizon_world::registry::BlockStateId(0), |c| {
+                                c.block(nx, ny, nz)
+                            });
+                        if let Some(hit) = check_path(self.data.state(state).path) {
+                            return hit;
                         }
                     }
                 }
@@ -133,6 +291,7 @@ impl MobWorld<'_> {
         t
     }
     /// WalkNodeEvaluator.getFloorLevel(level, pos).
+    #[inline]
     pub fn floor_level(&self, x: i32, y: i32, z: i32) -> f64 {
         f64::from(y - 1) + f64::from(self.data.state(self.world.block(x, y - 1, z)).top)
     }
@@ -157,11 +316,13 @@ pub struct PathMob {
     pub stands_on_lava: bool,
 }
 impl PathMob {
+    #[inline]
     pub fn malus(&self, t: PathType) -> f32 {
         self.malus[t as usize].unwrap_or_else(|| t.malus())
     }
+    #[inline]
     pub fn bounds(&self) -> Aabb {
-        let w = f64::from(self.width) / 2.0;
+        let w = f64::from(self.width) * 0.5;
         Aabb::new(
             Vec3::new(self.position.x - w, self.position.y, self.position.z - w),
             Vec3::new(
@@ -171,6 +332,7 @@ impl PathMob {
             ),
         )
     }
+    #[inline]
     fn block_position(&self) -> [i32; 3] {
         [
             self.position.x.floor() as i32,
@@ -204,6 +366,7 @@ pub struct Node {
     pub kind: PathType,
 }
 impl Node {
+    #[inline]
     fn new(x: i32, y: i32, z: i32) -> Self {
         Self {
             x,
@@ -220,6 +383,7 @@ impl Node {
             kind: PathType::Blocked,
         }
     }
+    #[inline]
     fn distance(&self, x: i32, y: i32, z: i32) -> f32 {
         let (dx, dy, dz) = (
             (x - self.x) as f32,
@@ -228,6 +392,7 @@ impl Node {
         );
         (dx * dx + dy * dy + dz * dz).sqrt()
     }
+    #[inline]
     fn manhattan(&self, x: i32, y: i32, z: i32) -> f32 {
         ((x - self.x).abs() + (y - self.y).abs() + (z - self.z).abs()) as f32
     }
@@ -262,24 +427,30 @@ impl Path {
             reached,
         }
     }
+    #[inline]
     pub fn is_done(&self) -> bool {
         self.next >= self.nodes.len()
     }
+    #[inline]
     pub fn advance(&mut self) {
         self.next += 1;
     }
+    #[inline]
     pub fn end(&self) -> Option<PathNode> {
         self.nodes.last().copied()
     }
+    #[inline]
     pub fn next_node(&self) -> PathNode {
         self.nodes[self.next]
     }
     /// Path.getEntityPosAtNode: node corner plus half the mob's block width.
+    #[inline]
     pub fn entity_pos_at(&self, index: usize, width: f32) -> Vec3 {
         let n = self.nodes[index];
         let half = f64::from((width + 1.0) as i32) * 0.5;
         Vec3::new(f64::from(n.x) + half, f64::from(n.y), f64::from(n.z) + half)
     }
+    #[inline]
     pub fn same_as(&self, other: Option<&Path>) -> bool {
         other.is_some_and(|o| o.nodes == self.nodes)
     }
@@ -335,25 +506,96 @@ pub struct Finder<'a, 'w> {
     entity_depth: i32,
 }
 
+#[derive(Default)]
+struct FinderScratch {
+    nodes: Vec<Node>,
+    index: FxHashMap<(i32, i32, i32), u32>,
+    heap: Vec<u32>,
+    types: FxHashMap<(i32, i32, i32), PathType>,
+    statics: FxHashMap<(i32, i32, i32), PathType>,
+    collisions: FxHashMap<[u64; 6], bool>,
+}
+
+thread_local! {
+    static FINDER_SCRATCH: std::cell::RefCell<FinderScratch> =
+        std::cell::RefCell::new(FinderScratch::default());
+}
+
+impl Drop for Finder<'_, '_> {
+    fn drop(&mut self) {
+        let mut nodes = std::mem::take(&mut self.nodes);
+        let mut index = std::mem::take(&mut self.index);
+        let mut heap = std::mem::take(&mut self.heap);
+        let mut types = std::mem::take(&mut self.types);
+        let mut statics = std::mem::take(self.statics.get_mut());
+        let mut collisions = std::mem::take(&mut self.collisions);
+        nodes.clear();
+        index.clear();
+        heap.clear();
+        types.clear();
+        statics.clear();
+        collisions.clear();
+        if nodes.capacity() > 1024 {
+            nodes.shrink_to(1024);
+        }
+        if index.capacity() > 1024 {
+            index.shrink_to(1024);
+        }
+        if heap.capacity() > 512 {
+            heap.shrink_to(512);
+        }
+        if types.capacity() > 1024 {
+            types.shrink_to(1024);
+        }
+        if statics.capacity() > 1024 {
+            statics.shrink_to(1024);
+        }
+        if collisions.capacity() > 256 {
+            collisions.shrink_to(256);
+        }
+        let _ = FINDER_SCRATCH.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut()
+                && nodes.capacity() >= slot.nodes.capacity()
+            {
+                *slot = FinderScratch {
+                    nodes,
+                    index,
+                    heap,
+                    types,
+                    statics,
+                    collisions,
+                };
+            }
+        });
+    }
+}
+
 impl<'a, 'w> Finder<'a, 'w> {
     pub fn new(w: &'a MobWorld<'w>, mob: &'a PathMob, eval: Evaluator) -> Self {
+        let scratch = FINDER_SCRATCH
+            .try_with(|slot| slot.try_borrow_mut().map(|mut s| std::mem::take(&mut *s)).ok())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let width = (mob.width + 1.0).floor() as i32;
         Self {
             w,
             mob,
             eval,
-            nodes: Vec::new(),
-            index: FxHashMap::default(),
-            heap: Vec::new(),
-            types: FxHashMap::default(),
-            statics: Default::default(),
-            collisions: FxHashMap::default(),
-            entity_width: (mob.width + 1.0).floor() as i32,
+            nodes: scratch.nodes,
+            index: scratch.index,
+            heap: scratch.heap,
+            types: scratch.types,
+            statics: std::cell::RefCell::new(scratch.statics),
+            collisions: scratch.collisions,
+            entity_width: width,
             entity_height: (mob.height + 1.0).floor() as i32,
-            entity_depth: (mob.width + 1.0).floor() as i32,
+            entity_depth: width,
         }
     }
     /// Mob.getPathfindingMalus; AmphibiousNodeEvaluator.prepare overrides three
     /// maluses for the duration of the query.
+    #[inline]
     fn malus(&self, t: PathType) -> f32 {
         if let Evaluator::Amphibious { .. } = self.eval {
             match t {
@@ -475,6 +717,7 @@ impl<'a, 'w> Finder<'a, 'w> {
         }
         t
     }
+    #[allow(dead_code)]
     fn within_bb(&self, x: i32, y: i32, z: i32) -> Vec<PathType> {
         let mut out = Vec::with_capacity(4);
         let mp = self.mob.block_position();
@@ -505,36 +748,70 @@ impl<'a, 'w> Finder<'a, 'w> {
         }
         out
     }
+    fn within_bb_mask(&self, x: i32, y: i32, z: i32) -> (u32, PathType) {
+        let mut mask = 0u32;
+        let mut raw0 = PathType::Blocked;
+        let mut mob_on_rail: Option<bool> = None;
+        let open_wood = self.mob.can_open_doors && self.mob.can_pass_doors;
+        let block_open_door = !self.mob.can_pass_doors;
+        for dx in 0..self.entity_width {
+            for dy in 0..self.entity_height {
+                for dz in 0..self.entity_depth {
+                    let raw = self.path_type(x + dx, y + dy, z + dz);
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        raw0 = raw;
+                    }
+                    let mut t = raw;
+                    if t == PathType::DoorWoodClosed && open_wood {
+                        t = PathType::WalkableDoor;
+                    } else if t == PathType::DoorOpen && block_open_door {
+                        t = PathType::Blocked;
+                    } else if t == PathType::Rail {
+                        let on_rail = *mob_on_rail.get_or_insert_with(|| {
+                            let mp = self.mob.block_position();
+                            self.path_type(mp[0], mp[1], mp[2]) == PathType::Rail
+                                || self.path_type(mp[0], mp[1] - 1, mp[2]) == PathType::Rail
+                        });
+                        if !on_rail {
+                            t = PathType::UnpassableRail;
+                        }
+                    }
+                    mask |= 1u32 << (t as u8);
+                }
+            }
+        }
+        (mask, raw0)
+    }
     /// WalkNodeEvaluator.getPathTypeOfMob.
     fn path_type_of_mob(&self, x: i32, y: i32, z: i32) -> PathType {
         if let Evaluator::Swim { .. } = self.eval {
             return self.swim_path_type(x, y, z);
         }
-        let mut types = self.within_bb(x, y, z);
-        // EnumSet iteration follows declaration order.
-        types.sort_by_key(|t| *t as u8);
-        if types.len() == 1 {
-            return types[0];
+        let (mask, current) = self.within_bb_mask(x, y, z);
+        if mask != 0 && (mask & (mask - 1)) == 0 {
+            return ALL_PATH_TYPES[mask.trailing_zeros() as usize];
         }
-        if types.contains(&PathType::Fence) {
+        if mask & (1u32 << PathType::Fence as u8) != 0 {
             return PathType::Fence;
         }
-        if types.contains(&PathType::UnpassableRail) {
+        if mask & (1u32 << PathType::UnpassableRail as u8) != 0 {
             return PathType::UnpassableRail;
         }
         let mut highest = PathType::Blocked;
         let mut highest_malus = self.malus(highest);
-        for t in &types {
-            let m = self.malus(*t);
+        let mut bits = mask;
+        while bits != 0 {
+            let t = ALL_PATH_TYPES[bits.trailing_zeros() as usize];
+            bits &= bits - 1;
+            let m = self.malus(t);
             if m < 0.0 {
-                return *t;
+                return t;
             }
             if m >= highest_malus {
                 highest_malus = m;
-                highest = *t;
+                highest = t;
             }
         }
-        let current = self.path_type(x, y, z);
         if self.entity_width > 1 {
             let cheaper = self.malus(current) < highest_malus;
             if cheaper && self.malus(PathType::BigMobsCloseToDanger) < highest_malus {
@@ -549,31 +826,39 @@ impl<'a, 'w> Finder<'a, 'w> {
         }
     }
     fn swim_path_type(&self, x: i32, y: i32, z: i32) -> PathType {
-        let mut last = (x, y, z);
+        let mut last_block = horizon_world::registry::BlockStateId(0);
+        let mut any = false;
         for xx in x..x + self.entity_width {
             for yy in y..y + self.entity_height {
                 for zz in z..z + self.entity_depth {
-                    let fluid = self.fluid(xx, yy, zz);
-                    let below = self.state(xx, yy - 1, zz);
-                    if fluid == Fluid::None
-                        && below.flags & data::WATER != 0
-                        && self.is_air(xx, yy, zz)
-                    {
-                        return PathType::Breach;
-                    }
+                    let block = self.w.world.block(xx, yy, zz);
+                    let fluid = self.w.facts.get(block).fluid;
                     if fluid != Fluid::Water {
+                        if fluid == Fluid::None
+                            && self.w.facts.is_air(block)
+                            && self.state(xx, yy - 1, zz).flags & data::WATER != 0
+                        {
+                            return PathType::Breach;
+                        }
                         return PathType::Blocked;
                     }
-                    last = (xx, yy, zz);
+                    last_block = block;
+                    any = true;
                 }
             }
         }
-        if self.state(last.0, last.1, last.2).flags & data::WATER != 0 {
+        let flags = if any {
+            self.w.data.state(last_block).flags
+        } else {
+            self.state(x, y, z).flags
+        };
+        if flags & data::WATER != 0 {
             PathType::Water
         } else {
             PathType::Blocked
         }
     }
+    #[inline]
     fn cached(&mut self, x: i32, y: i32, z: i32) -> PathType {
         if let Some(t) = self.types.get(&(x, y, z)) {
             return *t;
@@ -583,14 +868,16 @@ impl<'a, 'w> Finder<'a, 'w> {
         t
     }
     // --- node arena -------------------------------------------------------
+    #[inline]
     fn node(&mut self, x: i32, y: i32, z: i32) -> u32 {
-        if let Some(i) = self.index.get(&(x, y, z)) {
-            return *i;
+        match self.index.entry((x, y, z)) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let i = self.nodes.len() as u32;
+                self.nodes.push(Node::new(x, y, z));
+                *e.insert(i)
+            }
         }
-        let i = self.nodes.len() as u32;
-        self.nodes.push(Node::new(x, y, z));
-        self.index.insert((x, y, z), i);
-        i
     }
     fn start_node(&mut self, x: i32, y: i32, z: i32) -> u32 {
         let n = self.node(x, y, z);
@@ -609,10 +896,13 @@ impl<'a, 'w> Finder<'a, 'w> {
         t != PathType::Open && self.malus(t) >= 0.0
     }
     fn start(&mut self) -> Option<u32> {
-        let m = self.mob.clone();
-        let p = m.position;
-        let b = m.bounds();
+        let p = self.mob.position;
+        let b = self.mob.bounds();
         let (lo, hi) = (b.min_position(), b.max_position());
+        let in_water = self.mob.in_water;
+        let can_float = self.mob.can_float;
+        let on_ground = self.mob.on_ground;
+        let stands_on_lava = self.mob.stands_on_lava;
         match self.eval {
             Evaluator::Swim { .. } => {
                 return Some(self.node(
@@ -621,7 +911,7 @@ impl<'a, 'w> Finder<'a, 'w> {
                     lo.z.floor() as i32,
                 ));
             }
-            Evaluator::Amphibious { .. } if m.in_water => {
+            Evaluator::Amphibious { .. } if in_water => {
                 return Some(self.start_node(
                     lo.x.floor() as i32,
                     (lo.y + 0.5).floor() as i32,
@@ -631,7 +921,7 @@ impl<'a, 'w> Finder<'a, 'w> {
             Evaluator::Fly => {
                 let (bx, bz) = (p.x.floor() as i32, p.z.floor() as i32);
                 let mut start_y;
-                if m.can_float && m.in_water {
+                if can_float && in_water {
                     start_y = p.y.floor() as i32;
                     while &*self.w.facts.get(self.w.world.block(bx, start_y, bz)).name
                         == "minecraft:water"
@@ -658,13 +948,13 @@ impl<'a, 'w> Finder<'a, 'w> {
         let (bx, bz) = (p.x.floor() as i32, p.z.floor() as i32);
         let mut start_y = p.y.floor() as i32;
         let fluid_at = |s: &Self, y: i32| s.fluid(bx, y, bz);
-        if !(m.stands_on_lava && fluid_at(self, start_y) == Fluid::Lava) {
-            if m.can_float && fluid_at(self, start_y) == Fluid::Water {
+        if !(stands_on_lava && fluid_at(self, start_y) == Fluid::Lava) {
+            if can_float && fluid_at(self, start_y) == Fluid::Water {
                 while fluid_at(self, start_y) == Fluid::Water {
                     start_y += 1;
                 }
                 start_y -= 1;
-            } else if m.on_ground {
+            } else if on_ground {
                 start_y = (p.y + 0.5).floor() as i32;
             } else {
                 let mut y = (p.y + 1.0).floor() as i32;
@@ -678,7 +968,7 @@ impl<'a, 'w> Finder<'a, 'w> {
                 }
             }
         } else {
-            while m.stands_on_lava && fluid_at(self, start_y) == Fluid::Lava {
+            while stands_on_lava && fluid_at(self, start_y) == Fluid::Lava {
                 start_y += 1;
             }
             start_y -= 1;
@@ -829,13 +1119,14 @@ impl<'a, 'w> Finder<'a, 'w> {
         if ak != PathType::Open && ak != PathType::Walkable {
             return Some(above);
         }
-        let cx = f64::from(x - dir.0) + 0.5;
-        let cz = f64::from(z - dir.1) + 0.5;
-        let half = f64::from(self.mob.width) / 2.0;
+        let (ox, oz) = (x - dir.0, z - dir.1);
+        let cx = f64::from(ox) + 0.5;
+        let cz = f64::from(oz) + 0.5;
+        let half = f64::from(self.mob.width) * 0.5;
         let grow = Aabb::new(
             Vec3::new(
                 cx - half,
-                self.floor_level(cx.floor() as i32, y + 1, cz.floor() as i32) + 0.001,
+                self.floor_level(ox, y + 1, oz) + 0.001,
                 cz - half,
             ),
             Vec3::new(
@@ -1276,6 +1567,7 @@ impl<'a, 'w> Finder<'a, 'w> {
         self.nodes[node as usize].heap = i as i32;
     }
     // --- PathFinder.findPath ------------------------------------------------
+    #[inline]
     fn best_h(&self, n: u32, targets: &mut [Target]) -> f32 {
         let mut best = f32::MAX;
         let node = &self.nodes[n as usize];
@@ -1327,6 +1619,7 @@ impl<'a, 'w> Finder<'a, 'w> {
             let n = &self.nodes[from as usize];
             (n.x, n.y, n.z)
         };
+        let reach_f = reach_range as f32;
         while !self.heap.is_empty() {
             count += 1;
             if count >= max_visited {
@@ -1335,10 +1628,13 @@ impl<'a, 'w> Finder<'a, 'w> {
             let current = self.heap_pop();
             self.nodes[current as usize].closed = true;
             let mut any = false;
-            for t in targets.iter_mut() {
-                if self.nodes[current as usize].manhattan(t.x, t.y, t.z) <= reach_range as f32 {
-                    t.reached = true;
-                    any = true;
+            {
+                let cur = &self.nodes[current as usize];
+                for t in targets.iter_mut() {
+                    if cur.manhattan(t.x, t.y, t.z) <= reach_f {
+                        t.reached = true;
+                        any = true;
+                    }
                 }
             }
             if any {
@@ -1355,36 +1651,37 @@ impl<'a, 'w> Finder<'a, 'w> {
                 Evaluator::Swim { .. } => self.swim_neighbors(current, &mut neighbors),
                 Evaluator::Fly => self.fly_neighbors(current, &mut neighbors),
             }
+            let (cx, cy, cz, cg, cw) = {
+                let c = &self.nodes[current as usize];
+                (c.x, c.y, c.z, c.g, c.walked)
+            };
             for &neighbor in &neighbors {
-                let (cx, cy, cz, cg, cw) = {
-                    let c = &self.nodes[current as usize];
-                    (c.x, c.y, c.z, c.g, c.walked)
+                let (distance, cost_malus, old_g, in_open) = {
+                    let n = &self.nodes[neighbor as usize];
+                    (n.distance(cx, cy, cz), n.cost_malus, n.g, n.heap >= 0)
                 };
-                let distance = self.nodes[neighbor as usize].distance(cx, cy, cz);
                 let walked = cw + distance;
                 self.nodes[neighbor as usize].walked = walked;
-                let tentative = cg + distance + self.nodes[neighbor as usize].cost_malus;
-                let in_open = self.nodes[neighbor as usize].heap >= 0;
-                if walked < max_path_length
-                    && (!in_open || tentative < self.nodes[neighbor as usize].g)
-                {
-                    self.nodes[neighbor as usize].came_from = Some(current);
-                    self.nodes[neighbor as usize].g = tentative;
+                let tentative = cg + distance + cost_malus;
+                if walked < max_path_length && (!in_open || tentative < old_g) {
                     let h = self.best_h(neighbor, &mut targets) * 1.5;
-                    self.nodes[neighbor as usize].h = h;
+                    let n = &mut self.nodes[neighbor as usize];
+                    n.came_from = Some(current);
+                    n.g = tentative;
+                    n.h = h;
                     if in_open {
                         self.change_cost(neighbor, tentative + h);
                     } else {
-                        self.nodes[neighbor as usize].f = tentative + h;
+                        n.f = tentative + h;
                         self.heap_insert(neighbor);
                     }
                 }
             }
         }
-        let reached: Vec<&Target> = targets.iter().filter(|t| t.reached).collect();
+        let any_reached = targets.iter().any(|t| t.reached);
         let build = |s: &Self, t: &Target, reached: bool| -> Option<Path> {
             let mut n = t.best?;
-            let mut nodes = vec![];
+            let mut nodes = Vec::new();
             loop {
                 let node = &s.nodes[n as usize];
                 nodes.push(PathNode {
@@ -1401,9 +1698,10 @@ impl<'a, 'w> Finder<'a, 'w> {
             nodes.reverse();
             Some(Path::new(nodes, t.pos, reached))
         };
-        if !reached.is_empty() {
-            reached
+        if any_reached {
+            targets
                 .iter()
+                .filter(|t| t.reached)
                 .filter_map(|t| build(&self, t, true))
                 .min_by_key(|p| p.nodes.len())
         } else {

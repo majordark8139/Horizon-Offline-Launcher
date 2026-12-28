@@ -77,6 +77,7 @@ impl Columns {
         self
     }
     /// The search field, under the mark.
+    #[inline]
     pub(crate) fn search(&self) -> [f32; 4] {
         [
             self.side_x,
@@ -86,18 +87,22 @@ impl Columns {
         ]
     }
     /// The search field's clear button, at its right end.
+    #[inline]
     pub(crate) fn clear(&self) -> [f32; 4] {
         let [x, y, w, h] = self.search();
         [x + w - h, y, h, h]
     }
     /// Room for vanilla's scroller, whose thumb is 32 high and 8 short of its track.
+    #[inline]
     pub(crate) fn scrolls(&self) -> bool {
         self.bottom - self.top >= 40.0
     }
+    #[inline]
     pub(crate) fn bar_x(&self) -> f32 {
         self.plate[0] + self.plate[2] - 8.0 - style::SCROLLER_W
     }
     /// A page in the page list, under the search field.
+    #[inline]
     pub(crate) fn page(&self, i: usize) -> [f32; 4] {
         [
             self.side_x,
@@ -107,6 +112,7 @@ impl Columns {
         ]
     }
     /// Done (`0`), and Undo over it (`1`): under the page list, level with the strip.
+    #[inline]
     pub(crate) fn button(&self, i: usize) -> [f32; 4] {
         let foot = self.dock[1] + self.dock[3] - style::BUTTON_H;
         let y = if i == 0 {
@@ -117,16 +123,19 @@ impl Columns {
         [self.side_x, y, style::CONTROL_W, style::BUTTON_H]
     }
     /// A row's control column: its button, tick box or slider.
+    #[inline]
     pub(crate) fn track(&self) -> (f32, f32) {
         let x = self.list_x + self.list_w - style::INSET - style::CONTROL_W;
         (x, style::CONTROL_W)
     }
     /// A slider's value for the pointer at `x`: the handle's middle follows it.
+    #[inline]
     pub(crate) fn slider_at(&self, x: f32) -> f32 {
         let (tx, tw) = self.track();
         ((x - tx - 5.0) / (tw - 10.0)).clamp(0.0, 1.0)
     }
     /// A row's whole width at `y`.
+    #[inline]
     pub(crate) fn row(&self, y: f32) -> [f32; 4] {
         [self.list_x, y, self.list_w, style::ROW]
     }
@@ -143,6 +152,7 @@ pub(crate) struct Line<P, S> {
     pub(crate) setting: Option<S>,
 }
 impl<P, S> Line<P, S> {
+    #[inline]
     pub(crate) fn h(&self) -> f32 {
         match (&self.setting, self.group) {
             (Some(_), _) => style::ROW,

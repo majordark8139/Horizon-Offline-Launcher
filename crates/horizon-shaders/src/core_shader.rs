@@ -11,7 +11,7 @@
 //!   (renamed `hz_main`) runs, and `gl_VertexID` reads the glue's expression;
 //! - varyings get locations by name across the stages, the fragment output location 0.
 
-use std::collections::HashSet;
+use horizon_core::fast_hash::FxHashSet;
 use std::fmt::Write;
 
 use naga::ShaderStage;
@@ -98,7 +98,7 @@ fn expand(
         text: &str,
         dir: &str,
         include: &dyn Fn(&str) -> Option<String>,
-        seen: &mut HashSet<String>,
+        seen: &mut FxHashSet<String>,
         depth: u32,
         out: &mut String,
     ) -> Result<(), String> {
@@ -132,7 +132,7 @@ fn expand(
         Ok(())
     }
     let mut out = String::new();
-    walk(text, dir, include, &mut HashSet::new(), 0, &mut out)?;
+    walk(text, dir, include, &mut FxHashSet::default(), 0, &mut out)?;
     Ok(out)
 }
 
@@ -189,12 +189,16 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
+#[inline]
 fn is_ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// `text` with each whole identifier `from` written as `to`.
 fn replace_ident(text: &str, from: &str, to: &str) -> String {
+    if !text.contains(from) {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(from) {
@@ -508,7 +512,7 @@ fn compile(stage: ShaderStage, code: &str, defines: &[&str]) -> Result<naga::Mod
             .iter()
             .map(|e| {
                 let start = e.meta.to_range().map_or(0, |r| r.start);
-                let line = code[..start.min(code.len())].matches('\n').count() + 1;
+                let line = code[..start.min(code.len())].as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
                 let source = code.lines().nth(line - 1).unwrap_or("").trim();
                 format!("line {line} ({source}): {}", e.kind)
             })

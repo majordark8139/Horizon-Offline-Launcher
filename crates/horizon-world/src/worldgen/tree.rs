@@ -40,6 +40,7 @@ pub(crate) type NestedPlacer<'a, W, R> = dyn FnMut(
     ) -> TreeResult<bool, <W as FeatureWorld>::Error>
     + 'a;
 
+#[inline]
 pub(crate) fn world_error<E>(error: E) -> FeatureExecutionError<E> {
     FeatureExecutionError::Basic(FeatureError::World(error))
 }
@@ -586,8 +587,8 @@ impl TreeFeature {
                 bounds = Some(match bounds {
                     None => (p, p),
                     Some((lo, hi)) => (
-                        std::array::from_fn(|i| lo[i].min(p[i])),
-                        std::array::from_fn(|i| hi[i].max(p[i])),
+                        [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])],
+                        [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])],
                     ),
                 });
             }
@@ -706,30 +707,42 @@ pub(crate) struct Shape {
 }
 impl Shape {
     fn new(size: [i32; 3]) -> Self {
-        let len = size.iter().map(|v| *v as usize).product();
+        let len = (size[0] as usize) * (size[1] as usize) * (size[2] as usize);
         Self {
             size,
             bits: vec![false; len],
         }
     }
+    #[inline]
     fn index(&self, [x, y, z]: [i32; 3]) -> usize {
         ((x * self.size[1] + y) * self.size[2] + z) as usize
     }
+    #[inline]
     fn fill(&mut self, p: [i32; 3]) {
         let i = self.index(p);
         self.bits[i] = true;
     }
+    #[inline]
     fn full(&self, p: [i32; 3]) -> bool {
-        p.iter()
-            .zip(self.size)
-            .all(|(v, size)| (0..size).contains(v))
+        p[0] >= 0
+            && p[0] < self.size[0]
+            && p[1] >= 0
+            && p[1] < self.size[1]
+            && p[2] >= 0
+            && p[2] < self.size[2]
             && self.bits[self.index(p)]
     }
 }
 
 const MAX_TREE_SPAN: i64 = 512;
+#[inline]
 fn inside(low: [i32; 3], high: [i32; 3], p: [i32; 3]) -> bool {
-    (0..3).all(|i| p[i] >= low[i] && p[i] <= high[i])
+    p[0] >= low[0]
+        && p[0] <= high[0]
+        && p[1] >= low[1]
+        && p[1] <= high[1]
+        && p[2] >= low[2]
+        && p[2] <= high[2]
 }
 
 /// TreeFeature.updateLeaves: native bucketed breadth-first distance pass.
@@ -739,12 +752,20 @@ fn update_leaves<W: FeatureWorld, R>(
     low: [i32; 3],
     high: [i32; 3],
 ) -> TreeResult<Shape, W::Error> {
-    let span: [i64; 3] = std::array::from_fn(|i| i64::from(high[i]) - i64::from(low[i]) + 1);
-    if span.iter().any(|s| *s > MAX_TREE_SPAN) {
+    let sx = i64::from(high[0]) - i64::from(low[0]) + 1;
+    let sy = i64::from(high[1]) - i64::from(low[1]) + 1;
+    let sz = i64::from(high[2]) - i64::from(low[2]) + 1;
+    if sx > MAX_TREE_SPAN || sy > MAX_TREE_SPAN || sz > MAX_TREE_SPAN {
         return Err(FeatureExecutionError::WorkLimit);
     }
-    let mut shape = Shape::new(span.map(|v| v as i32));
-    let local = |p: [i32; 3]| -> [i32; 3] { std::array::from_fn(|i| p[i].wrapping_sub(low[i])) };
+    let mut shape = Shape::new([sx as i32, sy as i32, sz as i32]);
+    let local = |p: [i32; 3]| -> [i32; 3] {
+        [
+            p[0].wrapping_sub(low[0]),
+            p[1].wrapping_sub(low[1]),
+            p[2].wrapping_sub(low[2]),
+        ]
+    };
     let mut fixed = run.sets.decorations.to_vec();
     fixed.extend(run.sets.roots.to_vec());
     for p in fixed {
@@ -769,9 +790,10 @@ fn update_leaves<W: FeatureWorld, R>(
                 continue;
             }
             if smallest != 0 {
+                const DIST: [&str; 7] = ["0", "1", "2", "3", "4", "5", "6"];
                 let state = read(run.world, pos)?;
                 let updated = blocks
-                    .with(state, "distance", &smallest.to_string())
+                    .with(state, "distance", DIST[smallest])
                     .ok_or(FeatureExecutionError::InvalidState)?;
                 write(run.world, pos, updated, 19)?;
             }
@@ -830,7 +852,11 @@ pub(crate) fn update_shape_at_edge<W: FeatureWorld + PlacementContext>(
                         None
                     };
                     if let Some((direction, local)) = face {
-                        let p = std::array::from_fn(|i| start[i].wrapping_add(local[i]));
+                        let p = [
+                            start[0].wrapping_add(local[0]),
+                            start[1].wrapping_add(local[1]),
+                            start[2].wrapping_add(local[2]),
+                        ];
                         world
                             .update_shape_at_face(p, direction, flags)
                             .map_err(FeatureExecutionError::Query)?;

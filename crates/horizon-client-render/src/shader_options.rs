@@ -48,16 +48,19 @@ impl ShaderOptions {
     }
 
     /// The screen shown: the innermost opened, else the main one.
+    #[inline]
     pub fn screen(&self) -> &str {
         self.path.last().map_or("", String::as_str)
     }
 
+    #[inline]
     pub fn items(&self) -> &[ScreenItem] {
         self.screens
             .screen(self.screen())
             .map_or(&[], |(items, _)| items)
     }
 
+    #[inline]
     pub fn value(&self, name: &str) -> Option<&str> {
         self.chosen
             .get(name)
@@ -122,6 +125,7 @@ impl ShaderOptions {
     }
 
     /// Option `name` back at the pack's default.
+    #[inline]
     pub fn reset_option(&mut self, name: &str) {
         if self.chosen.remove(name).is_some() {
             self.changed = true;
@@ -188,7 +192,13 @@ impl ShaderOptions {
     pub fn comment(&self, key: &str) -> Option<Text> {
         self.lang
             .get(&format!("{key}.comment"))
-            .map(|c| Text::legacy(&c.replace("\\n", "\n")))
+            .map(|c| {
+                if c.contains("\\n") {
+                    Text::legacy(&c.replace("\\n", "\n"))
+                } else {
+                    Text::legacy(c)
+                }
+            })
     }
 
     /// `Name: value`, in the pack's words, the value yellow when it is not the default.
@@ -223,7 +233,11 @@ impl ShaderOptions {
                 .unwrap_or(value);
             let prefix = self.lang.get(&format!("prefix.{name}")).unwrap_or("");
             let suffix = self.lang.get(&format!("suffix.{name}")).unwrap_or("");
-            Text::legacy(&format!("{prefix}{text}{suffix}"))
+            if prefix.is_empty() && suffix.is_empty() {
+                Text::legacy(text)
+            } else {
+                Text::legacy(&format!("{prefix}{text}{suffix}"))
+            }
         };
         if self.chosen.contains_key(name) {
             shown.with_color(crate::text::YELLOW)

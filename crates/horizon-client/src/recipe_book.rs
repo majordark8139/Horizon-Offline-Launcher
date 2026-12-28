@@ -7,6 +7,7 @@ use crate::{
     crafting::{Ingredient, Placement, Recipe, Recipes},
     items::{ItemStack, Items},
 };
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 use horizon_world::loot::PackOverlay;
 use horizon_world::nbt::Tag;
 use std::collections::{BTreeSet, HashMap};
@@ -34,15 +35,19 @@ pub fn mod_categories(
             !namespace.is_empty()
                 && !path.is_empty()
                 && namespace.bytes().all(|byte| {
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_.-".contains(&byte)
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'.' | b'-')
                 })
                 && path.bytes().all(|byte| {
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"/_.-".contains(&byte)
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'/' | b'_' | b'.' | b'-')
                 })
         })
     };
     let mut categories = HashMap::new();
-    let mut ids = BTreeSet::new();
+    let mut ids = FxHashSet::default();
     for category in declarations {
         let reason = if !valid_id(&category.id) || category.id.starts_with("minecraft:") {
             Some("invalid or reserved category id")
@@ -86,6 +91,7 @@ impl BookType {
         Self::BlastFurnace,
         Self::Smoker,
     ];
+    #[inline]
     pub fn index(self) -> usize {
         self as usize
     }
@@ -466,9 +472,11 @@ impl Book {
         }
     }
     /// The entry of a display id.
+    #[inline]
     pub fn entry_of_display(&self, display: i32) -> Option<usize> {
         self.entries.iter().position(|e| e.display_id == display)
     }
+    #[inline]
     pub fn entry(&self, id: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -532,18 +540,21 @@ impl Book {
                         // component, the registry's component lookup listing the
                         // items of one component value together, the values in
                         // the order of their first item.
-                        let mut groups: Vec<(String, Vec<ItemStack>)> = Vec::new();
+                        let mut groups: Vec<Vec<ItemStack>> = Vec::new();
+                        let mut group_index: FxHashMap<String, usize> = FxHashMap::default();
                         for item in &items.registry_order {
                             let Some(fuel) = items.get(item).and_then(|i| i.fuel.as_ref()) else {
                                 continue;
                             };
                             let key = format!("{fuel:?}");
-                            match groups.iter_mut().find(|g| g.0 == key) {
-                                Some(group) => group.1.push(ItemStack::new(item, 1)),
-                                None => groups.push((key, vec![ItemStack::new(item, 1)])),
+                            if let Some(&idx) = group_index.get(&key) {
+                                groups[idx].push(ItemStack::new(item, 1));
+                            } else {
+                                group_index.insert(key, groups.len());
+                                groups.push(vec![ItemStack::new(item, 1)]);
                             }
                         }
-                        let fuels = groups.into_iter().flat_map(|g| g.1).collect();
+                        let fuels = groups.into_iter().flatten().collect();
                         out.push(GhostSlot {
                             target: GhostTarget::Fuel,
                             items: fuels,
@@ -651,14 +662,14 @@ impl ClientBook {
     /// collection per entry without a group or per group, in the order the
     /// known displays iterate; the search tab lists its categories in turn.
     pub fn collections(&self, book: &Book, book_type: BookType, tab: Tab) -> Vec<Collection> {
-        let by_display: HashMap<i32, usize> = book
+        let by_display: FxHashMap<i32, usize> = book
             .entries
             .iter()
             .enumerate()
             .map(|(i, e)| (e.display_id, i))
             .collect();
-        let mut by_category: HashMap<Category, Vec<Collection>> = HashMap::new();
-        let mut groups: HashMap<(Category, String), (Category, usize)> = HashMap::new();
+        let mut by_category: FxHashMap<Category, Vec<Collection>> = FxHashMap::default();
+        let mut groups: FxHashMap<(Category, &str), usize> = FxHashMap::default();
         for display in self.displays() {
             let Some(&i) = by_display.get(&display) else {
                 continue;
@@ -667,22 +678,26 @@ impl ClientBook {
             let list = by_category.entry(e.category).or_default();
             match &e.group {
                 None => list.push(Collection { entries: vec![i] }),
-                Some(g) => match groups.get(&(e.category, g.clone())) {
-                    Some(&(_, at)) => list[at].entries.push(i),
+                Some(g) => match groups.get(&(e.category, g.as_str())) {
+                    Some(&at) => list[at].entries.push(i),
                     None => {
-                        groups.insert((e.category, g.clone()), (e.category, list.len()));
+                        groups.insert((e.category, g.as_str()), list.len());
                         list.push(Collection { entries: vec![i] });
                     }
                 },
             }
         }
-        let categories: Vec<Category> = match tab {
-            Tab::Search => book_type.search_categories().to_vec(),
-            Tab::Category(c) => vec![c],
+        let single;
+        let categories: &[Category] = match tab {
+            Tab::Search => book_type.search_categories(),
+            Tab::Category(c) => {
+                single = [c];
+                &single
+            }
         };
         categories
-            .into_iter()
-            .flat_map(|c| by_category.remove(&c).unwrap_or_default())
+            .iter()
+            .flat_map(|c| by_category.remove(c).unwrap_or_default())
             .collect()
     }
 }
@@ -761,15 +776,14 @@ impl RecipeIndex {
         let dir = root.join("data/minecraft/recipe");
         // NeoForge's load conditions: the book lists only what loaded; a
         // recipe gated on an absent mod isn't in the manager either.
-        let mods: Vec<String> = {
-            let mut mods = horizon_items::content_namespaces::mod_ids(root);
-            if !mods.iter().any(|m| m == "minecraft") {
-                mods.push("minecraft".to_owned());
-            }
+        let mods: FxHashSet<String> = {
+            let mut mods: FxHashSet<String> =
+                horizon_items::content_namespaces::mod_ids(root).into_iter().collect();
+            mods.insert("minecraft".to_owned());
             mods
         };
         let conditions_hold = |v: &serde_json::Value| {
-            horizon_world::conditions::conditions_hold(v, &|id: &str| mods.iter().any(|m| m == id))
+            horizon_world::conditions::conditions_hold(v, &|id: &str| mods.contains(id))
         };
         // The whole folder, `brewing/` under it too, in id order
         // (`SimpleJsonResourceReloadListener` walks it recursively): a
@@ -799,12 +813,26 @@ impl RecipeIndex {
                 }));
             }
         }
+        let mut source_index: Option<FxHashMap<String, usize>> = None;
         for (id, files) in overlay.kind("recipe") {
             match serde_json::from_slice::<serde_json::Value>(PackOverlay::top(files)) {
-                Ok(v) => match sources.iter_mut().find(|(n, _)| n == id) {
-                    Some(slot) => slot.1 = v,
-                    None => sources.push((id.to_owned(), v)),
-                },
+                Ok(v) => {
+                    let index = source_index.get_or_insert_with(|| {
+                        sources
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (n, _))| (n.clone(), i))
+                            .collect()
+                    });
+                    match index.get(id).copied() {
+                        Some(slot) => sources[slot].1 = v,
+                        None => {
+                            let slot = sources.len();
+                            sources.push((id.to_owned(), v));
+                            index.insert(id.to_owned(), slot);
+                        }
+                    }
+                }
                 Err(e) => log::warn!("Horizon: pack recipe {id} not shown in the book: {e}"),
             }
         }
@@ -828,21 +856,26 @@ impl RecipeIndex {
         }
         Self { recipes }
     }
+    #[inline]
     pub fn contains(&self, id: &str) -> bool {
         self.recipes.contains_key(id)
     }
+    #[inline]
     pub fn special(&self, id: &str) -> bool {
         self.recipes.get(id).is_some_and(|r| r.special)
     }
+    #[inline]
     pub fn displays(&self, id: &str) -> usize {
         self.recipes.get(id).map_or(0, |r| r.displays)
     }
     /// The crafting station shown on its displays' toast, when unlocking it
     /// shows one (`Recipe.showNotification`).
+    #[inline]
     pub fn toast_station(&self, id: &str) -> Option<&'static str> {
         self.recipes.get(id).filter(|r| r.notify).map(|r| r.station)
     }
     /// The result item id its file names (none for trims).
+    #[inline]
     pub fn result(&self, id: &str) -> Option<&str> {
         self.recipes.get(id).and_then(|r| r.result.as_deref())
     }
@@ -865,6 +898,7 @@ impl RecipeIndex {
             })
             .map(|(id, _)| id.as_str())
     }
+    #[inline]
     pub fn first_display(&self, id: &str) -> Option<i32> {
         self.recipes
             .get(id)

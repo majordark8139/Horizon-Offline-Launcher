@@ -11,7 +11,7 @@ use crate::{
     registry::{BlockRegistry, BlockStateId, BlockTableFile},
     worldgen::tags::TagDefinitions,
 };
-use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
+use horizon_core::{fast_hash::FxHashMap, geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape}};
 use serde_json::Value;
 use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
 #[path = "data/cache.rs"]
@@ -163,16 +163,19 @@ impl BlockSet {
     pub fn with_capacity(blocks: usize) -> Self {
         Self(vec![0; blocks.div_ceil(64)])
     }
+    #[inline]
     pub fn insert(&mut self, block: BlockId) {
         let i = block.0 as usize;
-        if i / 64 >= self.0.len() {
-            self.0.resize(i / 64 + 1, 0);
+        let word = i >> 6;
+        if word >= self.0.len() {
+            self.0.resize(word + 1, 0);
         }
-        self.0[i / 64] |= 1 << (i % 64);
+        self.0[word] |= 1 << (i & 63);
     }
+    #[inline]
     pub fn contains(&self, block: BlockId) -> bool {
         let i = block.0 as usize;
-        self.0.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+        self.0.get(i >> 6).is_some_and(|w| w & (1 << (i & 63)) != 0)
     }
 }
 
@@ -212,9 +215,11 @@ pub struct BlockData {
     pub dynamic_shape: bool,
 }
 impl BlockData {
+    #[inline]
     pub fn is(&self, class: Class) -> bool {
         self.class == class || self.classes.contains(class)
     }
+    #[inline]
     pub fn implements(&self, interface: Interface) -> bool {
         self.interfaces & interface.mask() != 0
     }
@@ -592,14 +597,16 @@ fn read_json(path: &Path) -> io::Result<Value> {
     serde_json::from_slice(&fs::read(path)?).map_err(|e| invalid(e.to_string()))
 }
 
-fn interned(cache: &mut HashMap<String, Arc<str>>, text: &str) -> Arc<str> {
-    cache
-        .entry(text.to_owned())
-        .or_insert_with(|| Arc::from(text))
-        .clone()
+fn interned(cache: &mut FxHashMap<String, Arc<str>>, text: &str) -> Arc<str> {
+    if let Some(existing) = cache.get(text) {
+        return existing.clone();
+    }
+    let arc: Arc<str> = Arc::from(text);
+    cache.insert(text.to_owned(), arc.clone());
+    arc
 }
 
-fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetType> {
+fn set_type(value: &Value, cache: &mut FxHashMap<String, Arc<str>>) -> Option<SetType> {
     let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
     Some(SetType {
         name: value.get("name")?.as_str()?.into(),
@@ -892,7 +899,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .and_then(Value::as_i64)
             .unwrap_or(0) as i32
     };
-    let mut strings = HashMap::new();
+    let mut strings = FxHashMap::default();
     let mut blocks = Vec::with_capacity(table.block_count());
     for (index, json) in blocks_json.iter().enumerate() {
         let block = BlockId(index as u16);
@@ -940,7 +947,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             None => field("type").and_then(|t| set_type(t, &mut strings)),
         }
         .map(Arc::new);
-        let text = |value: Option<&Value>, strings: &mut HashMap<String, Arc<str>>| {
+        let text = |value: Option<&Value>, strings: &mut FxHashMap<String, Arc<str>>| {
             value.and_then(Value::as_str).map(|s| interned(strings, s))
         };
         let gate_open = text(wood.and_then(|w| w.get("fenceGateOpen")), &mut strings);
@@ -1054,30 +1061,32 @@ fn build_with_gameplay<G: GameplayStateSource>(
         else {
             continue;
         };
-        let classes: Vec<&str> = binding["class"]
+        let (mut kind, mut rank, mut game_master) = (ItemKind::Other, 0u8, false);
+        for class in binding["class"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .collect();
-        let has = |name: &str| classes.contains(&name);
-        let kind = if has("HangingSignItem") {
-            ItemKind::HangingSign
-        } else if has("StandingAndWallBlockItem") {
-            ItemKind::StandingAndWall
-        } else if has("DoubleHighBlockItem") {
-            ItemKind::DoubleHigh
-        } else if has("ScaffoldingBlockItem") {
-            ItemKind::Scaffolding
-        } else if has("PlaceOnWaterBlockItem") {
-            ItemKind::PlaceOnWater
-        } else if has("SolidBucketItem") {
-            ItemKind::SolidBucket
-        } else if has("BlockItem") {
-            ItemKind::Block
-        } else {
-            ItemKind::Other
-        };
+        {
+            let candidate = match class {
+                "HangingSignItem" => (ItemKind::HangingSign, 7),
+                "StandingAndWallBlockItem" => (ItemKind::StandingAndWall, 6),
+                "DoubleHighBlockItem" => (ItemKind::DoubleHigh, 5),
+                "ScaffoldingBlockItem" => (ItemKind::Scaffolding, 4),
+                "PlaceOnWaterBlockItem" => (ItemKind::PlaceOnWater, 3),
+                "SolidBucketItem" => (ItemKind::SolidBucket, 2),
+                "BlockItem" => (ItemKind::Block, 1),
+                "GameMasterBlockItem" => {
+                    game_master = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if candidate.1 > rank {
+                kind = candidate.0;
+                rank = candidate.1;
+            }
+        }
         items.insert(
             item.clone(),
             ItemBinding {
@@ -1092,7 +1101,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
                     _ => None,
                 },
                 kind,
-                game_master: has("GameMasterBlockItem"),
+                game_master,
             },
         );
     }
@@ -1178,6 +1187,7 @@ pub const INSTRUMENTS: [&str; 27] = [
     "custom_head",
 ];
 /// `NoteBlockInstrument.worksAboveNoteBlock` (mob heads and custom heads).
+#[inline]
 pub fn instrument_works_above(index: u8) -> bool {
     index >= 20
 }

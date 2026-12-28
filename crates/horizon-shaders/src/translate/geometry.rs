@@ -9,7 +9,7 @@
 //! The geometry stage runs once per output corner; the image and buffer writes it makes as
 //! statements run in one of them only (`hz_primary`).
 
-use std::collections::BTreeSet;
+use horizon_core::fast_hash::FxHashSet;
 use std::fmt::Write;
 
 use super::scan::{QUALIFIERS, STORAGE, significant};
@@ -247,7 +247,7 @@ fn combine(
     // The geometry stage's interface.
     let mut gs_ins: Vec<(String, String)> = Vec::new();
     let mut gs_outs: Vec<(String, String)> = Vec::new();
-    let mut gs_buffers = BTreeSet::new();
+    let mut gs_buffers = FxHashSet::default();
     let mut max_vertices = None;
     let mut gs_text: Vec<String> = gs_tokens.iter().map(|t| t.to_string()).collect();
     for s in &gs {
@@ -292,22 +292,32 @@ fn combine(
         return Err(error("the geometry stage has no `max_vertices`".into()));
     };
     for (i, t) in gs_tokens.iter().enumerate() {
-        let prev = (0..i).rev().find(|&j| significant(gs_tokens[j]));
-        let next = (i + 1..gs_tokens.len()).find(|&j| significant(gs_tokens[j]));
-        let called = next.is_some_and(|j| gs_tokens[j] == "(");
         match *t {
-            "EmitVertex" if called => gs_text[i] = "hz_emit".into(),
-            "EndPrimitive" if called => gs_text[i] = "hz_end".into(),
+            "EmitVertex" | "EndPrimitive" | "main" => {
+                let next = (i + 1..gs_tokens.len()).find(|&j| significant(gs_tokens[j]));
+                if next.is_some_and(|j| gs_tokens[j] == "(") {
+                    gs_text[i] = match *t {
+                        "EmitVertex" => "hz_emit",
+                        "EndPrimitive" => "hz_end",
+                        _ => "hz_gs_main",
+                    }
+                    .into();
+                }
+            }
             "gl_in" => gs_text[i] = "hz_gl_in".into(),
-            "gl_Position" if prev.is_some_and(|j| gs_tokens[j] == ".") => gs_text[i] = "p".into(),
-            "main" if called => gs_text[i] = "hz_gs_main".into(),
+            "gl_Position" => {
+                let prev = (0..i).rev().find(|&j| significant(gs_tokens[j]));
+                if prev.is_some_and(|j| gs_tokens[j] == ".") {
+                    gs_text[i] = "p".into();
+                }
+            }
             _ => {}
         }
     }
 
     // The vertex stage: its globals renamed, its outputs plain globals, its buffer blocks the
     // geometry stage's.
-    let mut defined: BTreeSet<String> = BTreeSet::new();
+    let mut defined: FxHashSet<String> = FxHashSet::default();
     let mut vs_outs: Vec<(String, String)> = Vec::new();
     let mut vs_attributes: Vec<(String, String)> = Vec::new();
     let mut vs_text: Vec<String> = vs_tokens.iter().map(|t| t.to_string()).collect();
@@ -344,13 +354,21 @@ fn combine(
     if chunk_fade.is_some() {
         defined.insert("mc_chunkFade".to_owned());
     }
-    let renamed: BTreeSet<&str> = defined
+    let renamed: FxHashSet<&str> = defined
         .iter()
         .map(String::as_str)
         .chain(vs_outs.iter().map(|(n, _)| n.as_str()))
         .collect();
     for (i, t) in vs_tokens.iter().enumerate() {
-        if vs_text[i] != *t {
+        let is_hit = matches!(
+            *t,
+            "gl_Position"
+                | "gl_VertexID"
+                | "gl_VertexIndex"
+                | "gl_InstanceID"
+                | "gl_InstanceIndex"
+        ) || renamed.contains(t);
+        if !is_hit || vs_text[i] != *t {
             continue;
         }
         let prev = (0..i).rev().find(|&j| significant(vs_tokens[j]));
@@ -365,7 +383,7 @@ fn combine(
         } else if matches!(*t, "gl_InstanceID" | "gl_InstanceIndex") {
             // The game draws terrain uninstanced; this invocation's instance is a triangle.
             vs_text[i] = "0".into();
-        } else if renamed.contains(t) {
+        } else {
             vs_text[i] = format!("hz_vs_{t}");
         }
     }
@@ -493,6 +511,7 @@ fn combine(
 }
 
 /// Functions whose calls write memory other invocations see.
+#[inline]
 fn writes(name: &str) -> bool {
     name == "imageStore" || name.starts_with("imageAtomic") || name.starts_with("atomic")
 }
@@ -502,13 +521,13 @@ fn writes(name: &str) -> bool {
 /// `(hz_primary ? imageAtomicOr(i, p, v) : imageLoad(i, p).x)`, `(hz_primary ? atomicAdd(m, v) : m)`.
 fn once(text: &mut [String], tokens: &[&str]) {
     for (i, &t) in tokens.iter().enumerate() {
+        if !writes(t) || text[i] != t {
+            continue;
+        }
         let open = (i + 1..tokens.len()).find(|&j| significant(tokens[j]));
         let Some(open) = open.filter(|&j| tokens[j] == "(") else {
             continue;
         };
-        if !writes(t) || text[i] != t {
-            continue;
-        }
         let prev = (0..i).rev().find(|&j| significant(tokens[j]));
         if prev.is_none_or(|j| matches!(tokens[j], ";" | "{" | "}" | ")" | "else")) {
             // A whole if/else, so that an `else` after the statement stays the pack's.
@@ -547,6 +566,7 @@ fn once(text: &mut [String], tokens: &[&str]) {
 }
 
 /// `vec3[2]` or `vec3` → (`vec3`, `[2]`).
+#[inline]
 fn split_type(ty: &str) -> (&str, &str) {
     match ty.find('[') {
         Some(at) => (&ty[..at], &ty[at..]),
@@ -557,7 +577,11 @@ fn split_type(ty: &str) -> (&str, &str) {
 /// Blanks a statement, keeping its new lines.
 fn blank(text: &mut [String], range: std::ops::Range<usize>) {
     for t in &mut text[range] {
-        *t = t.chars().filter(|&c| c == '\n').collect();
+        if t.as_bytes().contains(&b'\n') {
+            t.retain(|c| c == '\n');
+        } else {
+            t.clear();
+        }
     }
 }
 

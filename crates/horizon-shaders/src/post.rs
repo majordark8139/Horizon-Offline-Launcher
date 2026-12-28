@@ -753,20 +753,25 @@ pub fn load_post(
         geometry: None,
         post: &mut post,
     };
+    let mut name_buf = String::with_capacity(16);
     for (group, base) in GROUPS {
-        let names: Vec<String> = if group == Group::Final {
-            vec![base.to_owned()]
-        } else {
-            std::iter::once(base.to_owned())
-                .chain((1..=99).map(|n| format!("{base}{n}")))
-                .collect()
-        };
         let target = match group {
             Group::Final => Target::Window,
             _ => Target::Buffers,
         };
-        for name in names {
-            if let Some(mut p) = loader.load(name, group, |v, f| translate_composite(v, f, target))
+        let max_n = if group == Group::Final { 0 } else { 99 };
+        for n in 0..=max_n {
+            name_buf.clear();
+            name_buf.push_str(base);
+            if n > 0 {
+                use std::fmt::Write as _;
+                let _ = write!(&mut name_buf, "{n}");
+            }
+            if !loader.may_have(&name_buf, group) {
+                continue;
+            }
+            if let Some(mut p) =
+                loader.load(name_buf.clone(), group, |v, f| translate_composite(v, f, target))
             {
                 // `blend.<program>` blends every buffer the program writes. Iris 1.11.7, probed:
                 // it applies to begin, prepare, deferred and composite programs, and
@@ -1097,22 +1102,34 @@ fn load_shadow(
         // (`shadowDistance` and `sunPathRotation` probed, #10490), and nothing else of them
         // (nothing else was probed). The other shadow programs' files were not probed; they are
         // read as `shadow`, formats only.
-        let names = ["shadow", "shadow_water", "shadow_entities", "shadow_block"]
-            .map(str::to_owned)
-            .into_iter()
-            .chain(std::iter::once("shadowcomp".to_owned()))
-            .chain((1..=99).map(|n| format!("shadowcomp{n}")));
-        for name in names {
+        for name in ["shadow", "shadow_water", "shadow_entities", "shadow_block"] {
             // `shadow.fsh`'s shadow settings count too (`Config::read_formats_and_shadow`).
-            let shadow = name == "shadow";
-            loader.read_formats(&name, shadow);
+            loader.read_formats(name, name == "shadow");
+        }
+        let mut name_buf = String::with_capacity(16);
+        for n in 0..=99 {
+            name_buf.clear();
+            name_buf.push_str("shadowcomp");
+            if n > 0 {
+                use std::fmt::Write as _;
+                let _ = write!(&mut name_buf, "{n}");
+            }
+            loader.read_formats(&name_buf, false);
         }
         return;
     }
-    let names =
-        std::iter::once("shadowcomp".to_owned()).chain((1..=99).map(|n| format!("shadowcomp{n}")));
-    for name in names {
-        let program = loader.load(name, Group::ShadowComp, |v, f| {
+    let mut name_buf = String::with_capacity(16);
+    for n in 0..=99 {
+        name_buf.clear();
+        name_buf.push_str("shadowcomp");
+        if n > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut name_buf, "{n}");
+        }
+        if !loader.may_have(&name_buf, Group::ShadowComp) {
+            continue;
+        }
+        let program = loader.load(name_buf.clone(), Group::ShadowComp, |v, f| {
             translate_composite(v, f, Target::Buffers)
         });
         loader.post.shadow_comp.extend(program);
@@ -1200,17 +1217,76 @@ struct Loader<'a> {
 impl Loader<'_> {
     /// The pack has both stages of the program `name` in this folder, and doesn't turn it off
     /// (`program.<name>.enabled`), as `load` reads them.
+    fn path_prefix(&self, name: &str) -> (String, usize, usize) {
+        let mut path = String::with_capacity(self.folder.len() + 1 + name.len() + 6);
+        if !self.folder.is_empty() {
+            path.push_str(self.folder);
+            path.push('/');
+        }
+        let prefix = path.len();
+        path.push_str(name);
+        let stem = path.len();
+        (path, prefix, stem)
+    }
+
+    fn may_have(&self, name: &str, group: Group) -> bool {
+        let (mut path, _, stem) = self.path_prefix(name);
+        if group != Group::Setup {
+            path.push_str(".fsh");
+            let has_fsh = self.pack.exists(&path);
+            if has_fsh {
+                path.truncate(stem);
+                path.push_str(".vsh");
+                if self.pack.exists(&path) {
+                    return true;
+                }
+            }
+        }
+        let composite = matches!(
+            group,
+            Group::Setup
+                | Group::Begin
+                | Group::Prepare
+                | Group::Deferred
+                | Group::Composite
+                | Group::ShadowComp
+        );
+        if !composite {
+            return false;
+        }
+        path.truncate(stem);
+        path.push_str(".csh");
+        if self.pack.exists(&path) {
+            return true;
+        }
+        for c in 'a'..='z' {
+            path.truncate(stem);
+            path.push('_');
+            path.push(c);
+            path.push_str(".csh");
+            if self.pack.exists(&path) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn has(&self, name: &str) -> bool {
-        ["vsh", "fsh"].iter().all(|ext| match self.folder {
-            "" => self.pack.exists(&format!("{name}.{ext}")),
-            f => self.pack.exists(&format!("{f}/{name}.{ext}")),
-        }) && enabled(
-            self.properties,
-            self.folder,
-            name,
-            &self.options,
-            &self.switches,
-        )
+        let (mut path, _, stem) = self.path_prefix(name);
+        path.push_str(".vsh");
+        if !self.pack.exists(&path) {
+            return false;
+        }
+        path.truncate(stem);
+        path.push_str(".fsh");
+        self.pack.exists(&path)
+            && enabled(
+                self.properties,
+                self.folder,
+                name,
+                &self.options,
+                &self.switches,
+            )
     }
 
     /// The program `name` translated by `translate`, or `None` when it is missing, disabled or
@@ -1365,22 +1441,27 @@ impl Loader<'_> {
     /// enabled: those of its fragment shader, as [`Self::load`] reads them; with `shadow`, its
     /// shadow settings too.
     fn read_formats(&mut self, name: &str, shadow: bool) {
-        let path = |ext: &str| match self.folder {
-            "" => format!("{name}.{ext}"),
-            f => format!("{f}/{name}.{ext}"),
-        };
-        let (vsh, fsh) = (path("vsh"), path("fsh"));
-        let on = enabled(
-            self.properties,
-            self.folder,
-            name,
-            &self.options,
-            &self.switches,
-        );
-        if !on || !self.pack.exists(&fsh) || !self.pack.exists(&vsh) {
+        let (mut path, _, stem) = self.path_prefix(name);
+        path.push_str(".fsh");
+        if !self.pack.exists(&path) {
             return;
         }
-        let fragment = self.preprocess(&fsh);
+        path.truncate(stem);
+        path.push_str(".vsh");
+        if !self.pack.exists(&path)
+            || !enabled(
+                self.properties,
+                self.folder,
+                name,
+                &self.options,
+                &self.switches,
+            )
+        {
+            return;
+        }
+        path.truncate(stem);
+        path.push_str(".fsh");
+        let fragment = self.preprocess(&path);
         if shadow {
             self.post.config.read_formats_and_shadow(&fragment);
         } else {
@@ -1512,24 +1593,28 @@ impl Loader<'_> {
     /// The compute programs of composite-style program `name` that are on and translate.
     fn compute(&mut self, name: &str) -> Vec<(String, ComputeProgram)> {
         let mut out = Vec::new();
-        let names =
-            std::iter::once(name.to_owned()).chain(('a'..='z').map(|c| format!("{name}_{c}")));
-        for name in names {
-            let path = match self.folder {
-                "" => format!("{name}.csh"),
-                f => format!("{f}/{name}.csh"),
-            };
-            if !self.pack.exists(&path)
-                || !enabled(
-                    self.properties,
-                    self.folder,
-                    &name,
-                    &self.options,
-                    &self.switches,
-                )
-            {
+        let (mut path, prefix, stem) = self.path_prefix(name);
+        for suffix in [None].into_iter().chain(('a'..='z').map(Some)) {
+            path.truncate(stem);
+            if let Some(c) = suffix {
+                path.push('_');
+                path.push(c);
+            }
+            path.push_str(".csh");
+            if !self.pack.exists(&path) {
                 continue;
             }
+            let cname = &path[prefix..path.len() - 4];
+            if !enabled(
+                self.properties,
+                self.folder,
+                cname,
+                &self.options,
+                &self.switches,
+            ) {
+                continue;
+            }
+            let name = cname.to_owned();
             let pp = self.preprocess(&path);
             let problems = diagnostics(&pp);
             let notes = &mut self.post.notes;

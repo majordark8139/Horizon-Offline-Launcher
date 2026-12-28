@@ -29,69 +29,44 @@ impl BiomeZoom {
     /// XY states) instead of eight times, and the six-step tail is evaluated for
     /// all eight corners. Since `next(m, salt + offset) == next(m, salt) +
     /// offset`, each coordinate is folded into its step with one addition.
+    #[inline]
     pub fn quart_at_block(self, block: BlockPos) -> [i32; 3] {
-        let shifted = [block.x, block.y, block.z].map(|v| v.wrapping_sub(2));
-        let base = shifted.map(|v| v >> 2);
-        let fractions = shifted.map(|v| f64::from(v & 3) / 4.);
-        let coordinate = base.map(i64::from);
+        let sx = block.x.wrapping_sub(2);
+        let sy = block.y.wrapping_sub(2);
+        let sz = block.z.wrapping_sub(2);
+        let base = [sx >> 2, sy >> 2, sz >> 2];
+        let fx = f64::from(sx & 3) / 4.;
+        let fy = f64::from(sy & 3) / 4.;
+        let fz = f64::from(sz & 3) / 4.;
+        let cx0 = i64::from(base[0]);
+        let cy0 = i64::from(base[1]);
+        let cz0 = i64::from(base[2]);
         let seed = self.seed;
         const A: i64 = 6364136223846793005;
         const B: i64 = 1442695040888963407;
         let g = |m: i64| m.wrapping_mul(m.wrapping_mul(A).wrapping_add(B));
         let root = g(seed);
-        let m0: [i64; 2] =
-            std::array::from_fn(|x: usize| root.wrapping_add(coordinate[0].wrapping_add(x as i64)));
-        let m1: [[i64; 2]; 2] = std::array::from_fn(|x: usize| {
-            std::array::from_fn(|y: usize| {
-                g(m0[x]).wrapping_add(coordinate[1].wrapping_add(y as i64))
-            })
-        });
-        let m2: [[[i64; 2]; 2]; 2] = std::array::from_fn(|x: usize| {
-            std::array::from_fn(|y: usize| {
-                std::array::from_fn(|z: usize| {
-                    g(m1[x][y]).wrapping_add(coordinate[2].wrapping_add(z as i64))
-                })
-            })
-        });
-        let m3: [[[i64; 2]; 2]; 2] = std::array::from_fn(|x: usize| {
-            std::array::from_fn(|y: usize| {
-                std::array::from_fn(|z: usize| {
-                    g(m2[x][y][z]).wrapping_add(coordinate[0].wrapping_add(x as i64))
-                })
-            })
-        });
-        let m4: [[[i64; 2]; 2]; 2] = std::array::from_fn(|x: usize| {
-            std::array::from_fn(|y: usize| {
-                std::array::from_fn(|z: usize| {
-                    g(m3[x][y][z]).wrapping_add(coordinate[1].wrapping_add(y as i64))
-                })
-            })
-        });
-        let m5: [[[i64; 2]; 2]; 2] = std::array::from_fn(|x: usize| {
-            std::array::from_fn(|y: usize| {
-                std::array::from_fn(|z: usize| {
-                    g(m4[x][y][z]).wrapping_add(coordinate[2].wrapping_add(z as i64))
-                })
-            })
-        });
-        let m6: [[[i64; 2]; 2]; 2] = std::array::from_fn(|x: usize| {
-            std::array::from_fn(|y: usize| {
-                std::array::from_fn(|z: usize| g(m5[x][y][z]).wrapping_add(seed))
-            })
-        });
-        let m7: [[[i64; 2]; 2]; 2] = std::array::from_fn(|x: usize| {
-            std::array::from_fn(|y: usize| {
-                std::array::from_fn(|z: usize| g(m6[x][y][z]).wrapping_add(seed))
-            })
-        });
         let mut selected = base;
         let mut best = f64::INFINITY;
         for x in 0..2 {
+            let cx = cx0.wrapping_add(x as i64);
+            let m0 = g(root.wrapping_add(cx));
+            let base_dx = fx - x as f64;
             for y in 0..2 {
+                let cy = cy0.wrapping_add(y as i64);
+                let m1 = g(m0.wrapping_add(cy));
+                let base_dy = fy - y as f64;
                 for z in 0..2 {
-                    let dx = fractions[0] - x as f64 + fiddle(m5[x][y][z]);
-                    let dy = fractions[1] - y as f64 + fiddle(m6[x][y][z]);
-                    let dz = fractions[2] - z as f64 + fiddle(m7[x][y][z]);
+                    let cz = cz0.wrapping_add(z as i64);
+                    let m2 = m1.wrapping_add(cz);
+                    let m3 = g(m2).wrapping_add(cx);
+                    let m4 = g(m3).wrapping_add(cy);
+                    let m5 = g(m4).wrapping_add(cz);
+                    let m6 = g(m5).wrapping_add(seed);
+                    let m7 = g(m6).wrapping_add(seed);
+                    let dx = base_dx + fiddle(m5);
+                    let dy = base_dy + fiddle(m6);
+                    let dz = fz - z as f64 + fiddle(m7);
                     let distance = dz * dz + dy * dy + dx * dx;
                     if best > distance {
                         best = distance;
@@ -119,7 +94,11 @@ impl BiomeZoom {
         let g = |m: i64| m.wrapping_mul(m.wrapping_mul(A).wrapping_add(B));
         let root = g(seed);
         std::array::from_fn(|corner| {
-            let [x, y, z] = [(corner >> 2) & 1, (corner >> 1) & 1, corner & 1].map(|v| v as i64);
+            let [x, y, z] = [
+                ((corner >> 2) & 1) as i64,
+                ((corner >> 1) & 1) as i64,
+                (corner & 1) as i64,
+            ];
             let m0 = root.wrapping_add(coordinate[0].wrapping_add(x));
             let m1 = g(m0).wrapping_add(coordinate[1].wrapping_add(y));
             let m2 = g(m1).wrapping_add(coordinate[2].wrapping_add(z));
@@ -153,13 +132,16 @@ impl BiomeZoom {
 }
 
 /// Direct noise-biome lookup bypasses the eight-corner zoom.
+#[inline]
 pub fn noise_quart_at_block(block: BlockPos) -> [i32; 3] {
     [block.x, block.y, block.z].map(|v| v >> 2)
 }
 /// Java floors each double to a saturating int (NaN becomes zero) before shifting.
+#[inline]
 pub fn noise_quart_at_position(position: [f64; 3]) -> [i32; 3] {
     position.map(|v| (v.floor() as i32) >> 2)
 }
+#[inline]
 fn fiddle(seed: i64) -> f64 {
     (((seed >> 24) & 1023) as f64 / 1024. - 0.5) * 0.9
 }

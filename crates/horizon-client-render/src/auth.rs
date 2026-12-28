@@ -3,6 +3,7 @@
 //! online-mode servers need: authlib's MinecraftServicesSessionService.joinServer
 //! through the services discovery document. The access token stays in this
 //! process's memory: it is never logged, printed or written anywhere.
+use horizon_core::fast_hash::FxHashMap;
 use std::{
     path::Path,
     sync::{Arc, Mutex, OnceLock},
@@ -33,10 +34,23 @@ impl std::fmt::Debug for AuthSession {
 
 /// A UUID with or without dashes.
 pub fn parse_uuid(text: &str) -> Option<u128> {
-    let hex: String = text.chars().filter(|c| *c != '-').collect();
-    (hex.len() == 32)
-        .then(|| u128::from_str_radix(&hex, 16).ok())
-        .flatten()
+    let mut buf = [0u8; 32];
+    let mut len = 0usize;
+    for b in text.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        if len == 32 || !b.is_ascii() {
+            return None;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    if len != 32 {
+        return None;
+    }
+    let hex = std::str::from_utf8(&buf).ok()?;
+    u128::from_str_radix(hex, 16).ok()
 }
 
 impl AuthSession {
@@ -50,6 +64,7 @@ impl AuthSession {
         }
     }
 
+    #[inline]
     pub fn access_token(&self) -> &str {
         &self.access_token
     }
@@ -171,6 +186,7 @@ impl JoinError {
     }
     /// ClientHandshakePacketListenerImpl.authenticateServer's message: the
     /// key of the reason inside "disconnect.loginFailedInfo", or its text.
+    #[inline]
     pub fn reason(&self) -> Result<&'static str, &str> {
         match self {
             Self::Unavailable => Ok("disconnect.loginFailedInfo.serversUnavailable"),
@@ -344,6 +360,7 @@ impl std::fmt::Debug for ChatKeyPair {
 }
 impl ChatKeyPair {
     /// ProfileKeyPair.dueRefresh.
+    #[inline]
     pub fn due_refresh(&self, now: i64) -> bool {
         self.refreshed_after < now
     }
@@ -372,7 +389,10 @@ pub fn parse_instant(text: &str) -> Option<i64> {
     if !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let millis = format!("{fraction:0<3}")[..3].parse::<i64>().ok()?;
+    let fb = fraction.as_bytes();
+    let millis = i64::from(fb.first().copied().unwrap_or(b'0') - b'0') * 100
+        + i64::from(fb.get(1).copied().unwrap_or(b'0') - b'0') * 10
+        + i64::from(fb.get(2).copied().unwrap_or(b'0') - b'0');
     // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -456,8 +476,8 @@ struct ChatKeys {
     fetching: bool,
     next_try: Option<std::time::Instant>,
 }
-static CHAT_KEYS: std::sync::LazyLock<Mutex<std::collections::HashMap<u128, ChatKeys>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+static CHAT_KEYS: std::sync::LazyLock<Mutex<FxHashMap<u128, ChatKeys>>> =
+    std::sync::LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
 /// prepareKeyPair (`now`: on a join) or, from a tick, shouldRefreshKeyPair
 /// then prepareKeyPair: start fetching when there is no key pair or it is
@@ -550,14 +570,19 @@ pub struct JoinedProfile {
 
 /// HttpDiscoveryService.buildQuery: `URLEncoder.encode(value, UTF-8)`.
 fn url_encode(text: &str) -> String {
-    let mut out = String::new();
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
         match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'*' | b'_' => {
                 out.push(char::from(b));
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
         }
     }
     out

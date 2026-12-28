@@ -394,7 +394,13 @@ impl Cull {
     /// Start a frame: take in the results that came back, and tell whether
     /// the frame culls.
     pub fn begin(&mut self, device: &wgpu::Device) -> bool {
-        let _ = device.poll(wgpu::PollType::Poll);
+        if self
+            .readbacks
+            .iter()
+            .any(|r| r.state.load(Ordering::Acquire) == PENDING)
+        {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
         for i in 0..READBACKS {
             let r = &mut self.readbacks[(self.next + i) % READBACKS];
             if r.state.load(Ordering::Acquire) != MAPPED {
@@ -403,28 +409,34 @@ impl Cull {
             let mapped = r.buffer.slice(..r.slots.len() as u64 * 4);
             if let Ok(data) = mapped.get_mapped_range() {
                 // The mapping isn't guaranteed to be 4-byte aligned (a Vega 11
-                // on Windows panicked in cast_slice), so copy the words out.
-                let results: Vec<u32> = bytemuck::pod_collect_to_vec(&data);
-                let (mut hidden, mut indices) = (0, 0u64);
-                for (&result, &n) in results.iter().zip(&r.indices) {
-                    if result != r.stamp {
+                // on Windows panicked in cast_slice), so decode directly in one
+                // pass without allocating a temporary Vec each frame.
+                let count = r.slots.len().min(data.len() / 4);
+                let (mut hidden, mut indices) = (0usize, 0u64);
+                for ((chunk, &n), &slot) in data
+                    .chunks_exact(4)
+                    .take(count)
+                    .zip(&r.indices)
+                    .zip(&r.slots)
+                {
+                    let result = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let visible = result == r.stamp;
+                    if !visible {
                         hidden += 1;
                         indices += u64::from(n);
                     }
-                }
-                let share = indices as f32 / r.total.max(1) as f32;
-                self.hidden = ([hidden, results.len()], share);
-                for (&slot, &result) in r.slots.iter().zip(&results) {
-                    let (seen, slot) = if slot & TILE != 0 {
+                    let (seen, idx) = if slot & TILE != 0 {
                         (&mut self.seen_tiles, (slot & !TILE) as usize)
                     } else {
                         (&mut self.seen, slot as usize)
                     };
-                    if slot >= seen.len() {
-                        seen.resize(slot + 1, false);
+                    if idx >= seen.len() {
+                        seen.resize(idx + 1, false);
                     }
-                    seen[slot] = result == r.stamp;
+                    seen[idx] = visible;
                 }
+                let share = indices as f32 / r.total.max(1) as f32;
+                self.hidden = ([hidden, count], share);
             }
             r.buffer.unmap();
             r.state.store(FREE, Ordering::Release);

@@ -198,6 +198,7 @@ impl RingSections {
             max: int("max_section"),
         }
     }
+    #[inline]
     fn allows(&self, x: i32, z: i32) -> bool {
         // Java int arithmetic: the squares wrap past 46,340 chunks, and the
         // square root of a negative int is NaN, which casts to 0.
@@ -246,6 +247,7 @@ impl AvoidBiomes {
             y: int("y", 0),
         })
     }
+    #[inline]
     fn near(&self, chunk: ChunkPos, mut biome: impl FnMut([i32; 3]) -> BiomeId) -> bool {
         // ChunkPos.getMiddleBlockPosition, then QuartPos.fromBlock.
         let (cx, cz) = ((chunk.x * 16 + 8) >> 2, (chunk.z * 16 + 8) >> 2);
@@ -539,10 +541,12 @@ impl StructureRegistry {
         })
     }
     /// `ChunkGenerator.getOrigin`: the dimension origin chunk.
+    #[inline]
     pub fn dimension_origin(&self) -> ChunkPos {
         self.origin
     }
     /// The origin the generator reports for this dimension.
+    #[inline]
     pub fn set_dimension_origin(&mut self, origin: ChunkPos) {
         self.origin = origin;
     }
@@ -736,6 +740,7 @@ impl StructureRegistry {
 }
 impl StructureSet {
     /// The random spread's spacing in chunks (`None` for rings).
+    #[inline]
     pub fn spacing(&self) -> Option<i32> {
         match self.placement {
             Placement::RandomSpread { spacing, .. } => Some(spacing),
@@ -744,6 +749,7 @@ impl StructureSet {
     }
     /// StructurePlacement.getLocatePos: the chunk's corner at y 0, moved by
     /// the set's `locate_offset`.
+    #[inline]
     pub fn locate_pos(&self, chunk: ChunkPos) -> [i32; 3] {
         let o = self.locate_offset;
         [chunk.x * 16 + o[0], o[1], chunk.z * 16 + o[2]]
@@ -782,12 +788,14 @@ pub enum Piece {
     Legacy(Box<dyn LegacyPiece>),
 }
 impl Piece {
+    #[inline]
     pub fn bounding_box(&self) -> BoundingBox {
         match self {
             Self::Pool(p) => p.bounding_box,
             Self::Legacy(p) => p.bounding_box(),
         }
     }
+    #[inline]
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Pool(_) => "minecraft:jigsaw",
@@ -878,6 +886,7 @@ pub enum NoiseBlock {
     Other,
 }
 impl NoiseBlock {
+    #[inline]
     pub fn is_solid(self) -> bool {
         self == Self::Solid
     }
@@ -890,6 +899,7 @@ pub struct NoiseColumn {
     pub blocks: Vec<NoiseBlock>,
 }
 impl NoiseColumn {
+    #[inline]
     pub fn get(&self, y: i32) -> NoiseBlock {
         usize::try_from(y - self.min)
             .ok()

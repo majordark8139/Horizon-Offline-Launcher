@@ -41,16 +41,12 @@ use crate::{
     worldgen::block_feature::FeatureBlockBindings,
 };
 use horizon_core::{
+    fast_hash::FxHashSet,
     position::ChunkPos,
     random::{LegacyRandom, RandomSource, WorldgenRandom},
 };
 use serde_json::Value;
-use std::{
-    cell::RefCell,
-    collections::{HashSet, VecDeque},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 
 /// Which mod's copy of the code: they differ in a few post-layout steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +94,7 @@ pub struct Config {
     max_y: Option<i32>,
     burying: Option<Burying>,
     no_liquid: bool,
-    ignore_bounds: HashSet<String>,
+    ignore_bounds: FxHashSet<String>,
     land_search: Option<LandSearch>,
     ledge: i32,
     layout: Layout,
@@ -197,6 +193,7 @@ impl Counts {
         )
     }
     /// The index of a single element's template among the counted ones.
+    #[inline]
     fn of(&self, element: &PoolElement) -> Option<usize> {
         let PoolElement::Single { template, .. } = element else {
             return None;
@@ -344,8 +341,13 @@ fn lacks_required(limits: &Config, counts: &Counts, pieces: &[PoolPiece]) -> boo
 
 /// Moves a piece; Repurposed Structures' movePieceProperly also writes its
 /// junctions, all three setters into the source X, so only the last sticks.
+#[inline]
 fn shift(limits: &Config, piece: &mut PoolPiece, d: [i32; 3]) {
-    piece.position = std::array::from_fn(|i| piece.position[i] + d[i]);
+    piece.position = [
+        piece.position[0] + d[0],
+        piece.position[1] + d[1],
+        piece.position[2] + d[2],
+    ];
     piece.bounding_box = piece.bounding_box.moved(d);
     if limits.library == Library::Repurposed {
         for j in &mut piece.junctions {
@@ -379,7 +381,7 @@ fn adjust(
     let d = [start[0] - center[0], 0, start[2] - center[2]];
     for p in pieces.iter_mut() {
         // Centring uses StructurePiece.move in both mods.
-        p.position = std::array::from_fn(|i| p.position[i] + d[i]);
+        p.position = [p.position[0] + d[0], p.position[1] + d[1], p.position[2] + d[2]];
         p.bounding_box = p.bounding_box.moved(d);
     }
     let offset_y = start[1];
@@ -697,6 +699,7 @@ struct Slot<'s> {
 }
 
 impl Assembler<'_> {
+    #[inline]
     fn pool(&self, name: &str) -> Option<Arc<super::jigsaw::Pool>> {
         let name = self.config.aliases.get(name).map_or(name, String::as_str);
         self.pools.get(name, self.resources, self.bindings)
@@ -724,7 +727,11 @@ impl Assembler<'_> {
                 continue;
             }
             let s = step(jigsaw.front);
-            let target_pos: [i32; 3] = std::array::from_fn(|i| jigsaw.pos[i] + s[i]);
+            let target_pos: [i32; 3] = [
+                jigsaw.pos[0] + s[0],
+                jigsaw.pos[1] + s[1],
+                jigsaw.pos[2] + s[2],
+            ];
             let free = if source_box.is_inside(target_pos) {
                 source_free
                     .get_or_insert_with(|| {
@@ -850,7 +857,11 @@ impl Assembler<'_> {
                         .iter()
                         .map(|tj| {
                             let st = step(tj.front);
-                            if !hack_box.is_inside(std::array::from_fn(|i| tj.pos[i] + st[i])) {
+                            if !hack_box.is_inside([
+                                tj.pos[0] + st[0],
+                                tj.pos[1] + st[1],
+                                tj.pos[2] + st[2],
+                            ]) {
                                 return 0;
                             }
                             let child = self.pool(&tj.pool);
@@ -870,8 +881,11 @@ impl Assembler<'_> {
                         continue;
                     }
                     let target_local = target_jigsaw.pos;
-                    let raw_position: [i32; 3] =
-                        std::array::from_fn(|i| slot.target_pos[i] - target_local[i]);
+                    let raw_position: [i32; 3] = [
+                        slot.target_pos[0] - target_local[0],
+                        slot.target_pos[1] - target_local[1],
+                        slot.target_pos[2] - target_local[2],
+                    ];
                     let raw_box = target.bounding_box(raw_position, rotation);
                     let target_rigid = target.projection() == Projection::Rigid;
                     let delta_y = local_y - target_local[1] + step(jigsaw.front)[1];

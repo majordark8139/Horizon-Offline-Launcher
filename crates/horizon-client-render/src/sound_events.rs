@@ -6,11 +6,8 @@
 //! instance's random.
 use horizon_core::random::RandomSource;
 use serde_json::Value;
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    path::Path,
-};
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
+use std::{collections::hash_map::Entry, fs, path::Path};
 
 /// `SoundManager.EMPTY_SOUND_LOCATION`.
 pub const EMPTY: &str = "minecraft:empty";
@@ -93,6 +90,7 @@ impl Sound {
         }
     }
     /// `Sound.getAttenuationDistance(volume)`.
+    #[inline]
     pub fn attenuation_distance(&self, volume: f32) -> f32 {
         volume.max(1.0) * self.attenuation_distance as f32
     }
@@ -149,9 +147,10 @@ pub fn is_valid_file(text: &[u8]) -> bool {
 /// The sound event registry (`SoundManager.registry`).
 #[derive(Clone, Debug, Default)]
 pub struct SoundRegistry {
-    events: HashMap<String, WeighedSoundEvents>,
+    events: FxHashMap<String, WeighedSoundEvents>,
 }
 /// `Identifier.parse` with the default namespace.
+#[inline]
 fn split(id: &str) -> (&str, &str) {
     match id.split_once(':') {
         Some((namespace, path)) => (
@@ -229,8 +228,8 @@ fn parse_sound(v: &Value) -> Option<Sound> {
     })
 }
 /// The files under a namespace's `sounds/`, as `sounds/<path>` with `/`.
-fn sound_files(namespace: &Path) -> HashSet<String> {
-    let mut files = HashSet::new();
+fn sound_files(namespace: &Path) -> FxHashSet<String> {
+    let mut files = FxHashSet::default();
     let mut stack = vec![namespace.join("sounds")];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -250,7 +249,13 @@ fn sound_files(namespace: &Path) -> HashSet<String> {
             if dir {
                 stack.push(path);
             } else if file && let Ok(rel) = path.strip_prefix(namespace) {
-                files.insert(rel.to_string_lossy().replace('\\', "/"));
+                let rel = rel.to_string_lossy();
+                let rel = if rel.contains('\\') {
+                    rel.replace('\\', "/")
+                } else {
+                    rel.into_owned()
+                };
+                files.insert(rel);
             }
         }
     }
@@ -270,7 +275,7 @@ impl SoundRegistry {
         namespaces.sort();
         // Each namespace's sound files are listed once, as the resource manager
         // lists a pack, instead of one file lookup per sound (thousands).
-        let files: HashMap<&str, HashSet<String>> = namespaces
+        let files: FxHashMap<&str, FxHashSet<String>> = namespaces
             .iter()
             .map(|ns| (ns.as_str(), sound_files(&assets.join(ns))))
             .collect();
@@ -286,6 +291,7 @@ impl SoundRegistry {
     }
     /// No sound event at all: the resources hold no `sounds.json` (sounds not
     /// imported from the player's launcher when the game was prepared).
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
@@ -296,18 +302,20 @@ impl SoundRegistry {
             return;
         };
         for (location, replace, subtitle, sounds) in parsed {
-            let entry = match self.events.get_mut(&location) {
-                Some(entry) if !replace => entry,
-                _ => {
-                    self.events.insert(
-                        location.clone(),
-                        WeighedSoundEvents {
+            let entry = match self.events.entry(location) {
+                Entry::Occupied(mut o) => {
+                    if replace {
+                        o.insert(WeighedSoundEvents {
                             sounds: Vec::new(),
                             subtitle,
-                        },
-                    );
-                    self.events.get_mut(&location).expect("inserted")
+                        });
+                    }
+                    o.into_mut()
                 }
+                Entry::Vacant(v) => v.insert(WeighedSoundEvents {
+                    sounds: Vec::new(),
+                    subtitle,
+                }),
             };
             for sound in sounds {
                 if !sound.event {
@@ -320,9 +328,11 @@ impl SoundRegistry {
             }
         }
     }
+    #[inline]
     pub fn get(&self, event: &str) -> Option<&WeighedSoundEvents> {
         self.events.get(event)
     }
+    #[inline]
     pub fn contains(&self, event: &str) -> bool {
         self.events.contains_key(event)
     }

@@ -53,6 +53,7 @@ enum Kind {
     ShelfMushroom,
 }
 
+#[inline]
 fn kind_of(class: Class) -> Option<Kind> {
     Some(match class {
         Class::MangrovePropagule => Kind::Propagule,
@@ -97,6 +98,7 @@ fn kind_of(class: Class) -> Option<Kind> {
 }
 
 /// `Mth.nextInt(random, min, max)`.
+#[inline]
 fn next_int_between<R: RandomSource>(random: &mut R, min: i32, max: i32) -> i32 {
     if min >= max {
         min
@@ -224,10 +226,11 @@ impl Behaviours {
         {
             return true;
         }
+        if !self.is_face_sturdy(state, face) {
+            return false;
+        }
         let water = sim.state(rel(pos, face));
-        self.is_face_sturdy(state, face)
-            && self.is_block(water, self.named.water)
-            && self.fluid(water).amount() == 8
+        self.is_block(water, self.named.water) && self.fluid(water).amount() == 8
     }
     /// `BoneMealItem.growCrop` (dispensers call this directly).
     pub fn grow_crop<L: LevelAccess + ?Sized>(
@@ -268,6 +271,7 @@ impl Behaviours {
 }
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+    #[inline]
     fn next_int(&mut self, bound: i32) -> i32 {
         self.random().next_int_bound(bound).unwrap_or(0)
     }
@@ -275,6 +279,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         b.table.block_by_name(name).map(|id| b.default_of(id))
     }
+    #[inline]
     fn in_tag(&self, state: BlockStateId, tag: &str) -> bool {
         self.b.tag(tag).is_some_and(|set| self.b.in_set(state, set))
     }
@@ -501,18 +506,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Kind::Netherrack => {
                 let (warped, crimson) = self.netherrack_nylium_near(pos);
-                let warped_state = self.block_named("minecraft:warped_nylium");
-                let crimson_state = self.block_named("minecraft:crimson_nylium");
                 let next = if warped && crimson {
                     if self.random().next_boolean() {
-                        warped_state
+                        self.block_named("minecraft:warped_nylium")
                     } else {
-                        crimson_state
+                        self.block_named("minecraft:crimson_nylium")
                     }
                 } else if warped {
-                    warped_state
+                    self.block_named("minecraft:warped_nylium")
                 } else if crimson {
-                    crimson_state
+                    self.block_named("minecraft:crimson_nylium")
                 } else {
                     None
                 };
@@ -815,12 +818,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `NetherrackBlock`: (warped nylium nearby, crimson nylium nearby).
     fn netherrack_nylium_near(&self, pos: BlockPos) -> (bool, bool) {
+        let Some(nylium) = self.b.tag("minecraft:nylium") else {
+            return (false, false);
+        };
         let (mut warped, mut crimson) = (false, false);
         for x in -1..=1 {
             for y in -1..=1 {
                 for z in -1..=1 {
                     let state = self.state(pos.offset(x, y, z));
-                    if !self.in_tag(state, "minecraft:nylium") {
+                    if !self.b.in_set(state, nylium) {
                         continue;
                     }
                     match self.b.table.name(state) {
@@ -937,6 +943,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn sea_pickle_bonemeal(&mut self, pos: BlockPos, state: BlockStateId) {
         let b = self.b;
         let p = b.props;
+        let coral_blocks = b.tag("minecraft:coral_blocks");
         let (mut z_span, mut z_offset) = (1, 0);
         let x_start = pos.x - 2;
         for (count, x) in (0..5).enumerate() {
@@ -947,7 +954,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     if position != pos
                         && self.next_int(6) == 0
                         && b.is_block(self.state(position), b.named.water)
-                        && self.in_tag(self.below_state(position), "minecraft:coral_blocks")
+                        && coral_blocks.is_some_and(|set| b.in_set(self.below_state(position), set))
                     {
                         let pickles = self.next_int(4) + 1;
                         let pickle =
@@ -1122,6 +1129,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         let seagrass = b.default_of(b.named.seagrass);
         let features = b.live_features();
+        let wall_corals = b.tag("minecraft:wall_corals");
         'attempts: for j in 0..128 {
             let mut test = pos;
             let mut grow = seagrass;
@@ -1154,15 +1162,24 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     grow = plant;
                 }
             }
-            if self.in_tag(grow, "minecraft:wall_corals") && b.table.has(grow, b.props.facing) {
+            let mut survives = None;
+            if wall_corals.is_some_and(|set| b.in_set(grow, set))
+                && b.table.has(grow, b.props.facing)
+            {
                 let mut d = 0;
-                while !self.can_survive(grow, test) && d < 4 {
+                while {
+                    let ok = self.can_survive(grow, test);
+                    survives = Some(ok);
+                    !ok
+                } && d < 4
+                {
                     let facing = HORIZONTAL[self.next_int(4) as usize];
                     grow = b.table.set_dir(grow, b.props.facing, facing);
+                    survives = None;
                     d += 1;
                 }
             }
-            if self.can_survive(grow, test) {
+            if survives.unwrap_or_else(|| self.can_survive(grow, test)) {
                 let test_state = self.state(test);
                 if b.is_block(test_state, b.named.water) && b.fluid(test_state).amount() == 8 {
                     self.set_block_and_update(test, grow);

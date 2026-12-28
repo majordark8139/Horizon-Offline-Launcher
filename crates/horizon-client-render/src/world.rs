@@ -17,10 +17,12 @@ pub struct DirtySections {
     columns: crate::fast_hash::FxHashMap<(i32, i32), SectionMask>,
 }
 impl DirtySections {
+    #[inline]
     pub fn insert(&mut self, (x, sy, z): (i32, i32, i32)) {
         debug_assert!((0..SectionMask::CAPACITY as i32).contains(&sy));
         self.columns.entry((x, z)).or_default().insert(sy as usize);
     }
+    #[inline]
     pub fn contains(&self, &(x, sy, z): &(i32, i32, i32)) -> bool {
         (0..SectionMask::CAPACITY as i32).contains(&sy)
             && self
@@ -29,6 +31,7 @@ impl DirtySections {
                 .is_some_and(|m| m.contains(sy as usize))
     }
     /// The dirty section indexes of column (x, z), removed.
+    #[inline]
     pub fn take_column(&mut self, x: i32, z: i32) -> SectionMask {
         self.columns.remove(&(x, z)).unwrap_or_default()
     }
@@ -40,9 +43,11 @@ impl DirtySections {
     pub fn columns(&self) -> impl Iterator<Item = ((i32, i32), SectionMask)> + '_ {
         self.columns.iter().map(|(&c, &m)| (c, m))
     }
+    #[inline]
     pub fn clear(&mut self) {
         self.columns.clear();
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty()
     }
@@ -187,12 +192,14 @@ impl Weather {
     /// The levels at their targets at once (rain 1 while it rains, else 0, and thunder the
     /// same), both halves, so the frame shows them at any partial tick: a frozen world under
     /// `HORIZON_STILL`, which would otherwise have to run about a hundred ticks to fade them.
+    #[inline]
     pub fn settle_levels(&mut self) {
         let target = |on: bool| if on { 1.0 } else { 0.0 };
         self.rain_level = (target(self.raining), target(self.raining));
         self.thunder_level = (target(self.thundering), target(self.thundering));
     }
     /// Level.getRainLevel / getThunderLevel (thunder scales with rain).
+    #[inline]
     pub fn levels(&self, partial: f32) -> (f32, f32) {
         let rain = self.rain_level.0 + (self.rain_level.1 - self.rain_level.0) * partial;
         let thunder =
@@ -296,14 +303,17 @@ impl World {
         Ok(world)
     }
     /// The column the level's chunks hold.
+    #[inline]
     pub fn layout(&self) -> ColumnLayout {
         self.shape.column()
     }
     /// The lowest block Y the level's chunks hold.
+    #[inline]
     pub fn bottom_y(&self) -> i32 {
         self.layout().min_y()
     }
     /// One above the highest block Y the level's chunks hold.
+    #[inline]
     pub fn top_y(&self) -> i32 {
         self.layout().max_y()
     }
@@ -311,10 +321,11 @@ impl World {
     /// section borders) for remeshing and the surrounding chunks for relighting.
     /// Neighbour updates, drops and block entities belong to the gameplay layer.
     pub fn set(&mut self, x: i32, y: i32, z: i32, state: BlockStateId) -> crate::Result<()> {
-        let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else {
+        let (cx, cz) = (x >> 4, z >> 4);
+        let Some(chunk) = self.chunks.get_mut(&(cx, cz)) else {
             return Err("write outside resident chunks".into());
         };
-        let (min_y, sections) = (chunk.min_y(), chunk.sections.len() as i32);
+        let (min_y, sections, lit) = (chunk.min_y(), chunk.sections.len() as i32, chunk.lit);
         if chunk.section_index(y).is_none() {
             return Err("write outside world height".into());
         }
@@ -333,7 +344,7 @@ impl World {
             if let Some(writes) = &mut self.path_writes {
                 writes.push(((x, y, z), previous, state.0));
             }
-            self.modified.insert((x >> 4, z >> 4));
+            self.modified.insert((cx, cz));
             // The mesher reads a 3x3x3 neighbourhood for AO, so a write marks
             // the sections it can reach: this section, the one above/below
             // only on a section face, and a neighbour column only on a chunk
@@ -341,12 +352,13 @@ impl World {
             let sy = (y - min_y) >> 4;
             let local_y = y & 15;
             let mark = |dirty: &mut DirtySections, bx: i32, bz: i32| {
-                dirty.insert((bx >> 4, sy, bz >> 4));
+                let mask = dirty.columns.entry((bx >> 4, bz >> 4)).or_default();
+                mask.insert(sy as usize);
                 if local_y == 0 && sy > 0 {
-                    dirty.insert((bx >> 4, sy - 1, bz >> 4));
+                    mask.insert((sy - 1) as usize);
                 }
                 if local_y == 15 && sy + 1 < sections {
-                    dirty.insert((bx >> 4, sy + 1, bz >> 4));
+                    mask.insert((sy + 1) as usize);
                 }
             };
             let (bx, bz) = (x & 15, z & 15);
@@ -368,12 +380,12 @@ impl World {
                     if bz == 0 { z - 1 } else { z + 1 },
                 );
             }
-            if self.chunks.get(&(x >> 4, z >> 4)).is_some_and(|c| c.lit) {
+            if lit {
                 self.light_edits.push(((x, y, z), previous, state.0));
             } else {
                 for dz in -1..=1 {
                     for dx in -1..=1 {
-                        self.dirty_light.insert(((x >> 4) + dx, (z >> 4) + dz));
+                        self.dirty_light.insert((cx + dx, cz + dz));
                     }
                 }
             }
@@ -451,14 +463,17 @@ impl World {
                 .0
         })
     }
+    #[inline]
     pub fn light(&self, x: i32, y: i32, z: i32) -> u8 {
         self.chunks
             .get(&(x >> 4, z >> 4))
             .map_or(0xF0, |chunk| chunk.light(x & 15, y, z & 15))
     }
+    #[inline]
     pub fn is_air(&self, state: BlockStateId) -> bool {
         state == self.air
     }
+    #[inline]
     pub fn loaded(&self, x: i32, z: i32) -> bool {
         self.chunks.contains_key(&(x >> 4, z >> 4))
     }

@@ -149,8 +149,8 @@ struct StartCache {
 }
 #[derive(Default)]
 struct StartShard {
-    new: HashMap<(i32, i32), Starts>,
-    old: HashMap<(i32, i32), Starts>,
+    new: horizon_core::fast_hash::FxHashMap<(i32, i32), Starts>,
+    old: horizon_core::fast_hash::FxHashMap<(i32, i32), Starts>,
 }
 impl StartShard {
     /// Room for one more in the new generation.
@@ -166,9 +166,11 @@ impl StartCache {
             shards: (0..START_SHARDS).map(|_| RwLock::default()).collect(),
         }
     }
+    #[inline]
     fn shard(&self, key: (i32, i32)) -> &RwLock<StartShard> {
         &self.shards[shard_of(key, START_SHARDS)]
     }
+    #[inline]
     fn get(&self, key: (i32, i32)) -> Option<Starts> {
         let shard = self.shard(key);
         {

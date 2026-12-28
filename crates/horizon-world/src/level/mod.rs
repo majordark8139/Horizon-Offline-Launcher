@@ -178,6 +178,7 @@ pub enum Dimension {
 
 impl Dimension {
     /// The level key of this dimension.
+    #[inline]
     pub fn key(self) -> LevelKey {
         match self {
             Self::Overworld => LevelKey::OVERWORLD,
@@ -187,6 +188,7 @@ impl Dimension {
     }
 
     /// The dimension of a level key; custom levels map to the Overworld.
+    #[inline]
     pub fn of_level(key: LevelKey) -> Self {
         match key {
             LevelKey::NETHER => Self::Nether,
@@ -197,6 +199,7 @@ impl Dimension {
 }
 
 /// The sea level of a built-in level (a custom level gets the Overworld's).
+#[inline]
 pub fn vanilla_sea_level(level: LevelKey) -> i32 {
     match level {
         LevelKey::NETHER => 32,
@@ -808,6 +811,7 @@ pub trait LevelAccess {
 }
 
 /// Raw brightness as `Level.getRawBrightness(pos, skyDarken)`.
+#[inline]
 pub fn raw_brightness<L: LevelAccess + ?Sized>(level: &L, pos: BlockPos, sky_darken: i32) -> i32 {
     (level.sky_light(pos) - sky_darken).max(level.block_light(pos))
 }
@@ -874,15 +878,19 @@ impl Behaviours {
     pub fn set_cache_dir(dir: std::path::PathBuf) {
         data::set_cache_dir(dir);
     }
+    #[inline]
     pub fn facts(&self, state: BlockStateId) -> &StateFacts {
         &self.facts[state.0 as usize]
     }
+    #[inline]
     pub fn block_data(&self, block: BlockId) -> &BlockData {
         &self.blocks[block.0 as usize]
     }
+    #[inline]
     pub fn data(&self, state: BlockStateId) -> &BlockData {
         self.block_data(self.table.block(state))
     }
+    #[inline]
     pub fn block(&self, state: BlockStateId) -> BlockId {
         self.table.block(state)
     }
@@ -897,20 +905,24 @@ impl Behaviours {
     pub fn tag(&self, name: &str) -> Option<&data::BlockSet> {
         self.all_tags.get(name).map(|s| &**s)
     }
+    #[inline]
     pub fn fluid(&self, state: BlockStateId) -> FluidState {
         self.facts(state).fluid
     }
     /// `FluidState.createLegacyBlock`.
+    #[inline]
     pub fn legacy_block(&self, fluid: FluidState) -> BlockStateId {
         self.liquid_blocks.block(fluid)
     }
     /// Cached collision shape (`getCollisionShape(level, pos)` for states whose
     /// shape does not depend on the world); None for dynamic shapes.
+    #[inline]
     pub fn collision_shape(&self, state: BlockStateId) -> Option<&VoxelShape> {
         let index = self.facts(state).shape;
         (index >= 0).then(|| &self.shapes[index as usize])
     }
     /// Precomputed shape queries; dynamic shapes read as empty.
+    #[inline]
     pub fn shape_info(&self, state: BlockStateId) -> data::ShapeInfo {
         let index = self.facts(state).shape;
         if index < 0 {
@@ -919,32 +931,41 @@ impl Behaviours {
             self.shape_info[index as usize]
         }
     }
+    #[inline]
     pub(crate) fn has_flag(&self, state: BlockStateId, flag: u32) -> bool {
         self.facts(state).flags & flag != 0
     }
+    #[inline]
     pub fn is_air(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::AIR)
     }
+    #[inline]
     pub fn is_solid(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::SOLID)
     }
+    #[inline]
     pub fn is_replaceable(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::REPLACEABLE)
     }
+    #[inline]
     pub fn is_randomly_ticking(&self, state: BlockStateId) -> bool {
         self.has_flag(state, data::state_flags::RANDOM_TICKS)
     }
     /// `isFaceSturdy(level, pos, direction, FULL)` from the empty-level cache.
+    #[inline]
     pub fn is_face_sturdy(&self, state: BlockStateId, direction: Direction) -> bool {
         self.facts(state).sturdy & (1 << direction as u32) != 0
     }
+    #[inline]
     pub fn is_face_sturdy_center(&self, state: BlockStateId, direction: Direction) -> bool {
         self.facts(state).sturdy & (1 << (6 + direction as u32)) != 0
     }
+    #[inline]
     pub fn is_face_sturdy_rigid(&self, state: BlockStateId, direction: Direction) -> bool {
         self.facts(state).sturdy & (1 << (12 + direction as u32)) != 0
     }
     /// Tick type ID of a fluid for [`Ticks::schedule_fluid`].
+    #[inline]
     pub fn fluid_kind(&self, state: BlockStateId) -> FluidKind {
         self.fluid(state).kind()
     }
@@ -1191,6 +1212,7 @@ impl Behaviours {
     /// Whether [`Self::entity_inside`] may do anything at a block of `state`:
     /// the entity-sensing blocks' classes it looks for. At any other block it
     /// only reads the state.
+    #[inline]
     pub fn senses_entities(&self, state: BlockStateId) -> bool {
         let data = self.data(state);
         data.is(classes::Class::BasePressurePlate)
@@ -1326,6 +1348,7 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     pub wire_signal_off: std::cell::Cell<bool>,
 }
 impl Behaviours {
+    #[inline]
     pub(crate) fn sim<'a, L: LevelAccess + ?Sized>(
         &'a self,
         level: &'a mut L,

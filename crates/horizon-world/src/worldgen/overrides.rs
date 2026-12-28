@@ -7,6 +7,7 @@
 //! The prepared bundles are the built-in pack, so the packs above it are
 //! entries that replace or join a bundle's (`GeneratorData::load_with`).
 use serde_json::Value;
+use horizon_core::fast_hash::FxHashSet;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// The bundle of `dimension/<id>.json` level stems. Nothing prepared has
@@ -95,6 +96,7 @@ pub struct LevelHeight {
 }
 impl LevelHeight {
     /// The vanilla dimension types'.
+    #[inline]
     pub fn vanilla(dimension_type: &str) -> Option<Self> {
         let (min_y, height, logical_height, has_skylight, has_ceiling) = match dimension_type {
             // overworld_caves builds like the Overworld but has a ceiling.
@@ -160,6 +162,7 @@ pub struct WorldgenOverrides {
     templates: BTreeMap<String, Arc<[u8]>>,
 }
 impl WorldgenOverrides {
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.tags.is_empty() && self.templates.is_empty()
     }
@@ -169,6 +172,7 @@ impl WorldgenOverrides {
         self.templates.insert(id.to_owned(), nbt.into());
     }
     /// The structure templates packs give, by id.
+    #[inline]
     pub fn templates(&self) -> &BTreeMap<String, Arc<[u8]>> {
         &self.templates
     }
@@ -201,18 +205,20 @@ impl WorldgenOverrides {
         let Some((_, rest)) = file.strip_prefix("data/").and_then(|r| r.split_once('/')) else {
             return PackFile::Other;
         };
-        if let Some((bundle, id)) = KINDS
-            .iter()
-            .find_map(|(kind, bundle)| Some((bundle, resource_id(file, kind)?)))
+        if (rest.starts_with("worldgen/") || rest.starts_with("dimension"))
+            && let Some((bundle, id)) = KINDS
+                .iter()
+                .find_map(|(kind, bundle)| Some((bundle, resource_id(file, kind)?)))
         {
             let Some(json) = read() else {
                 return PackFile::Unreadable;
             };
             self.set(bundle, &id, json);
             PackFile::Read
-        } else if let Some((bundle, id)) = TAG_KINDS
-            .iter()
-            .find_map(|(kind, bundle)| Some((bundle, resource_id(file, kind)?)))
+        } else if rest.starts_with("tags/")
+            && let Some((bundle, id)) = TAG_KINDS
+                .iter()
+                .find_map(|(kind, bundle)| Some((bundle, resource_id(file, kind)?)))
         {
             let Some(json) = read() else {
                 return PackFile::Unreadable;
@@ -242,14 +248,14 @@ impl WorldgenOverrides {
         if left_out.is_empty() {
             return warnings;
         }
+        let left_out_set: FxHashSet<&str> = left_out.iter().map(String::as_str).collect();
         let gone = |v: &Value| {
             let id = v.as_str().or_else(|| v["id"].as_str()).unwrap_or_default();
-            let id = if id.contains(':') {
-                id.to_owned()
+            if id.contains(':') {
+                left_out_set.contains(id)
             } else {
-                format!("minecraft:{id}")
-            };
-            left_out.contains(&id)
+                left_out_set.contains(format!("minecraft:{id}").as_str())
+            }
         };
         for (_, _, json) in self.tags.get_mut("biome_tags").into_iter().flatten() {
             if let Ok(mut v) = serde_json::from_str::<Value>(json)

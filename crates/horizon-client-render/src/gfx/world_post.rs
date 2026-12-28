@@ -56,6 +56,10 @@ pub struct Post {
     copy: wgpu::RenderPipeline,
     fxaa: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
+    /// LoadOp for full-screen overwrite passes: `Load` on OpenGL skips a redundant
+    /// `glClear` on immediate-mode drivers (saving DDR3L bandwidth on Haswell iGPUs),
+    /// while `Clear` avoids tile loads on TBDR GPUs (Metal).
+    load_op: wgpu::LoadOp<wgpu::Color>,
     /// World resolution relative to the window (0.5..=2.0).
     pub scale: f32,
     pub antialias: bool,
@@ -165,7 +169,9 @@ impl Post {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: None,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<TaaUniform>() as u64,
+                            ),
                         },
                         count: None,
                     },
@@ -231,12 +237,18 @@ impl Post {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let load_op = if device.adapter_info().backend == wgpu::Backend::Gl {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        };
         Self {
             copy: pipeline("fs_copy", &pipeline_layout, format),
             fxaa: pipeline("fs_fxaa", &pipeline_layout, format),
             layout,
             sampler,
             format,
+            load_op,
             scale: 1.0,
             antialias: false,
             taa: false,
@@ -251,20 +263,33 @@ impl Post {
     }
 
     /// Whether TAA is supported on this GPU/backend.
+    #[inline]
     pub fn supports_taa(&self) -> bool {
         self.taa_resources.is_some()
     }
 
     /// The world's rendered size and the size it is shown at (TAA's history).
+    #[inline]
     fn sizes(&self, window: [u32; 2]) -> ([u32; 2], [u32; 2]) {
         let upscale = if self.taa_on { self.upscale } else { 1.0 };
         self.sizes_with_upscale(window, upscale)
     }
 
+    #[inline]
     fn sizes_with_upscale(&self, window: [u32; 2], upscale: f32) -> ([u32; 2], [u32; 2]) {
-        let output = window.map(|v| ((v as f32 * self.scale).round() as u32).clamp(1, 8192));
+        let output = [
+            ((window[0] as f32 * self.scale).round() as u32).clamp(1, 8192),
+            ((window[1] as f32 * self.scale).round() as u32).clamp(1, 8192),
+        ];
+        if upscale == 1.0 {
+            return (output, output);
+        }
+        let inv = 1.0 / upscale;
         (
-            output.map(|v| ((v as f32 / upscale).round() as u32).max(1)),
+            [
+                ((output[0] as f32 * inv).round() as u32).max(1),
+                ((output[1] as f32 * inv).round() as u32).max(1),
+            ],
             output,
         )
     }
@@ -287,7 +312,7 @@ impl Post {
         let (size, _) = self.sizes(window);
         // Halton (2, 3) over 8 frames per output pixel (FSR's count), in rendered
         // pixels around the centre.
-        let phases = (8.0 * self.upscale * self.upscale).ceil() as u32;
+        let phases = ((8.0 * self.upscale * self.upscale).ceil() as u32).max(1);
         let i = self.taa_frame % phases + 1;
         let offset = Vec2::new(halton(i, 2), halton(i, 3)) - 0.5;
         let jitter = offset * 2.0 / Vec2::new(size[0] as f32, size[1] as f32);
@@ -309,6 +334,7 @@ impl Post {
 
     /// This frame's jitter in rendered pixels, y down (FSR's `jitterOffset`); zero
     /// without TAA.
+    #[inline]
     pub fn jitter_pixels(&self) -> [f32; 2] {
         let Some(size) = self.size().filter(|_| self.taa_on) else {
             return [0.0; 2];
@@ -335,12 +361,57 @@ impl Post {
         loop {
             let (size, output) = self.sizes(window);
             let history_size = self.taa_on.then_some(output);
-            if self
-                .target
-                .as_ref()
-                .is_some_and(|t| t.size == size && t.taa.as_ref().map(|h| h.size) == history_size)
+            if let Some(t) = &mut self.target
+                && t.size == size
             {
-                break;
+                if t.taa.as_ref().map(|h| h.size) == history_size {
+                    break;
+                }
+                // Keep the world color/depth textures when only TAA history state changed
+                // (e.g. toggling TAA or entering/leaving the title screen).
+                if history_size.is_none() {
+                    t.taa = None;
+                    break;
+                }
+            }
+            if let Some(output) = history_size
+                && self.target.as_ref().is_some_and(|t| t.size == size)
+            {
+                let mut target = self.target.take().expect("checked above");
+                target.taa = None;
+                let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let taa = self.build_history(device, &target.color, &target.depth, output);
+                let error =
+                    pollster::block_on(memory.pop()).or(pollster::block_on(validation.pop()));
+                if error.is_none() {
+                    target.taa = taa;
+                    self.taa_this_frame.jitter[2] = 1.0;
+                    self.target = Some(target);
+                    break;
+                }
+                drop(taa);
+                drop(target);
+                if self.scale <= MIN_SCALE {
+                    log::warn!(
+                        "Horizon renderer: no video memory for the scaled world at {size:?} ({}); drawing at the window's size",
+                        error.map_or_else(String::new, |e| e.to_string())
+                    );
+                    self.scale = 1.0;
+                    self.target = None;
+                    return None;
+                }
+                let reduced = (self.scale * 0.75).max(MIN_SCALE);
+                log::warn!(
+                    "Horizon renderer: out of video memory for the scaled world at {size:?}; resolution scale {:.2} -> {reduced:.2} ({})",
+                    self.scale,
+                    error.map_or_else(String::new, |e| e.to_string())
+                );
+                self.scale = reduced;
+                if self.scale == 1.0 && !self.antialias && !self.taa_on && !always {
+                    return None;
+                }
+                continue;
             }
             self.target = None;
             // Errors raised are fatal, so catch an out-of-memory one and scale down. A texture
@@ -381,6 +452,70 @@ impl Post {
             .map(|t| (t.color.clone(), t.depth.clone()))
     }
 
+    fn build_history(
+        &self,
+        device: &wgpu::Device,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        output: [u32; 2],
+    ) -> Option<History> {
+        let res = self.taa_resources.as_ref()?;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let history = [0, 1].map(|_| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("TAA history"),
+                    size: wgpu::Extent3d {
+                        width: output[0],
+                        height: output[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HISTORY_FORMAT,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
+        let resolve = [0, 1].map(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Horizon TAA"),
+                layout: &res.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(color),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&history[1 - i]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: res.uniform.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        let show = [0, 1].map(|i| self.bind(device, &history[i]));
+        Some(History {
+            size: output,
+            history,
+            resolve,
+            show,
+        })
+    }
+
     /// The world's colour and depth targets at `size`, and TAA's history when `history_size`
     /// is set.
     fn build_target(
@@ -389,92 +524,49 @@ impl Post {
         size: [u32; 2],
         history_size: Option<[u32; 2]>,
     ) -> WorldTarget {
-        {
-            let make_tex = |label, size: [u32; 2], format, usage| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-            };
-            // COPY_SRC: a native pack's material stage reads copies of them (`opaque_depth`,
-            // `opaque_color`).
-            let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC;
-            let color = make_tex("Scaled world", size, self.format, sampled)
-                .create_view(&Default::default());
-            // TEXTURE_BINDING: occlusion culling and TAA read it.
-            let depth = make_tex(
-                "Scaled world depth",
-                size,
-                wgpu::TextureFormat::Depth32Float,
-                sampled | wgpu::TextureUsages::COPY_SRC,
-            )
-            .create_view(&Default::default());
-            let group = self.bind(device, &color);
-            let taa = history_size.and_then(|output| {
-                let res = self.taa_resources.as_ref()?;
-                let history = [0, 1].map(|_| {
-                    make_tex("TAA history", output, HISTORY_FORMAT, sampled)
-                        .create_view(&Default::default())
-                });
-                let resolve = [0, 1].map(|i| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Horizon TAA"),
-                        layout: &res.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&color),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&history[1 - i]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(&depth),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: res.uniform.as_entire_binding(),
-                            },
-                        ],
-                    })
-                });
-                let show = [0, 1].map(|i| self.bind(device, &history[i]));
-                Some(History {
-                    size: output,
-                    history,
-                    resolve,
-                    show,
-                })
-            });
-            WorldTarget {
-                size,
-                color,
-                depth,
-                group,
-                taa,
-            }
+        let make_tex = |label, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        // COPY_SRC: a native pack's material stage reads copies of them (`opaque_depth`,
+        // `opaque_color`).
+        let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let color =
+            make_tex("Scaled world", self.format, sampled).create_view(&Default::default());
+        // TEXTURE_BINDING: occlusion culling and TAA read it.
+        let depth = make_tex(
+            "Scaled world depth",
+            wgpu::TextureFormat::Depth32Float,
+            sampled,
+        )
+        .create_view(&Default::default());
+        let group = self.bind(device, &color);
+        let taa = history_size.and_then(|output| self.build_history(device, &color, &depth, output));
+        WorldTarget {
+            size,
+            color,
+            depth,
+            group,
+            taa,
         }
     }
 
     /// The size of the world's own target, when it has one.
+    #[inline]
     pub fn size(&self) -> Option<[u32; 2]> {
         self.target.as_ref().map(|t| t.size)
     }
@@ -514,14 +606,14 @@ impl Post {
             self.finish_with(encoder, screen, &target.group, timing.as_deref_mut());
             return;
         };
-        let i = (self.taa_frame % 2) as usize;
+        let i = (self.taa_frame & 1) as usize;
         queue.write_buffer(&res.uniform, 0, bytemuck::bytes_of(&self.taa_this_frame));
         let attachments = [Some(wgpu::RenderPassColorAttachment {
             view: &taa.history[i],
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                load: self.load_op,
                 store: wgpu::StoreOp::Store,
             },
         })];
@@ -551,7 +643,7 @@ impl Post {
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                load: self.load_op,
                 store: wgpu::StoreOp::Store,
             },
         })];
@@ -579,14 +671,39 @@ pub(super) fn reprojection(
     current: DMat4,
     camera: DVec3,
 ) -> DMat4 {
-    previous * DMat4::from_translation(camera - previous_camera) * current.inverse()
+    if previous == current && previous_camera == camera {
+        return DMat4::IDENTITY;
+    }
+    let delta = camera - previous_camera;
+    let shifted = if delta == DVec3::ZERO {
+        previous
+    } else {
+        // Right-multiplying by a translation matrix only modifies the fourth column.
+        DMat4::from_cols(
+            previous.x_axis,
+            previous.y_axis,
+            previous.z_axis,
+            previous.x_axis * delta.x
+                + previous.y_axis * delta.y
+                + previous.z_axis * delta.z
+                + previous.w_axis,
+        )
+    };
+    shifted * current.inverse()
 }
 
 /// The radical inverse of `i` in `base`: a low-discrepancy sequence in 0..1.
+#[inline]
 fn halton(mut i: u32, base: u32) -> f32 {
-    let (mut f, mut r) = (1.0, 0.0);
+    if base == 2 {
+        // Exact bit reversal in f32: shifting right by 8 keeps 24 bits so the
+        // conversion to f32 is exact and strictly < 1.0 for every u32.
+        return ((i.reverse_bits() >> 8) as f32) * (1.0 / 16_777_216.0);
+    }
+    let (mut f, mut r) = (1.0f32, 0.0f32);
+    let inv_base = 1.0 / base as f32;
     while i > 0 {
-        f /= base as f32;
+        f *= inv_base;
         r += f * (i % base) as f32;
         i /= base;
     }

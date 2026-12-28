@@ -51,9 +51,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.update_shape_at(0, state, pos, direction, neighbour_pos, neighbour)
     }
 
+    #[inline]
     pub(crate) fn schedule_water_tick(&mut self, pos: BlockPos) {
         self.schedule_fluid_tick(pos, FluidKind::Water, 5);
     }
+    #[inline]
     fn waterlogged_tick(&mut self, state: BlockStateId, pos: BlockPos) {
         if self.b.is_waterlogged(state) {
             self.schedule_water_tick(pos);
@@ -400,7 +402,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 sup!()
             }
             Class::Door => {
-                let lower = table.text(state, p.half) == "lower";
+                let half = table.text(state, p.half);
+                let lower = half == "lower";
                 if dir.normal()[1] == 0 || lower != (dir == Direction::Up) {
                     if lower && dir == Direction::Down && !self.can_survive(state, pos) {
                         air
@@ -408,9 +411,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         sup!()
                     }
                 } else if b.instance_of(nstate, Class::Door)
-                    && table.text(nstate, p.half) != table.text(state, p.half)
+                    && table.text(nstate, p.half) != half
                 {
-                    table.set_text(nstate, p.half, table.text(state, p.half))
+                    table.set_text(nstate, p.half, half)
                 } else {
                     air
                 }
@@ -932,11 +935,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) -> bool {
         let b = self.b;
         let t = &b.tags;
-        let same_fence = b.in_set(state, &t.fences)
-            && b.in_set(state, &t.wooden_fences) == b.in_set(fence, &t.wooden_fences);
-        let gate = b.instance_of(state, Class::FenceGate)
-            && axis_of(b.facing(state)) == axis_of(clockwise(direction));
-        (!b.is_exception_for_connection(state) && face_solid) || same_fence || gate
+        if !b.is_exception_for_connection(state) && face_solid {
+            return true;
+        }
+        if b.in_set(state, &t.fences)
+            && b.in_set(state, &t.wooden_fences) == b.in_set(fence, &t.wooden_fences)
+        {
+            return true;
+        }
+        b.instance_of(state, Class::FenceGate)
+            && axis_of(b.facing(state)) == axis_of(clockwise(direction))
     }
     /// `IronBarsBlock.attachsTo`.
     pub(crate) fn bars_attach_to(&self, state: BlockStateId, face_solid: bool) -> bool {
@@ -953,12 +961,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         direction: Direction,
     ) -> bool {
         let b = self.b;
-        let gate = b.instance_of(state, Class::FenceGate)
-            && axis_of(b.facing(state)) == axis_of(clockwise(direction));
         b.in_set(state, &b.tags.walls)
             || (!b.is_exception_for_connection(state) && face_solid)
             || b.instance_of(state, Class::IronBars)
-            || gate
+            || (b.instance_of(state, Class::FenceGate)
+                && axis_of(b.facing(state)) == axis_of(clockwise(direction)))
     }
     /// `WallBlock.updateShape(level, state, topPos, topNeighbour, n, e, s, w)`.
     pub(crate) fn wall_shape(
@@ -989,7 +996,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             result = table.set_text(result, self.direction_prop(direction), value);
         }
         // shouldRaisePost
-        let side = |d: Direction| table.text(result, self.direction_prop(d)).to_owned();
+        let side = |d: Direction| table.text(result, self.direction_prop(d));
         let (north, south, east, west) = (
             side(Direction::North),
             side(Direction::South),
@@ -1092,13 +1099,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let solidifies = |state: BlockStateId| b.is_water_fluid(b.fluid(state).kind());
         let mut test = pos;
         for direction in Direction::ALL {
-            let current = self.state(test);
-            if direction != Direction::Down || solidifies(current) {
-                test = rel(pos, direction);
-                let state = self.state(test);
-                if solidifies(state) && !b.is_face_sturdy(state, direction.opposite()) {
-                    return true;
-                }
+            if direction == Direction::Down && !solidifies(self.state(test)) {
+                continue;
+            }
+            test = rel(pos, direction);
+            let state = self.state(test);
+            if solidifies(state) && !b.is_face_sturdy(state, direction.opposite()) {
+                return true;
             }
         }
         false
@@ -1185,14 +1192,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let p = b.props;
         let base = tip.opposite();
+        let speleothems = b.tag("minecraft:speleothems");
         let is_with = |state: BlockStateId, direction: Direction| {
-            b.tag("minecraft:speleothems")
-                .is_some_and(|tag| b.in_set(state, tag))
+            speleothems.is_some_and(|tag| b.in_set(state, tag))
                 && b.table.dir(state, p.vertical_direction) == Some(direction)
         };
         let front = self.rel_state(pos, tip);
-        let block = b.block(self.state(pos));
-        if is_with(front, base) && b.is_block(front, block) {
+        if is_with(front, base) && b.is_block(front, b.block(self.state(pos))) {
             if !merge && b.table.text(front, p.thickness) != "tip_merge" {
                 "tip"
             } else {
@@ -1295,8 +1301,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     }
                 }
             }
-            let side = side.to_owned();
-            state = table.set_text(state, key, &side);
+            state = table.set_text(state, key, side);
         }
         state
     }
@@ -1314,9 +1319,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
 }
 
+#[inline]
 fn table_bool(b: &super::Behaviours, state: BlockStateId) -> bool {
     b.table.bool(state, b.props.bottom)
 }
+#[inline]
 fn class_is(b: &super::Behaviours, block: BlockId, class: Class) -> bool {
     b.block_data(block).is(class)
 }

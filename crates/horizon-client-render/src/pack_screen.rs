@@ -646,7 +646,7 @@ impl PackScreen {
                         if self.lists[side]
                             .entries
                             .iter()
-                            .any(|e| e.row == Row::Pack(id.clone()))
+                            .any(|e| matches!(&e.row, Row::Pack(other) if other == &id))
                         {
                             let l = &mut self.lists[side];
                             l.focused = true;

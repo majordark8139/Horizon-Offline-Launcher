@@ -631,8 +631,8 @@ impl ShaderUi {
                 }
                 let (name, value) = Self::parts(item, s, &screens);
                 let label = match &value {
-                    Some(v) if !v.is_empty() => format!("{name}: {v}"),
-                    _ => name.clone(),
+                    Some(v) if !v.is_empty() => std::borrow::Cow::Owned(format!("{name}: {v}")),
+                    _ => std::borrow::Cow::Borrowed(name.as_str()),
                 };
                 let view = shell::RowView {
                     label: &label,
@@ -692,11 +692,12 @@ impl ShaderUi {
         );
         shell::dock_note(batch, atlas, &cols, text, style::GREY);
 
-        let mut foot = vec![(cols.button(0), "gui.done", Target::Done, Declared::Done)];
-        if Self::pending(s) {
-            foot.push((cols.button(1), "Apply", Target::Apply, Declared::Apply));
-        }
-        for (rect, label, target, declared) in foot {
+        let foot = [
+            (cols.button(0), "gui.done", Target::Done, Declared::Done),
+            (cols.button(1), "Apply", Target::Apply, Declared::Apply),
+        ];
+        let foot_len = if Self::pending(s) { 2 } else { 1 };
+        for (rect, label, target, declared) in foot.into_iter().take(foot_len) {
             let label = Text::literal(lang::get(label));
             let focused = self.focus == Some(target);
             crate::widgets::declare_action(declared, rect, true);

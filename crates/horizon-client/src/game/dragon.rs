@@ -31,6 +31,7 @@ use horizon_world::nbt::Tag;
 
 /// `HealOrHarmMobEffect.applyInstantaneousEffect` at an `AreaEffectCloud`'s
 /// 0.5 scale: `(int) (scale * (6 << amplifier) + 0.5)`.
+#[inline]
 fn harm_amount(amplifier: u32) -> f32 {
     (0.5 * f64::from(6u32 << amplifier) + 0.5) as i32 as f32
 }
@@ -54,6 +55,7 @@ const BREATH_WAIT: i32 = 20;
 
 /// `AreaEffectCloud.serverTick`: discarded once `tickCount - waitTime >=
 /// duration`, so the wait does not count against the duration.
+#[inline]
 pub(super) fn breath_expired(age: i32, duration: i32) -> bool {
     age - BREATH_WAIT >= duration
 }
@@ -154,6 +156,7 @@ impl Fight {
     /// player (`dragonEvent.getPlayers()` is not empty), which holds the
     /// arena's `TicketType.DRAGON` ticket. The bar is scanned every 20 ticks,
     /// as `updatePlayers` is.
+    #[inline]
     pub(super) fn arena_watched(&self) -> bool {
         self.players
     }
@@ -167,15 +170,15 @@ impl Respawn {
             Respawn::Summoning => "summoning_dragon",
         }
     }
+    #[inline]
     fn from_name(name: &str) -> Option<Self> {
-        [
-            Respawn::Start,
-            Respawn::Preparing,
-            Respawn::Pillars,
-            Respawn::Summoning,
-        ]
-        .into_iter()
-        .find(|r| r.name() == name)
+        match name {
+            "start" => Some(Respawn::Start),
+            "preparing_to_summon_pillars" => Some(Respawn::Preparing),
+            "summoning_pillars" => Some(Respawn::Pillars),
+            "summoning_dragon" => Some(Respawn::Summoning),
+            _ => None,
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -206,6 +209,7 @@ impl Crystal {
         }
     }
     /// `EntityType.END_CRYSTAL`: 2 x 2.
+    #[inline]
     pub(super) fn bounds(&self) -> Aabb {
         let p = self.position;
         Aabb::new(
@@ -220,12 +224,15 @@ struct Path {
     next: usize,
 }
 impl Path {
+    #[inline]
     fn done(&self) -> bool {
         self.next >= self.nodes.len()
     }
+    #[inline]
     fn advance(&mut self) {
         self.next += 1;
     }
+    #[inline]
     fn next_pos(&self) -> [i32; 3] {
         self.nodes[self.next]
     }
@@ -288,6 +295,7 @@ impl PartialEq for PathBox {
 }
 impl Phase {
     /// `EnderDragonPhase` ids.
+    #[inline]
     fn id(&self) -> i32 {
         match self {
             Self::Holding { .. } => 0,
@@ -341,6 +349,7 @@ impl Phase {
             },
         }
     }
+    #[inline]
     fn sitting(&self) -> bool {
         matches!(
             self,
@@ -350,6 +359,7 @@ impl Phase {
                 | Self::Hover { .. }
         )
     }
+    #[inline]
     fn target(&self) -> Option<Vec3> {
         match self {
             Self::Holding { target, .. }
@@ -363,6 +373,7 @@ impl Phase {
             _ => None,
         }
     }
+    #[inline]
     fn fly_speed(&self) -> f32 {
         match self {
             Self::Landing { .. } => 1.5,
@@ -437,6 +448,7 @@ pub(super) struct FightPlayer {
 }
 impl FightPlayer {
     /// `Player.canBeSeenAsEnemy`: alive, neither creative nor spectator.
+    #[inline]
     fn enemy(&self) -> bool {
         self.alive && !self.creative && !self.spectator
     }
@@ -487,6 +499,7 @@ pub(super) enum Hurt {
 const BODY: usize = 2;
 /// A direct `AbstractArrow` or `WindCharge`, which a perched dragon shrugs off
 /// (`AbstractDragonSittingPhase.onHurt`); a breeze's `BreezeWindCharge` is neither.
+#[inline]
 fn shrugs(direct: Option<&ProjectileKind>) -> bool {
     matches!(
         direct,
@@ -613,11 +626,13 @@ impl Dragon {
         }
     }
     /// DragonFlightHistory.record.
+    #[inline]
     fn record(&mut self) {
         self.head = (self.head + 1) & 63;
         self.history[self.head] = (self.position.y, self.yaw);
     }
     /// DragonFlightHistory.get(delay).
+    #[inline]
     fn sample(&self, delay: usize) -> (f64, f32) {
         self.history[(self.head + 64 - (delay & 63)) & 63]
     }
@@ -630,10 +645,12 @@ impl Dragon {
         let yaw = b.1 + wrap(a.1 - b.1) * partial;
         (b.0 + (a.0 - b.0) * f64::from(partial), yaw)
     }
+    #[inline]
     pub fn alive(&self) -> bool {
         self.health > 0.0
     }
     /// `isDeadOrDying` for the killing blow: the dying flight, or no health.
+    #[inline]
     fn down(&self) -> bool {
         matches!(self.phase, Phase::Dying { .. }) || !self.alive()
     }
@@ -935,6 +952,7 @@ fn hurt_source(
     }
 }
 /// `Mth.wrapDegrees(float)`: Java's `%` (truncating, as Rust's), then one step of 360.
+#[inline]
 fn wrap(d: f32) -> f32 {
     let mut r = d % 360.0;
     if r >= 180.0 {
@@ -946,6 +964,7 @@ fn wrap(d: f32) -> f32 {
     r
 }
 /// `Mth.wrapDegrees(double)`.
+#[inline]
 fn wrap64(d: f64) -> f64 {
     let mut r = d % 360.0;
     if r >= 180.0 {
@@ -1416,11 +1435,7 @@ impl Game<'_> {
         {
             return Some(d.part_box((id - d.id - 1) as usize));
         }
-        let i = self.crystals.iter().position(|c| c.id == id)?;
-        self.special_targets()
-            .into_iter()
-            .find(|(s, _)| *s == CRYSTAL_IDS + i as u32)
-            .map(|(_, b)| b)
+        self.crystals.iter().find(|c| c.id == id).map(Crystal::bounds)
     }
     /// `ServerLevel.dragonParts`: where the part with that entity id is
     /// and its box.
@@ -1706,11 +1721,21 @@ impl Game<'_> {
     }
     /// Player melee on the dragon's parts or a crystal under the crosshair.
     /// The dragon part under the crosshair within reach: its id and distance.
+    fn for_each_special_target(&self, mut f: impl FnMut(u32, Aabb)) {
+        if let Some(d) = self.dragon.as_ref().filter(|d| d.alive()) {
+            for i in 0..8 {
+                f(SPECIAL + i as u32, d.part_box(i));
+            }
+        }
+        for (i, c) in self.crystals.iter().enumerate() {
+            f(CRYSTAL_IDS + i as u32, c.bounds());
+        }
+    }
     pub(super) fn dragon_hit(&self) -> Option<(u32, f64)> {
         let (eye, dir) = self.aim()?;
         let reach: f64 = self.entity_reach;
         let mut best: Option<(u32, f64)> = None;
-        for (id, b) in self.special_targets() {
+        self.for_each_special_target(|id, b| {
             let (lo, hi) = (b.min_position(), b.max_position());
             let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
             let (mut t0, mut t1) = (0.0f64, reach);
@@ -1730,7 +1755,7 @@ impl Game<'_> {
             if hit && t0 <= t1 && best.is_none_or(|b| t0 < b.1) {
                 best = Some((id, t0));
             }
-        }
+        });
         best
     }
     pub(super) fn attack_dragon(&mut self) -> bool {
@@ -1744,11 +1769,17 @@ impl Game<'_> {
         let (amount, _, _, _) = self.melee_damage("minecraft:ender_dragon", false);
         self.swing_arm();
         // The part's box.
-        let area = self
-            .special_targets()
-            .into_iter()
-            .find(|(part, _)| *part == id)
-            .map(|(_, b)| b);
+        let area = if id >= CRYSTAL_IDS {
+            self.crystals.get((id - CRYSTAL_IDS) as usize).map(Crystal::bounds)
+        } else if id >= SPECIAL {
+            let i = (id - SPECIAL) as usize;
+            self.dragon
+                .as_ref()
+                .filter(|d| d.alive() && i < 8)
+                .map(|d| d.part_box(i))
+        } else {
+            None
+        };
         let hurt = self.hit_special(id, amount, true, DamageKind::PlayerAttack, None);
         // The sweep and the sounds read the charge, which the hit then spends.
         if let (Some(area), Hurt::Landed { .. }) = (area, hurt) {
@@ -1828,7 +1859,8 @@ impl Game<'_> {
         let mut g = [f32::MAX; 24];
         let mut came = [usize::MAX; 24];
         let mut closed = [false; 24];
-        let mut open = vec![from];
+        let mut open = Vec::with_capacity(24);
+        open.push(from);
         g[from] = 0.0;
         let mut closest = from;
         while !open.is_empty() {
@@ -1865,12 +1897,14 @@ impl Game<'_> {
         if closest == from && from != to {
             return None;
         }
-        let mut list = vec![nodes[closest]];
+        let mut list = Vec::with_capacity(24);
+        list.push(nodes[closest]);
         let mut n = closest;
         while came[n] != usize::MAX {
             n = came[n];
-            list.insert(0, nodes[n]);
+            list.push(nodes[n]);
         }
+        list.reverse();
         if let Some(l) = last {
             list.push(l);
         }
@@ -1949,6 +1983,9 @@ impl Game<'_> {
     }
     /// One phase server tick (`doServerTick`).
     fn tick_phase(&mut self) {
+        if self.dragon.is_none() {
+            return;
+        }
         let players = self.fight_players();
         let peaceful = self.ui.difficulty == 0;
         // A crystal destroyed since: strafe the player it named.
@@ -2544,8 +2581,8 @@ impl Game<'_> {
         let mcos = |a: f32| trig::cos(f64::from(a));
         let tilt = (d.sample(5).0 - d.sample(10).0) as f32 * 10.0 * trig::DEG_TO_RAD;
         let (ct, st) = (mcos(tilt), msin(tilt));
-        let r1 = d.yaw * trig::DEG_TO_RAD;
-        let (s1, c1) = (msin(r1), mcos(r1));
+        let yaw_rad = d.yaw * trig::DEG_TO_RAD;
+        let (s1, c1) = (msin(yaw_rad), mcos(yaw_rad));
         let p = d.position;
         let set = |d: &mut Dragon, i: usize, x: f32, y: f64, z: f32| {
             d.parts[i].0 = Vec3::new(p.x + f64::from(x), p.y + y, p.z + f64::from(z));
@@ -2553,7 +2590,7 @@ impl Game<'_> {
         set(d, 2, s1 * 0.5, 0.0, -c1 * 0.5);
         set(d, 6, c1 * 4.5, 2.0, s1 * 4.5);
         set(d, 7, c1 * -4.5, 2.0, s1 * -4.5);
-        let r2 = d.yaw * trig::DEG_TO_RAD - d.yaw_accel * 0.01;
+        let r2 = yaw_rad - d.yaw_accel * 0.01;
         let (s2, c2) = (msin(r2), mcos(r2));
         let y_off = if d.phase.sitting() {
             -1.0
@@ -2577,7 +2614,7 @@ impl Game<'_> {
         let p1 = d.sample(5);
         for i in 0..3 {
             let p0 = d.sample(12 + i * 2);
-            let rot = d.yaw * trig::DEG_TO_RAD + wrap(p0.1 - p1.1) * trig::DEG_TO_RAD;
+            let rot = yaw_rad + wrap(p0.1 - p1.1) * trig::DEG_TO_RAD;
             let (ss, cc) = (msin(rot), mcos(rot));
             let dd = (i as f32 + 1.0) * 2.0;
             let x = -(s1 * 1.5 + ss * dd) * ct;
@@ -2625,11 +2662,8 @@ impl Game<'_> {
         let heads = [d.part_box(0), d.part_box(1)];
         if !recently_hurt {
             // EntitySelector.NO_CREATIVE_OR_SPECTATOR, every player alike.
-            let players: Vec<FightPlayer> = self
-                .fight_players()
-                .into_iter()
-                .filter(|p| p.alive && !p.creative && !p.spectator)
-                .collect();
+            let mut players = self.fight_players();
+            players.retain(|p| p.alive && !p.creative && !p.spectator);
             for p in players {
                 // knockBack, once for each wing whose zone holds them.
                 for w in wings {
@@ -2654,7 +2688,9 @@ impl Game<'_> {
             }
         }
         // EnderDragon.aiStep queries living entities, not only players.
-        if let Some(d) = self.dragon.as_ref() {
+        if !self.mobs.is_empty()
+            && let Some(d) = self.dragon.as_ref()
+        {
             let frame = horizon_client::mobs::dragon_contacts::Frame {
                 dragon_id: d.id,
                 origin: d.position,
@@ -2668,12 +2704,13 @@ impl Game<'_> {
                 recently_hurt,
             };
             // Keep team lookup in Game (including tamed pets' owner teams).
+            let dragon_team = self.mob_team(d.id);
             let allowed: Vec<bool> = self
                 .mobs
                 .iter()
                 .map(|m| {
                     horizon_client::scoreboard::teams_allow_damage(
-                        self.mob_team(d.id),
+                        dragon_team,
                         self.mob_team_of(m),
                     )
                 })
@@ -2689,15 +2726,10 @@ impl Game<'_> {
             return;
         };
         let boxes = [d.part_box(0), d.part_box(1), d.part_box(2)];
+        let facts = self.res.facts();
         let tags = &self.items().block_tags;
-        let transparent = tags
-            .get("minecraft:dragon_transparent")
-            .cloned()
-            .unwrap_or_default();
-        let immune = tags
-            .get("minecraft:dragon_immune")
-            .cloned()
-            .unwrap_or_default();
+        let transparent = tags.get("minecraft:dragon_transparent");
+        let immune = tags.get("minecraft:dragon_immune");
         let mut removed = Vec::new();
         for b in boxes {
             let (lo, hi) = (b.min_position(), b.max_position());
@@ -2705,11 +2737,14 @@ impl Game<'_> {
                 for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
                     for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
                         let state = self.world.block(x, y, z);
-                        let name = &self.res.facts().get(state).name;
-                        if self.res.facts().is_air(state) || transparent.contains(&**name) {
+                        if facts.is_air(state) {
                             continue;
                         }
-                        if griefing && !immune.contains(&**name) {
+                        let name = &facts.get(state).name;
+                        if transparent.is_some_and(|t| t.contains(&**name)) {
+                            continue;
+                        }
+                        if griefing && immune.is_none_or(|t| !t.contains(&**name)) {
                             removed.push([x, y, z]);
                         } else {
                             in_wall = true;
@@ -2891,28 +2926,27 @@ impl Game<'_> {
     /// `DragonFireball` (an AbstractHurtingProjectile): accelerating by its
     /// power, bursting into dragon's breath on impact.
     pub(super) fn tick_dragon_fireballs(&mut self) {
+        if self.dragon_fireballs.is_empty() {
+            self.tick_breath();
+            return;
+        }
         let mut balls = std::mem::take(&mut self.dragon_fireballs);
+        let fight_players = self.fight_players();
         // Projectile.canHitEntity: any player but spectators.
-        let players: Vec<Aabb> = self
-            .fight_players()
+        let players: Vec<Aabb> = fight_players
             .iter()
             .filter(|p| p.alive && !p.spectator)
             .map(|p| p.bounds)
             .collect();
         // The mobs too: they stop it, and DragonFireball.onHit snaps to any
-        // living entity (the players first here). Gathered only while a
-        // fireball flies: this runs every tick in the End, among its endermen.
-        let mobs: Vec<(Aabb, Vec3)> = if balls.is_empty() {
-            Vec::new()
-        } else {
-            self.mobs
-                .iter()
-                .filter(|m| m.alive())
-                .map(|m| (m.bounds(), m.position))
-                .collect()
-        };
-        let snap_targets: Vec<(Aabb, Vec3)> = self
-            .fight_players()
+        // living entity (the players first here).
+        let mobs: Vec<(Aabb, Vec3)> = self
+            .mobs
+            .iter()
+            .filter(|m| m.alive())
+            .map(|m| (m.bounds(), m.position))
+            .collect();
+        let snap_targets: Vec<(Aabb, Vec3)> = fight_players
             .iter()
             .filter(|p| p.alive)
             .map(|p| (p.bounds, p.position))
@@ -2989,26 +3023,22 @@ impl Game<'_> {
     /// a quarter duration scale): shrinking, puffing particles, harming the
     /// players and mobs in it.
     fn tick_breath(&mut self) {
+        // Only while a dragon breath cloud is there (lingering potions' clouds tick elsewhere).
+        if self.breath_clouds.iter().all(|c| c.potion.is_some()) {
+            return;
+        }
         // What instant damage reaches: neither creative nor spectator players.
-        let players: Vec<FightPlayer> = self
-            .fight_players()
-            .into_iter()
-            .filter(|p| p.alive && !p.creative && !p.spectator)
-            .collect();
+        let mut players = self.fight_players();
+        players.retain(|p| p.alive && !p.creative && !p.spectator);
         // AreaEffectCloud.serverTick: every living entity, the mobs that
-        // instant damage can affect (`canBeAffected`) too; only while a
-        // breath cloud is there (lingering potions' clouds tick elsewhere).
-        let no_breath = self.breath_clouds.iter().all(|c| c.potion.is_some());
-        let mobs: Vec<(u32, Aabb, Vec3)> = if no_breath {
-            Vec::new()
-        } else {
-            let tags = &self.stations().enchantments.entity_tags;
-            self.mobs
-                .iter()
-                .filter(|m| m.alive() && mob_can_be_affected(tags, &m.kind.id, "instant_damage"))
-                .map(|m| (m.id, m.bounds(), m.position))
-                .collect()
-        };
+        // instant damage can affect (`canBeAffected`) too.
+        let tags = &self.stations().enchantments.entity_tags;
+        let mobs: Vec<(u32, Aabb, Vec3)> = self
+            .mobs
+            .iter()
+            .filter(|m| m.alive() && mob_can_be_affected(tags, &m.kind.id, "instant_damage"))
+            .map(|m| (m.id, m.bounds(), m.position))
+            .collect();
         let mut harmed: Vec<(FightWho, f32)> = Vec::new();
         let mut harmed_mobs: Vec<(u32, i32, [f64; 3])> = Vec::new();
         // DragonSittingFlamingPhase.end discards the flame cloud.
@@ -3284,6 +3314,7 @@ pub(super) struct Breath {
 impl Breath {
     /// `AreaEffectCloud.isWaiting`: before its wait time (20 ticks, 10 for a
     /// lingering potion's).
+    #[inline]
     pub(super) fn waiting(&self) -> bool {
         self.age < self.potion.as_ref().map_or(20, |p| p.settings.wait_time)
     }
@@ -3363,9 +3394,10 @@ impl Game<'_> {
         let rot = wrap(h(5).1 + rot2y / 2.0);
         let deg = std::f32::consts::PI / 180.0;
         let (mut xx, mut yy, mut zz) = (0.0f32, 20.0f32, -12.0f32);
-        for i in 0..5 {
+        const NECK: [&str; 5] = ["neck0", "neck1", "neck2", "neck3", "neck4"];
+        for (i, &name) in NECK.iter().enumerate() {
             let point = h(5 - i);
-            let pose = poses.get(&format!("neck{i}"));
+            let pose = poses.get(name);
             let neck_x = (i as f32 * 0.45 + flap).cos() * 0.15;
             pose[4] = wrap(point.1 - start.1) * deg * 1.5;
             pose[3] = neck_x + head_offset(i, start, point) * deg * 1.5 * 5.0;
@@ -3374,9 +3406,10 @@ impl Game<'_> {
             pose[1] = yy;
             pose[2] = zz;
             let (xr, yrr) = (pose[3], pose[4]);
-            xx -= yrr.sin() * xr.cos() * 10.0;
+            let xc = xr.cos();
+            xx -= yrr.sin() * xc * 10.0;
             yy += xr.sin() * 10.0;
-            zz -= yrr.cos() * xr.cos() * 10.0;
+            zz -= yrr.cos() * xc * 10.0;
         }
         let current = h(0);
         let head = poses.get("head");
@@ -3399,21 +3432,44 @@ impl Game<'_> {
             (p[3], p[4], p[5]) = (lw[0], -lw[1], -lw[2]);
         }
         poses.get("right_wing_tip")[5] = -lt;
-        for side in ["left", "right"] {
-            poses.get(&format!("{side}_hind_leg"))[3] = 1.0 + bounce * 0.1;
-            poses.get(&format!("{side}_hind_leg_tip"))[3] = 0.5 + bounce * 0.1;
-            poses.get(&format!("{side}_hind_foot"))[3] = 0.75 + bounce * 0.1;
-            poses.get(&format!("{side}_front_leg"))[3] = 1.3 + bounce * 0.1;
-            poses.get(&format!("{side}_front_leg_tip"))[3] = -0.5 - bounce * 0.1;
-            poses.get(&format!("{side}_front_foot"))[3] = 0.75 + bounce * 0.1;
+        const LEGS: [[&str; 6]; 2] = [
+            [
+                "left_hind_leg",
+                "left_hind_leg_tip",
+                "left_hind_foot",
+                "left_front_leg",
+                "left_front_leg_tip",
+                "left_front_foot",
+            ],
+            [
+                "right_hind_leg",
+                "right_hind_leg_tip",
+                "right_hind_foot",
+                "right_front_leg",
+                "right_front_leg_tip",
+                "right_front_foot",
+            ],
+        ];
+        let b1 = bounce * 0.1;
+        for leg in LEGS {
+            poses.get(leg[0])[3] = 1.0 + b1;
+            poses.get(leg[1])[3] = 0.5 + b1;
+            poses.get(leg[2])[3] = 0.75 + b1;
+            poses.get(leg[3])[3] = 1.3 + b1;
+            poses.get(leg[4])[3] = -0.5 - b1;
+            poses.get(leg[5])[3] = 0.75 + b1;
         }
         let mut tail_x = 0.0f32;
         let (mut xx, mut yy, mut zz) = (0.0f32, 10.0f32, 60.0f32);
         let start = h(11);
-        for i in 0..12 {
+        const TAIL: [&str; 12] = [
+            "tail0", "tail1", "tail2", "tail3", "tail4", "tail5",
+            "tail6", "tail7", "tail8", "tail9", "tail10", "tail11",
+        ];
+        for (i, &name) in TAIL.iter().enumerate() {
             let point = h(12 + i);
             tail_x += (i as f32 * 0.45 + flap).sin() * 0.05;
-            let p = poses.get(&format!("tail{i}"));
+            let p = poses.get(name);
             p[4] = (wrap(point.1 - start.1) * 1.5 + 180.0) * deg;
             p[3] = tail_x + (point.0 - start.0) as f32 * deg * 1.5 * 5.0;
             p[5] = wrap(point.1 - rot) * deg * 1.5;
@@ -3421,9 +3477,10 @@ impl Game<'_> {
             p[1] = yy;
             p[2] = zz;
             let (xr, yrr) = (p[3], p[4]);
+            let xc = xr.cos();
             yy += xr.sin() * 10.0;
-            zz -= yrr.cos() * xr.cos() * 10.0;
-            xx -= yrr.sin() * xr.cos() * 10.0;
+            zz -= yrr.cos() * xc * 10.0;
+            xx -= yrr.sin() * xc * 10.0;
         }
         let l = self.world.light(
             d.position.x.floor() as i32,
@@ -3463,7 +3520,7 @@ impl Game<'_> {
             horizon_client::mobs::render::draw(model, base, &poses, glow, color, full, 0, out);
         }
         // RenderTypes.eyes: the glowing eyes, added on top.
-        let mut eye_quads = Vec::new();
+        let eye_start = additive.len();
         horizon_client::mobs::render::draw(
             model,
             base,
@@ -3472,17 +3529,17 @@ impl Game<'_> {
             0xFFFF_FFFF,
             240 | 240 << 8,
             0,
-            &mut eye_quads,
+            additive,
         );
         // `RenderTypes.eyes` has an `OitPipelineSet`: improved transparency
         // moves the tagged quads into its stages (the HDR tier is the eyes'
         // shine, `mobs::render::EYES_TIER`).
-        for v in &mut eye_quads {
-            v.layer = 2
-                | horizon_client::gfx::OIT_ENTITY
-                | u32::from(horizon_client::mesher::BRIGHT) << 16;
+        let eye_layer = 2
+            | horizon_client::gfx::OIT_ENTITY
+            | u32::from(horizon_client::mesher::BRIGHT) << 16;
+        for v in &mut additive[eye_start..] {
+            v.layer = eye_layer;
         }
-        additive.extend(eye_quads);
         if death > 0.0 {
             let rays = additive.len();
             self.dragon_rays(rays_base, death / 200.0, additive);
@@ -3532,6 +3589,7 @@ impl Game<'_> {
         let (v0, v1) = (-time * 0.01, length / 32.0 - time * 0.01);
         let (mut last_sin, mut last_cos, mut last_u) = (0.0f32, 0.75f32, 0.0f32);
         let u = |x: f32| s.u0 + (s.u1 - s.u0) * x;
+        out.reserve(32);
         for i in 1..=8 {
             let a = i as f32 * std::f32::consts::TAU / 8.0;
             let (sin, cos) = (a.sin() * 0.75, a.cos() * 0.75);
@@ -3588,6 +3646,7 @@ impl Game<'_> {
         let forward = glam::DVec3::from_array(super::view_vector(self.yaw, self.pitch));
         let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
+        out.reserve(self.dragon_fireballs.len() * 4);
         for b in &self.dragon_fireballs {
             let p = glam::DVec3::new(
                 b.previous.x + (b.position.x - b.previous.x) * alpha,
@@ -3633,6 +3692,7 @@ impl Game<'_> {
 }
 /// `Entity.isSilent` from an entity's saved compound: `Silent`, written only
 /// when set.
+#[inline]
 fn saved_silent(raw: Option<&Tag>) -> bool {
     matches!(raw.and_then(|t| t.get("Silent")), Some(Tag::Byte(b)) if *b != 0)
 }
@@ -3871,13 +3931,14 @@ impl Game<'_> {
         if &*stack.item != "minecraft:end_crystal" {
             return false;
         }
-        let name = self
-            .res
-            .facts()
-            .get(self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
-            .name
-            .clone();
-        if !matches!(&*name, "minecraft:obsidian" | "minecraft:bedrock") {
+        if !matches!(
+            &*self
+                .res
+                .facts()
+                .get(self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
+                .name,
+            "minecraft:obsidian" | "minecraft:bedrock"
+        ) {
             return false;
         }
         let above = [hit.pos[0], hit.pos[1] + 1, hit.pos[2]];
@@ -4025,8 +4086,10 @@ impl Game<'_> {
         for y in origin[1] - 1..=origin[1] + 3 {
             for z in origin[2] - 3..=origin[2] + 3 {
                 for x in origin[0] - 3..=origin[0] + 3 {
-                    let name = self.block_name_at([x, y, z]);
-                    if matches!(&*name, "minecraft:bedrock" | "minecraft:end_portal") {
+                    if matches!(
+                        &*self.res.facts().get(self.world.block(x, y, z)).name,
+                        "minecraft:bedrock" | "minecraft:end_portal"
+                    ) {
                         let _ = self.set_state_named([x, y, z], "minecraft:end_stone", &[]);
                     }
                 }
@@ -4036,13 +4099,6 @@ impl Game<'_> {
         self.fight.respawn = Some((Respawn::Start, 0));
         self.fight.respawn_crystals = found;
         self.fight.dirty = true;
-    }
-    fn block_name_at(&self, p: [i32; 3]) -> std::sync::Arc<str> {
-        self.res
-            .facts()
-            .get(self.world.block(p[0], p[1], p[2]))
-            .name
-            .clone()
     }
     fn respawn_beams(&mut self, target: Option<[i32; 3]>) {
         let list = self.fight.respawn_crystals.clone();
@@ -4162,7 +4218,7 @@ impl Game<'_> {
                 for x in cx - r..=cx + r {
                     let (dx, dz) = (f64::from(x - cx), f64::from(z - cz));
                     if dx * dx + dz * dz <= f64::from(r * r + 1) && y < h {
-                        if &*self.block_name_at([x, y, z]) != "minecraft:obsidian" {
+                        if &*self.res.facts().get(self.world.block(x, y, z)).name != "minecraft:obsidian" {
                             let _ = self.set_state_named([x, y, z], "minecraft:obsidian", &[]);
                         }
                     } else if y > 65 && !self.res.facts().is_air(self.world.block(x, y, z)) {
@@ -4746,6 +4802,7 @@ impl Game<'_> {
 
 /// The dying model's colour, `ARGB.white(1 - deathTime / 200)`: `Mth.floor` of the alpha
 /// shifted as a Java int, so past 200 it wraps as vanilla's does.
+#[inline]
 fn dissolve_color(death: f32) -> u32 {
     let alpha = ((1.0 - death / 200.0) * 255.0).floor() as i32;
     (alpha << 24) as u32 | 0x00FF_FFFF
@@ -4779,6 +4836,7 @@ fn dragon_rays(base: glam::Mat4, t: f32, white: horizon_client::hud::Rect, out: 
     let count = ((t + t * t) / 2.0 * 60.0).floor() as i32;
     let half_sqrt3 = 3f32.sqrt() / 2.0;
     let tau = std::f32::consts::TAU;
+    out.reserve((count.max(0) as usize) * 12);
     for _ in 0..count {
         let mut f = || random.next_float() * tau;
         let q1 = glam::Quat::from_rotation_x(f())

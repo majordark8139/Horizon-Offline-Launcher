@@ -22,7 +22,8 @@
 //!   or calling a function Iris's custom uniforms don't have, reads 0 as a whole, and so does
 //!   everything using it. The rules ([`Ty`]) are a fit to our probe packs.
 
-use std::collections::{HashMap, HashSet};
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
+use std::collections::HashMap;
 
 use crate::Properties;
 
@@ -45,19 +46,23 @@ pub struct Val {
 }
 
 impl Val {
+    #[inline]
     pub fn scalar(x: f64) -> Self {
         let mut v = [0.0; 16];
         v[0] = x;
         Self { v, n: 1 }
     }
+    #[inline]
     pub fn vector(c: &[f64]) -> Self {
         let mut v = [0.0; 16];
         v[..c.len()].copy_from_slice(c);
         Self { v, n: c.len() }
     }
+    #[inline]
     fn x(&self) -> f64 {
         self.v[0]
     }
+    #[inline]
     fn truth(&self) -> bool {
         self.v[0] != 0.0
     }
@@ -186,9 +191,9 @@ struct Item {
 pub struct Custom {
     items: Vec<Item>,
     /// `smooth` state per call site.
-    smooth: HashMap<usize, f64>,
+    smooth: FxHashMap<usize, f64>,
     seed: u64,
-    unknown: HashSet<String>,
+    unknown: FxHashSet<String>,
     /// Per item, whether it reads 0 because it names something unknown (directly or through
     /// another item); worked out on the first `eval`.
     broken: Option<Vec<bool>>,
@@ -295,9 +300,10 @@ impl Custom {
             self.broken = Some(self.resolve(builtin));
         }
         let broken = self.broken.take().unwrap_or_default();
-        let mut vars: HashMap<String, Val> = HashMap::new();
-        let mut out = Vec::new();
         let items = std::mem::take(&mut self.items);
+        let mut vars: FxHashMap<&str, Val> =
+            FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
+        let mut out = Vec::new();
         for (item, &broken) in items.iter().zip(&broken) {
             let v = if broken {
                 Val::scalar(0.0)
@@ -319,11 +325,12 @@ impl Custom {
                     v
                 }
             };
-            vars.insert(item.name.clone(), v);
+            vars.insert(item.name.as_str(), v);
             if item.uniform {
                 out.push(v);
             }
         }
+        drop(vars);
         self.items = items;
         self.broken = Some(broken);
         out
@@ -418,7 +425,7 @@ impl Custom {
         &mut self,
         e: &Expr,
         dt: f64,
-        vars: &HashMap<String, Val>,
+        vars: &FxHashMap<&str, Val>,
         builtin: &dyn Fn(&str) -> Option<Val>,
     ) -> Val {
         let ev = |e: &Expr, s: &mut Self| s.value(e, dt, vars, builtin);
@@ -569,12 +576,20 @@ impl Custom {
                     "in" => Val::scalar(f64::from(u8::from(a[1..].iter().any(|v| v.x() == x)))),
                     "vec2" | "vec3" | "vec4" => {
                         let n = (f.as_bytes()[3] - b'0') as usize;
-                        let mut c: Vec<f64> = a.iter().flat_map(|v| v.v[..v.n].to_vec()).collect();
-                        if c.len() == 1 {
-                            c = vec![c[0]; n];
+                        let mut c = [0.0f64; 4];
+                        let mut len = 0usize;
+                        for v in &a {
+                            for &x in &v.v[..v.n] {
+                                if len < n {
+                                    c[len] = x;
+                                    len += 1;
+                                }
+                            }
                         }
-                        c.resize(n, 0.0);
-                        Val::vector(&c)
+                        if len == 1 {
+                            c[..n].fill(c[0]);
+                        }
+                        Val::vector(&c[..n])
                     }
                     _ => {
                         if self.unknown.insert(f.clone()) {

@@ -684,12 +684,13 @@ pub(super) fn make_streaming(
         enabled_features,
     );
     let mut locator = None;
+    let wgs = horizon_client::save::world_gen_settings(world_root);
     let flat = (dim == Dim::Overworld)
-        .then(|| horizon_client::save::world_gen_settings(world_root))
+        .then_some(wgs.as_ref())
         .flatten()
         .and_then(|s| {
             horizon_client::flatgen::FlatTerrain::from_settings(
-                &s,
+                s,
                 pack.assets.registry,
                 res.biomes(),
                 shape,
@@ -697,11 +698,11 @@ pub(super) fn make_streaming(
         });
     // `DebugLevelSource`: the overworld of the Debug preset.
     let debug = (dim == Dim::Overworld)
-        .then(|| horizon_client::save::world_gen_settings(world_root))
+        .then_some(wgs.as_ref())
         .flatten()
         .and_then(|s| {
             horizon_client::debugworld::DebugTerrain::from_settings(
-                &s,
+                s,
                 pack.assets.registry,
                 res.biomes(),
                 shape,
@@ -710,12 +711,12 @@ pub(super) fn make_streaming(
     // PlaceCommand.placeJigsaw/placeStructure generate directly, independently
     // of WorldOptions.generateStructures. Keep their flat locator available
     // even when automatic structure starts are disabled.
-    let automatic_structures =
-        horizon_client::save::WorldGen::read(world_root).is_none_or(|w| w.structures);
+    let world_gen = horizon_client::save::WorldGen::read(world_root);
+    let automatic_structures = world_gen.as_ref().is_none_or(|w| w.structures);
     let flat_settings = (dim == Dim::Overworld)
-        .then(|| horizon_client::save::world_gen_settings(world_root))
+        .then_some(wgs.as_ref())
         .flatten()
-        .and_then(|s| horizon_client::flatgen::FlatTerrain::pipeline_settings(&s));
+        .and_then(horizon_client::flatgen::FlatTerrain::pipeline_settings);
     // `adjustGenerationSettings`: a superflat world with features or lakes is decorated
     // whether or not its structures generate.
     let flat_decorates = flat_settings
@@ -813,14 +814,14 @@ pub(super) fn make_streaming(
         )
     } else {
         // WorldOptions.generateStructures, from the world's settings.
-        let structures =
-            horizon_client::save::WorldGen::read(world_root).is_none_or(|w| w.structures);
+        let structures = automatic_structures;
         let preset = horizon_client::save::WorldGen::preset(world_root);
         let overrides =
             world_worldgen_overrides(world_root, &options.resources, &biomes, enabled_features);
-        let saved_stem = horizon_client::save::world_gen_settings(world_root)
-            .and_then(|s| s.get("dimensions")?.get(dim.id()).cloned())
-            .map(|stem| horizon_client::scoreboard::tag_to_json(&stem));
+        let saved_stem = wgs
+            .as_ref()
+            .and_then(|s| s.get("dimensions")?.get(dim.id()))
+            .map(horizon_client::scoreboard::tag_to_json);
         let mut inner = VanillaTerrain::for_world_with_settings(&options.resources.join("worldgen"), &overrides, pack.assets.registry, &biomes, seed, preset, dim.id(), structures, saved_stem.as_ref()).map_err(|e| {
                 if overrides.is_empty() {
                     format!("{e}\nPrepare the worldgen bundle with the launcher, or: horizon-prepare --prepare")

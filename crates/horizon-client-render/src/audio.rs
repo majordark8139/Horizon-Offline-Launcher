@@ -14,8 +14,8 @@ use crate::sound_events::{Sound, SoundRegistry};
 #[cfg(feature = "audio")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use horizon_core::random::{LegacyRandom, RandomSource};
+use crate::fast_hash::FxHashMap;
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -50,15 +50,15 @@ struct Channel {
 }
 #[derive(Default)]
 struct Mixer {
-    channels: HashMap<ChannelId, Channel>,
+    channels: FxHashMap<ChannelId, Channel>,
     listener: [f64; 3],
     listener_yaw: f32,
     listener_pitch: f32,
     /// Splitscreen: the other players' cameras (position, yaw, pitch) by owner. A world sound is
     /// heard from the nearest camera, and panned half as wide while several share the speakers.
-    listeners: HashMap<u8, ([f64; 3], f32, f32)>,
+    listeners: FxHashMap<u8, ([f64; 3], f32, f32)>,
     /// Each camera's world by owner, as ids: the callback compares and copies integers.
-    worlds: HashMap<u8, u32>,
+    worlds: FxHashMap<u8, u32>,
     /// World names by id - 1 (`world_id`).
     world_names: Vec<String>,
     /// The callback's cameras (position, basis, world), kept to be refilled without allocating.
@@ -144,7 +144,7 @@ type Samples = Option<(Arc<Vec<f32>>, u32, u16)>;
 /// a session stayed (up to 1.4 GiB of samples, villages playing hundreds).
 #[derive(Default)]
 struct SoundCache {
-    entries: HashMap<String, (Samples, u64)>,
+    entries: FxHashMap<String, (Samples, u64)>,
     bytes: usize,
     clock: u64,
 }
@@ -401,7 +401,12 @@ impl MixerBackend {
                 && o.started
                     .as_ref()
                     .is_some_and(|(k, t)| k == key && t.elapsed() < SAME_SOUND)
-                && (0..3).map(|i| (o.at[i] - at[i]).powi(2)).sum::<f32>() < 4.0
+                && {
+                    let dx = o.at[0] - at[0];
+                    let dy = o.at[1] - at[1];
+                    let dz = o.at[2] - at[2];
+                    dx * dx + dy * dy + dz * dz < 4.0
+                }
         });
         if let Some(c) = m.channels.get_mut(&channel) {
             if twin {
@@ -412,6 +417,7 @@ impl MixerBackend {
         }
         twin
     }
+    #[inline]
     fn with(&self, channel: ChannelId, f: impl FnOnce(&mut Channel)) {
         if let Ok(mut m) = self.mixer.lock()
             && let Some(c) = m.channels.get_mut(&channel)
@@ -443,6 +449,7 @@ impl Backend for MixerBackend {
         );
         Some(id)
     }
+    #[inline]
     fn destroy(&mut self, channel: ChannelId) {
         if let Ok(mut m) = self.mixer.lock() {
             m.channels.remove(&channel);
@@ -543,6 +550,7 @@ impl Backend for MixerBackend {
             }
         });
     }
+    #[inline]
     fn stopped(&mut self, channel: ChannelId) -> bool {
         self.mixer
             .lock()
@@ -564,24 +572,28 @@ impl Backend for MixerBackend {
 /// behind 0.404, one above or below 0.5, one at the source's own position
 /// is panned to the front. Matches OpenAL Soft 1.25.2 (LWJGL 3.4.3, the
 /// pinned client's) rendered through `ALC_SOFT_loopback` within 1e-5.
+#[inline]
 fn stereo_gains(right: f32, up: f32, forward: f32) -> [f32; 2] {
     let length = (right * right + up * up + forward * forward).sqrt();
     if length <= f32::EPSILON {
-        return stereo_gains(0.0, 0.0, 1.0);
+        return [0.595_660_8, 0.595_660_8];
     }
-    let elevation = (up / length).clamp(-1.0, 1.0).asin();
+    let sin_e = (up / length).clamp(-1.0, 1.0);
+    let cos_e = (1.0 - sin_e * sin_e).max(0.0).sqrt();
     let mut azimuth = right.atan2(forward);
     if azimuth.abs() < std::f32::consts::FRAC_PI_2 {
         azimuth = (azimuth.abs() * 1.5)
             .min(std::f32::consts::FRAC_PI_2)
             .copysign(azimuth);
     }
-    let side = azimuth.sin() * elevation.cos();
-    let front = azimuth.cos() * elevation.cos() * 0.095_660_8;
+    let (sin_a, cos_a) = azimuth.sin_cos();
+    let side = sin_a * cos_e;
+    let front = cos_a * cos_e * 0.095_660_8;
     [0.5 - 0.5 * side + front, 0.5 + 0.5 * side + front]
 }
 /// The gain OpenAL applies for distance (`AL_LINEAR_DISTANCE` with reference
 /// distance 0 and rolloff 1: the distance clamps to the max distance).
+#[inline]
 fn distance_gain(linear: Option<f32>, distance: f32) -> f32 {
     match linear {
         None => 1.0,
@@ -593,20 +605,24 @@ fn distance_gain(linear: Option<f32>, distance: f32) -> f32 {
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
 fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
     data.fill(0.0);
+    if mixer.channels.is_empty() {
+        if mixer.limiter_peak == 1.0 {
+            return;
+        }
+        let release = (-1.0 / (0.2 * rate as f32)).exp();
+        for _ in 0..(data.len() / channels.max(1)) {
+            mixer.limiter_peak = (mixer.limiter_peak * release).max(1.0);
+        }
+        return;
+    }
     // The camera's forward and up vectors (`Camera.forwardVector`/`upVector`)
     // and OpenAL's right = forward x up.
     let basis = |yaw: f32, pitch: f32| {
         let (yaw, pitch) = (f64::from(yaw.to_radians()), f64::from(pitch.to_radians()));
-        let forward = [
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        ];
-        let up = [
-            -yaw.sin() * pitch.sin(),
-            pitch.cos(),
-            yaw.cos() * pitch.sin(),
-        ];
+        let (sin_y, cos_y) = yaw.sin_cos();
+        let (sin_p, cos_p) = pitch.sin_cos();
+        let forward = [-sin_y * cos_p, -sin_p, cos_y * cos_p];
+        let up = [-sin_y * sin_p, cos_p, cos_y * sin_p];
         let right = [
             forward[1] * up[2] - forward[2] * up[1],
             forward[2] * up[0] - forward[0] * up[2],
@@ -616,25 +632,21 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
     };
     // Every camera hearing (splitscreen: the other players' too), in the mixer's own buffer.
     mixer.cameras.clear();
-    mixer.cameras.extend(
-        std::iter::once((
-            0,
-            (mixer.listener, mixer.listener_yaw, mixer.listener_pitch),
-        ))
-        .chain(
-            mixer
-                .listeners
-                .iter()
-                .map(|(&owner, &camera)| (owner, camera)),
-        )
-        .map(|(owner, (at, yaw, pitch))| {
-            (
+    let main_world = mixer.worlds.get(&0).copied().unwrap_or_default();
+    mixer.cameras.push((
+        mixer.listener,
+        basis(mixer.listener_yaw, mixer.listener_pitch),
+        main_world,
+    ));
+    if !mixer.listeners.is_empty() {
+        for (&owner, &(at, yaw, pitch)) in &mixer.listeners {
+            mixer.cameras.push((
                 at,
                 basis(yaw, pitch),
                 mixer.worlds.get(&owner).copied().unwrap_or_default(),
-            )
-        }),
-    );
+            ));
+        }
+    }
     let shared = mixer.cameras.len() > 1;
     let dot = |a: [f64; 3], b: [f64; 3]| (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) as f32;
     // Gains and pans per source for this buffer.
@@ -661,12 +673,17 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         };
         let length = |d: [f64; 3]| d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         // The nearest camera hears it (one camera but in splitscreen).
-        let camera = mixer
-            .cameras
-            .iter()
-            .filter(|camera| c.relative || camera.2 == c.world)
-            .min_by(|a, b| length(away(a.0)).total_cmp(&length(away(b.0))))
-            .map(|camera| (camera.0, camera.1));
+        let camera = if !shared {
+            let cam = &mixer.cameras[0];
+            (c.relative || cam.2 == c.world).then_some((cam.0, cam.1))
+        } else {
+            mixer
+                .cameras
+                .iter()
+                .filter(|camera| c.relative || camera.2 == c.world)
+                .min_by(|a, b| length(away(a.0)).total_cmp(&length(away(b.0))))
+                .map(|camera| (camera.0, camera.1))
+        };
         // Unheard sources still advance: returning to a world must not resume stale sounds.
         let (listener, (forward, up, right)) = camera.unwrap_or(([0.0; 3], basis(0.0, 0.0)));
         let d = if c.relative { at } else { away(listener) };
@@ -706,43 +723,89 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         let Some(c) = mixer.channels.get_mut(&id) else {
             continue;
         };
-        let Some((samples, _, source_channels)) = c.samples.clone() else {
+        let Some((ref samples, _, source_channels)) = c.samples else {
             continue;
         };
+        let samples = samples.as_slice();
         let source_channels = source_channels as usize;
         let frames = samples.len() / source_channels;
-        for frame in data.chunks_mut(channels) {
-            let mut i = c.position as usize;
-            if i + 1 >= frames {
-                if c.looping && frames > 1 {
-                    c.position = 0.0;
-                    i = 0;
-                } else {
-                    c.state = State::Stopped;
-                    break;
-                }
-            }
-            let t = (c.position - i as f64) as f32;
-            if source_channels > 1 {
-                let l = samples[i * 2] * (1.0 - t) + samples[(i + 1) * 2] * t;
-                let r = samples[i * 2 + 1] * (1.0 - t) + samples[(i + 1) * 2 + 1] * t;
-                if channels >= 2 {
+        if source_channels > 1 {
+            if channels >= 2 {
+                for frame in data.chunks_mut(channels) {
+                    let mut i = c.position as usize;
+                    if i + 1 >= frames {
+                        if c.looping && frames > 1 {
+                            c.position = 0.0;
+                            i = 0;
+                        } else {
+                            c.state = State::Stopped;
+                            break;
+                        }
+                    }
+                    let t = (c.position - i as f64) as f32;
+                    let omt = 1.0 - t;
+                    let l = samples[i * 2] * omt + samples[(i + 1) * 2] * t;
+                    let r = samples[i * 2 + 1] * omt + samples[(i + 1) * 2 + 1] * t;
                     frame[0] += l * left;
                     frame[1] += r * right;
-                } else {
-                    frame[0] += (l + r) * 0.5 * gain;
+                    c.position += step;
                 }
             } else {
-                let s = samples[i] * (1.0 - t) + samples[i + 1] * t;
-                if channels >= 2 {
-                    frame[0] += s * left;
-                    frame[1] += s * right;
-                } else {
-                    // A mono output has no panning: the source's own gain.
-                    frame[0] += s * gain;
+                for frame in data.chunks_mut(channels) {
+                    let mut i = c.position as usize;
+                    if i + 1 >= frames {
+                        if c.looping && frames > 1 {
+                            c.position = 0.0;
+                            i = 0;
+                        } else {
+                            c.state = State::Stopped;
+                            break;
+                        }
+                    }
+                    let t = (c.position - i as f64) as f32;
+                    let omt = 1.0 - t;
+                    let l = samples[i * 2] * omt + samples[(i + 1) * 2] * t;
+                    let r = samples[i * 2 + 1] * omt + samples[(i + 1) * 2 + 1] * t;
+                    frame[0] += (l + r) * 0.5 * gain;
+                    c.position += step;
                 }
             }
-            c.position += step;
+        } else if channels >= 2 {
+            for frame in data.chunks_mut(channels) {
+                let mut i = c.position as usize;
+                if i + 1 >= frames {
+                    if c.looping && frames > 1 {
+                        c.position = 0.0;
+                        i = 0;
+                    } else {
+                        c.state = State::Stopped;
+                        break;
+                    }
+                }
+                let t = (c.position - i as f64) as f32;
+                let s = samples[i] * (1.0 - t) + samples[i + 1] * t;
+                frame[0] += s * left;
+                frame[1] += s * right;
+                c.position += step;
+            }
+        } else {
+            for frame in data.chunks_mut(channels) {
+                let mut i = c.position as usize;
+                if i + 1 >= frames {
+                    if c.looping && frames > 1 {
+                        c.position = 0.0;
+                        i = 0;
+                    } else {
+                        c.state = State::Stopped;
+                        break;
+                    }
+                }
+                let t = (c.position - i as f64) as f32;
+                let s = samples[i] * (1.0 - t) + samples[i + 1] * t;
+                // A mono output has no panning: the source's own gain.
+                frame[0] += s * gain;
+                c.position += step;
+            }
         }
     }
     mixer.voices = voices;
@@ -751,6 +814,9 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
     // (OpenAL Soft's output limiter, `ALC_OUTPUT_LIMITER_SOFT`, releases
     // over 0.2 s).
     let peak = data.iter().fold(1.0f32, |peak, s| peak.max(s.abs()));
+    if mixer.limiter_peak == 1.0 && peak == 1.0 {
+        return;
+    }
     mixer.limiter_peak = mixer.limiter_peak.max(peak);
     let release = (-1.0 / (0.2 * rate as f32)).exp();
     for frame in data.chunks_mut(channels) {
@@ -1427,7 +1493,8 @@ impl Audio {
         pitch: f32,
         camera: [f64; 3],
     ) {
-        let distance_sqr: f64 = (0..3).map(|i| (at[i] - camera[i]).powi(2)).sum();
+        let (dx, dy, dz) = (at[0] - camera[0], at[1] - camera[1], at[2] - camera[2]);
+        let distance_sqr = dx * dx + dy * dy + dz * dz;
         if distance_sqr <= 100.0 {
             self.play(event, Some(at), volume, pitch);
             return;
@@ -1444,27 +1511,31 @@ impl Audio {
     /// second) from now: `SoundEngine.playDelayed`.
     pub fn play_after(&mut self, event: &str, at: [f64; 3], volume: f32, pitch: f32, ticks: i32) {
         let seed = self.random.next_long();
+        let normalized = crate::sound_events::normalize(event);
+        let source = self
+            .source_override
+            .unwrap_or_else(|| crate::settings::sound_source(&normalized));
         if let Some(capture) = self.capture.as_mut() {
             capture.push(CapturedSound {
                 event: event.to_owned(),
                 position: at,
                 volume,
                 pitch,
-                source: self.source_override.unwrap_or_else(|| {
-                    crate::settings::sound_source(&crate::sound_events::normalize(event))
-                }),
+                source,
                 entity: None,
                 except_entity: None,
             });
         }
         *self.heard.entry(event.to_owned()).or_default() += 1;
         self.sync_volumes();
-        let event = crate::sound_events::normalize(event);
-        let source = self
-            .source_override
-            .unwrap_or_else(|| crate::settings::sound_source(&event));
-        let instance =
-            SoundInstance::at(&event, source, volume, pitch, LegacyRandom::new(seed), at);
+        let instance = SoundInstance::at(
+            &normalized,
+            source,
+            volume,
+            pitch,
+            LegacyRandom::new(seed),
+            at,
+        );
         let id = self.engine.add(instance, false);
         self.engine.play_delayed(id, ticks);
     }
@@ -1563,15 +1634,17 @@ impl Audio {
         pitch: f32,
         seed: i64,
     ) {
+        let normalized = crate::sound_events::normalize(event);
+        let source = self
+            .source_override
+            .unwrap_or_else(|| crate::settings::sound_source(&normalized));
         if let (Some(capture), Some(at)) = (self.capture.as_mut(), at) {
             capture.push(CapturedSound {
                 event: event.to_owned(),
                 position: at,
                 volume,
                 pitch,
-                source: self.source_override.unwrap_or_else(|| {
-                    crate::settings::sound_source(&crate::sound_events::normalize(event))
-                }),
+                source,
                 entity: None,
                 except_entity: None,
             });
@@ -1580,15 +1653,11 @@ impl Audio {
             *self.heard.entry(event.to_owned()).or_default() += 1;
         }
         self.sync_volumes();
-        let event = crate::sound_events::normalize(event);
-        let source = self
-            .source_override
-            .unwrap_or_else(|| crate::settings::sound_source(&event));
         let random = LegacyRandom::new(seed);
         let instance = match at {
-            Some(at) => SoundInstance::at(&event, source, volume, pitch, random, at),
+            Some(at) => SoundInstance::at(&normalized, source, volume, pitch, random, at),
             None => SoundInstance::new(
-                &event,
+                &normalized,
                 source,
                 volume,
                 pitch,
@@ -1677,6 +1746,9 @@ impl Audio {
     }
     /// The sounds played since the last call, for the subtitle overlay.
     pub fn take_heard(&mut self) -> Vec<Heard> {
+        if self.engine.notifications.is_empty() {
+            return Vec::new();
+        }
         std::mem::take(&mut self.engine.notifications)
             .into_iter()
             .filter_map(|n| {

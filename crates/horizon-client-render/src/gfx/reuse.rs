@@ -11,25 +11,24 @@
 //! names (shader modules, layouts) by their ids, so a descriptor that names a
 //! kept handle matches only the same handle. Kept objects stay alive, so their
 //! ids are never reused while they are keys.
-use std::{
-    collections::HashMap,
-    sync::{Mutex, PoisonError},
-};
+use crate::fast_hash::FxHashMap;
+use std::sync::{Mutex, PoisonError};
 
 /// One map of kept objects with the generation each was last asked for in.
 struct Kept<T> {
-    map: Mutex<HashMap<String, (T, u32)>>,
+    map: Mutex<FxHashMap<String, (T, u32)>>,
 }
 impl<T> Default for Kept<T> {
     fn default() -> Self {
         Self {
-            map: Mutex::new(HashMap::new()),
+            map: Mutex::new(FxHashMap::default()),
         }
     }
 }
 impl<T: Clone> Kept<T> {
     /// The object kept under `key`, else `make`'s, kept. The lock is not
     /// held while `make` compiles.
+    #[allow(dead_code)]
     fn get(&self, key: String, generation: u32, make: impl FnOnce() -> T) -> T {
         if let Some((object, used)) = self
             .map
@@ -40,6 +39,66 @@ impl<T: Clone> Kept<T> {
             *used = generation;
             return object.clone();
         }
+        let object = make();
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, (object.clone(), generation));
+        object
+    }
+    /// Same as `get`, formatting the descriptor key into a thread-local scratch
+    /// buffer so cache hits allocate nothing.
+    fn get_fmt(
+        &self,
+        args: std::fmt::Arguments<'_>,
+        generation: u32,
+        make: impl FnOnce() -> T,
+    ) -> T {
+        use std::fmt::Write;
+        thread_local! {
+            static KEY_SCRATCH: std::cell::RefCell<String> =
+                const { std::cell::RefCell::new(String::new()) };
+        }
+        let mut buf = KEY_SCRATCH
+            .try_with(|s| s.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        buf.clear();
+        let _ = buf.write_fmt(args);
+        if let Some((object, used)) = self
+            .map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(buf.as_str())
+        {
+            *used = generation;
+            let hit = object.clone();
+            buf.clear();
+            if buf.capacity() > 64 * 1024 {
+                buf.shrink_to(64 * 1024);
+            }
+            let _ = KEY_SCRATCH.try_with(|s| {
+                if let Ok(mut slot) = s.try_borrow_mut()
+                    && buf.capacity() >= slot.capacity()
+                {
+                    *slot = buf;
+                }
+            });
+            return hit;
+        }
+        let key = buf.clone();
+        buf.clear();
+        if buf.capacity() > 64 * 1024 {
+            buf.shrink_to(64 * 1024);
+        }
+        let _ = KEY_SCRATCH.try_with(|s| {
+            if let Ok(mut slot) = s.try_borrow_mut()
+                && buf.capacity() >= slot.capacity()
+            {
+                *slot = buf;
+            }
+        });
         let object = make();
         self.map
             .lock()
@@ -119,37 +178,41 @@ impl On<'_> {
         &self,
         descriptor: wgpu::ShaderModuleDescriptor<'_>,
     ) -> wgpu::ShaderModule {
-        let key = format!("{descriptor:?}");
-        self.reuse.shaders.get(key, self.generation, || {
-            self.device.create_shader_module(descriptor)
-        })
+        self.reuse
+            .shaders
+            .get_fmt(format_args!("{descriptor:?}"), self.generation, || {
+                self.device.create_shader_module(descriptor)
+            })
     }
     pub fn create_bind_group_layout(
         &self,
         descriptor: &wgpu::BindGroupLayoutDescriptor<'_>,
     ) -> wgpu::BindGroupLayout {
-        let key = format!("{descriptor:?}");
-        self.reuse.bind_group_layouts.get(key, self.generation, || {
-            self.device.create_bind_group_layout(descriptor)
-        })
+        self.reuse.bind_group_layouts.get_fmt(
+            format_args!("{descriptor:?}"),
+            self.generation,
+            || self.device.create_bind_group_layout(descriptor),
+        )
     }
     pub fn create_pipeline_layout(
         &self,
         descriptor: &wgpu::PipelineLayoutDescriptor<'_>,
     ) -> wgpu::PipelineLayout {
-        let key = format!("{descriptor:?}");
-        self.reuse.pipeline_layouts.get(key, self.generation, || {
-            self.device.create_pipeline_layout(descriptor)
-        })
+        self.reuse.pipeline_layouts.get_fmt(
+            format_args!("{descriptor:?}"),
+            self.generation,
+            || self.device.create_pipeline_layout(descriptor),
+        )
     }
     pub fn create_render_pipeline(
         &self,
         descriptor: &wgpu::RenderPipelineDescriptor<'_>,
     ) -> wgpu::RenderPipeline {
-        let key = format!("{descriptor:?}");
-        self.reuse.render.get(key, self.generation, || {
-            self.device.create_render_pipeline(descriptor)
-        })
+        self.reuse
+            .render
+            .get_fmt(format_args!("{descriptor:?}"), self.generation, || {
+                self.device.create_render_pipeline(descriptor)
+            })
     }
 }
 

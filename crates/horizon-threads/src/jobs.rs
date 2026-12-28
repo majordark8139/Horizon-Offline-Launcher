@@ -341,7 +341,7 @@ fn choose(inner: &Inner) -> Option<(Arc<Entry>, bool)> {
     let sources = inner.sources.read().unwrap_or_else(|e| e.into_inner());
     let mut skip_far = false;
     loop {
-        let far_open = !skip_far && inner.far.load(Ordering::SeqCst) < far_cap;
+        let far_open = !skip_far && inner.far.load(Ordering::Acquire) < far_cap;
         let mut best: Option<(&Arc<Entry>, Rank)> = None;
         for entry in sources.iter() {
             let Some(rank) = entry.source.next() else {
@@ -372,23 +372,23 @@ fn choose(inner: &Inner) -> Option<(Arc<Entry>, bool)> {
 /// pool's own release needs every worker idle at once, which a client that
 /// keeps meshing after its world loaded never is, while its server's
 /// generator holds buffers and caches nothing reads until the player moves on.
-fn release_quiet_sources(inner: &Inner) {
+fn release_quiet_sources(inner: &Inner, now: Instant) {
     let quiet: Vec<Arc<Entry>> = inner
         .sources
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|e| {
-            !e.quiet.load(Ordering::SeqCst)
-                && e.running.load(Ordering::SeqCst) == 0
-                && lock(&e.last_job).elapsed() >= inner.idle_release
+            !e.quiet.load(Ordering::Acquire)
+                && e.running.load(Ordering::Acquire) == 0
+                && now.saturating_duration_since(*lock(&e.last_job)) >= inner.idle_release
                 && e.source.next().is_none()
         })
         .cloned()
         .collect();
     let mut freed = false;
     for entry in quiet {
-        if entry.quiet.swap(true, Ordering::SeqCst) {
+        if entry.quiet.swap(true, Ordering::AcqRel) {
             continue;
         }
         for worker in 0..inner.threads.load(Ordering::Relaxed) {
@@ -404,11 +404,11 @@ fn release_quiet_sources(inner: &Inner) {
 
 /// One more far job running, if fewer than `cap` are.
 fn take_far_place(inner: &Inner, cap: usize) -> bool {
-    let mut n = inner.far.load(Ordering::SeqCst);
+    let mut n = inner.far.load(Ordering::Acquire);
     while n < cap {
         match inner
             .far
-            .compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => return true,
             Err(now) => n = now,
@@ -424,6 +424,9 @@ fn work(inner: &Inner, worker: usize) {
     // wait: with jobs queued every few seconds on some worker, a pool of idle
     // workers would otherwise never free anything.
     let mut idle_since = Instant::now();
+    // Avoid scanning every registered source's locks on every completed job.
+    let quiet_interval = (inner.idle_release / 4).max(Duration::from_millis(25));
+    let mut last_quiet_scan = idle_since;
     loop {
         let epoch = inner.epoch.load(Ordering::SeqCst);
         if let Some((entry, far)) = choose(inner) {
@@ -439,17 +442,21 @@ fn work(inner: &Inner, worker: usize) {
                 entry.source.run(worker)
             }));
             if far {
-                inner.far.fetch_sub(1, Ordering::SeqCst);
+                inner.far.fetch_sub(1, Ordering::Release);
             }
-            *lock(&entry.last_job) = Instant::now();
-            entry.quiet.store(false, Ordering::SeqCst);
+            let now = Instant::now();
+            *lock(&entry.last_job) = now;
+            entry.quiet.store(false, Ordering::Release);
             entry.running.fetch_sub(1, Ordering::SeqCst);
             if entry.retired.load(Ordering::SeqCst) {
                 drop(lock(&inner.sleep));
                 inner.finished.notify_all();
             }
-            idle_since = Instant::now();
-            release_quiet_sources(inner);
+            idle_since = now;
+            if now.saturating_duration_since(last_quiet_scan) >= quiet_interval {
+                last_quiet_scan = now;
+                release_quiet_sources(inner, now);
+            }
             continue;
         }
         let sleep = lock(&inner.sleep);

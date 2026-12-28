@@ -39,6 +39,12 @@ const BUCKETS: [Bucket; 7] = [
     Bucket::Side(0, false),
     Bucket::Side(1, false),
 ];
+/// Maps `(axis, positive)` to its index in `BUCKETS`.
+const AXIS_BUCKET: [[usize; 2]; 3] = [
+    [5, 0], // X: -X, +X
+    [6, 3], // Y: -Y, +Y
+    [4, 1], // Z: -Z, +Z
+];
 const OTHER: usize = 2;
 /// How far, in blocks, the eye must be behind a bucket's planes before the
 /// bucket is left out. The renderer computes both the eye and the section
@@ -64,6 +70,7 @@ pub fn group_parts(on: bool) {
 
 /// The bucket and whether it holds cutout quads of the `n`th part of a
 /// mesh, in mesh order.
+#[inline(always)]
 fn slot(grouped: bool, n: usize) -> (usize, bool) {
     if grouped {
         (n % 7, n >= 7)
@@ -120,6 +127,7 @@ impl Sides {
     }
 
     /// The number of solid quads the buckets hold.
+    #[inline]
     pub fn quads(&self) -> u32 {
         self.ends[13]
     }
@@ -127,6 +135,7 @@ impl Sides {
     /// Calls `draw(first, count)` for each run of quads an eye at `eye`
     /// (relative to the mesh's origin) can see the front of, nearest the
     /// start first. Empty buckets do not break a run.
+    #[inline]
     pub fn visible(&self, eye: [f32; 3], draw: impl FnMut(u32, u32)) {
         self.visible_from(eye, eye[1], Part::All, draw);
     }
@@ -134,6 +143,7 @@ impl Sides {
     /// `visible` for every eye from `eye` straight down to the height `low`: the camera and
     /// its water mirror's eye below the plane, which differ only in y. Only the quads of
     /// `part`, but every quad of a mesh whose parts are not split.
+    #[inline]
     pub fn visible_from(&self, eye: [f32; 3], low: f32, part: Part, draw: impl FnMut(u32, u32)) {
         let seen = |i: usize| match BUCKETS[i] {
             Bucket::Side(axis, true) => eye[axis] > self.planes[i] - MARGIN,
@@ -211,30 +221,37 @@ pub enum Part {
 
 /// The bucket of a quad: the axis plane it lies in and the side its
 /// triangles (corners 0, 1, 2 and 0, 2, 3, as the renderer draws them) face.
+#[inline]
 fn bucket(quad: &[TerrainVertex; 4]) -> usize {
-    let p = quad.map(|v| v.pos);
-    for axis in 0..3 {
-        if p.iter().any(|v| v[axis] != p[0][axis]) {
-            continue;
-        }
-        // The normal's component along `axis`, twice each triangle's area.
-        let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
-        let area = |a: usize, b: usize, c: usize| {
-            (p[b][u] - p[a][u]) * (p[c][w] - p[a][w]) - (p[b][w] - p[a][w]) * (p[c][u] - p[a][u])
-        };
-        let (first, second) = (area(0, 1, 2), area(0, 2, 3));
-        let positive = first >= 0.0 && second >= 0.0;
-        let negative = first <= 0.0 && second <= 0.0;
-        if positive == negative {
-            // Opposite windings, or no area at all.
-            return OTHER;
-        }
-        return BUCKETS
-            .iter()
-            .position(|b| matches!(*b, Bucket::Side(a, s) if a == axis && s == positive))
-            .expect("every side has a bucket");
+    let p0 = quad[0].pos;
+    let p1 = quad[1].pos;
+    let p2 = quad[2].pos;
+    let p3 = quad[3].pos;
+    let (axis, u, w) = if p1[0] == p0[0] && p2[0] == p0[0] && p3[0] == p0[0] {
+        (0, 1, 2)
+    } else if p1[1] == p0[1] && p2[1] == p0[1] && p3[1] == p0[1] {
+        (1, 2, 0)
+    } else if p1[2] == p0[2] && p2[2] == p0[2] && p3[2] == p0[2] {
+        (2, 0, 1)
+    } else {
+        return OTHER;
+    };
+    // The normal's component along `axis`, twice each triangle's area.
+    let e1u = p1[u] - p0[u];
+    let e1w = p1[w] - p0[w];
+    let e2u = p2[u] - p0[u];
+    let e2w = p2[w] - p0[w];
+    let e3u = p3[u] - p0[u];
+    let e3w = p3[w] - p0[w];
+    let first = e1u * e2w - e1w * e2u;
+    let second = e2u * e3w - e2w * e3u;
+    let positive = first >= 0.0 && second >= 0.0;
+    let negative = first <= 0.0 && second <= 0.0;
+    if positive == negative {
+        // Opposite windings, or no area at all.
+        return OTHER;
     }
-    OTHER
+    AXIS_BUCKET[axis][usize::from(positive)]
 }
 
 /// Reorders `solid`'s quads by bucket, opaque ones first in each. Solid
@@ -273,6 +290,7 @@ thread_local! {
 }
 
 /// `f32::total_cmp`'s order as an unsigned integer's.
+#[inline(always)]
 fn total_order_key(v: f32) -> u32 {
     let bits = v.to_bits() as i32;
     (bits ^ (((bits >> 31) as u32) >> 1) as i32) as u32 ^ 0x8000_0000
@@ -287,22 +305,23 @@ fn sort_with(
     let (quads, rest) = solid.as_chunks::<4>();
     debug_assert!(rest.is_empty(), "solid vertices come in quads");
     let quads_len = quads.len();
-    let cutout = |q: &[TerrainVertex; 4]| q[0].layer & OPAQUE_LAYER == 0;
-    // Each quad's part, by its place in mesh order (`slot`).
-    let position = |b: usize, cutout: bool| match grouped {
-        true => b + 7 * usize::from(cutout),
-        false => b * 2 + usize::from(cutout),
-    };
     let slots = &mut scratch.slots;
     slots.clear();
-    slots.extend(quads.iter().map(|q| position(bucket(q), cutout(q)) as u8));
-    let has_cutout = quads.iter().any(cutout);
+    slots.reserve(quads_len);
     let mut counts = [0u32; 7];
     let mut slot_counts = [0u32; 14];
     let mut planes = [0f32; 7];
-    for (quad, &part) in quads.iter().zip(slots.iter()) {
-        slot_counts[usize::from(part)] += 1;
-        let b = slot(grouped, usize::from(part)).0;
+    // Classify each quad, count parts, and track facing plane bounds in one pass.
+    for quad in quads {
+        let b = bucket(quad);
+        let is_cutout = quad[0].layer & OPAQUE_LAYER == 0;
+        let part = if grouped {
+            b + 7 * usize::from(is_cutout)
+        } else {
+            b * 2 + usize::from(is_cutout)
+        };
+        slots.push(part as u8);
+        slot_counts[part] += 1;
         if let Bucket::Side(axis, positive) = BUCKETS[b] {
             let p = quad[0].pos[axis];
             planes[b] = match (counts[b], positive) {
@@ -313,47 +332,84 @@ fn sort_with(
         }
         counts[b] += 1;
     }
+    let has_cutout = if grouped {
+        slot_counts[7..].iter().any(|&c| c > 0)
+    } else {
+        (0..7).any(|b| slot_counts[b * 2 + 1] > 0)
+    };
     let mut slot_ends = [0u32; 14];
     let mut total = 0;
     for (end, count) in slot_ends.iter_mut().zip(slot_counts) {
         total += count;
         *end = total;
     }
-    if has_cutout || counts.iter().filter(|&&c| c > 0).count() > 1 {
+    let multi_bucket = counts.iter().filter(|&&c| c > 0).count() > 1;
+    if has_cutout {
         // One integer key per quad: its part, then (cutout meshes, side
         // buckets) its plane from the outside in, then its index, which keeps
         // the order of equal quads as a stable sort does.
         let keys = &mut scratch.keys;
         keys.clear();
-        keys.extend(
-            quads
-                .iter()
-                .zip(slots.iter())
-                .enumerate()
-                .map(|(i, (quad, &part))| {
-                    let plane = match BUCKETS[slot(grouped, usize::from(part)).0] {
-                        Bucket::Side(axis, positive) if has_cutout => {
-                            let key = total_order_key(quad[0].pos[axis]);
-                            if positive { !key } else { key }
-                        }
-                        _ => 0,
-                    };
-                    u64::from(part) << 56 | u64::from(plane) << 24 | i as u64
-                }),
-        );
-        debug_assert!(quads.len() < 1 << 24);
+        keys.reserve(quads_len);
+        for (i, (quad, &part)) in quads.iter().zip(slots.iter()).enumerate() {
+            let plane = match BUCKETS[slot(grouped, usize::from(part)).0] {
+                Bucket::Side(axis, positive) => {
+                    let key = total_order_key(quad[0].pos[axis]);
+                    if positive { !key } else { key }
+                }
+                Bucket::Other => 0,
+            };
+            keys.push(u64::from(part) << 56 | u64::from(plane) << 24 | i as u64);
+        }
+        debug_assert!(quads_len < 1 << 24);
         keys.sort_unstable();
         let sorted = &mut scratch.sorted;
         sorted.clear();
-        sorted.extend(keys.iter().map(|&k| quads[(k & 0xFF_FFFF) as usize]));
+        sorted.reserve(quads_len);
+        for &k in keys.iter() {
+            sorted.push(quads[(k & 0xFF_FFFF) as usize]);
+        }
         solid.clear();
         solid.extend_from_slice(sorted.as_flattened());
         if tints.len() == quads_len {
             let sorted_tints = &mut scratch.tints;
             sorted_tints.clear();
-            sorted_tints.extend(keys.iter().map(|&k| tints[(k & 0xFF_FFFF) as usize]));
+            sorted_tints.reserve(quads_len);
+            for &k in keys.iter() {
+                sorted_tints.push(tints[(k & 0xFF_FFFF) as usize]);
+            }
             std::mem::swap(tints, sorted_tints);
         }
+    } else if multi_bucket {
+        // Pure opaque sections need only stable grouping by part: O(N) counting
+        // scatter avoids sorting keys altogether.
+        let mut write = [0usize; 14];
+        for p in 1..14 {
+            write[p] = slot_ends[p - 1] as usize;
+        }
+        let sorted = &mut scratch.sorted;
+        sorted.clear();
+        sorted.resize(quads_len, quads[0]);
+        if tints.len() == quads_len {
+            let sorted_tints = &mut scratch.tints;
+            sorted_tints.clear();
+            sorted_tints.resize(quads_len, 0);
+            for ((quad, &tint), &part) in quads.iter().zip(tints.iter()).zip(slots.iter()) {
+                let dst = write[usize::from(part)];
+                write[usize::from(part)] = dst + 1;
+                sorted[dst] = *quad;
+                sorted_tints[dst] = tint;
+            }
+            std::mem::swap(tints, sorted_tints);
+        } else {
+            for (quad, &part) in quads.iter().zip(slots.iter()) {
+                let dst = write[usize::from(part)];
+                write[usize::from(part)] = dst + 1;
+                sorted[dst] = *quad;
+            }
+        }
+        solid.clear();
+        solid.extend_from_slice(sorted.as_flattened());
     }
     Sides {
         ends: slot_ends,

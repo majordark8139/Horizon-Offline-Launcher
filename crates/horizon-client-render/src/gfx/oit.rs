@@ -146,6 +146,7 @@ struct Views {
 
 pub struct Oit {
     uniform: wgpu::Buffer,
+    last_terms: Option<[u32; 2]>,
     /// Layouts of the groups at `GROUP`: the uniform; with the bounds; with the
     /// coefficients; and with the accumulation too.
     layouts: [wgpu::BindGroupLayout; 4],
@@ -225,7 +226,7 @@ impl Oit {
             wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
-                min_binding_size: None,
+                min_binding_size: wgpu::BufferSize::new(16),
             },
         );
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
@@ -491,6 +492,7 @@ impl Oit {
         let features = Features::new(device, &layouts, features[0], features[1], features[2]);
         Self {
             uniform,
+            last_terms: None,
             layouts,
             terrain: terrain_pipelines,
             flat: flat_pipelines,
@@ -526,11 +528,13 @@ impl Oit {
         projection: &Mat4,
         wants: [bool; 2],
     ) {
-        queue.write_buffer(
-            &self.uniform,
-            0,
-            bytemuck::cast_slice(&[projection_terms(projection), [0.0; 2]].concat()),
-        );
+        let terms = projection_terms(projection);
+        let bits = [terms[0].to_bits(), terms[1].to_bits()];
+        if self.last_terms != Some(bits) {
+            let data = [terms[0], terms[1], 0.0f32, 0.0f32];
+            queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data));
+            self.last_terms = Some(bits);
+        }
         let [mask, clouds] = wants;
         if let Some(t) = self.targets.as_mut().filter(|t| t.size == size) {
             if mask && t.terrain_depth.is_none() {
@@ -651,38 +655,28 @@ impl Oit {
         let terrain_depth = water_mask.map_or(depth, |(_, d)| &d.view);
         let [c0, c1] = &t.views.coefficients;
         let culled = &t.views.culled;
-        for (stage, label, group, first, then) in [
-            (
-                Stage::DepthBounds,
-                "OIT depth bounds",
-                &t.alone,
-                vec![attachment(
-                    &t.views.bounds,
-                    wgpu::LoadOp::Clear(BOUNDS_CLEAR),
-                )],
-                // The clouds' bounds join the culled ones.
-                vec![attachment(culled, load)],
-            ),
-            (
-                Stage::Transmittance,
-                "OIT transmittance",
-                &t.sampled,
-                vec![attachment(c0, clear), attachment(c1, clear)],
-                vec![attachment(c0, load), attachment(c1, load)],
-            ),
-            (
-                Stage::Accumulate,
-                "OIT accumulate",
-                &t.accumulate,
-                vec![attachment(&t.views.accumulated, clear)],
-                vec![attachment(&t.views.accumulated, load)],
-            ),
-        ] {
+        let stages = [
+            (Stage::DepthBounds, "OIT depth bounds", &t.alone),
+            (Stage::Transmittance, "OIT transmittance", &t.sampled),
+            (Stage::Accumulate, "OIT accumulate", &t.accumulate),
+        ];
+        for (stage, label, group) in stages {
+            let (first_arr, first_len) = match stage {
+                Stage::DepthBounds => (
+                    [
+                        attachment(&t.views.bounds, wgpu::LoadOp::Clear(BOUNDS_CLEAR)),
+                        None,
+                    ],
+                    1,
+                ),
+                Stage::Transmittance => ([attachment(c0, clear), attachment(c1, clear)], 2),
+                Stage::Accumulate => ([attachment(&t.views.accumulated, clear), None], 1),
+            };
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(label),
                     timestamp_writes: timing.as_deref_mut().and_then(|t| t.writes(label)),
-                    color_attachments: &first,
+                    color_attachments: &first_arr[..first_len],
                     depth_stencil_attachment: read_only(terrain_depth),
                     ..Default::default()
                 });
@@ -690,22 +684,17 @@ impl Oit {
                 draw(&mut pass, stage);
             }
             if let Some(features) = extras.features {
+                let (feat_arr, feat_len) = match stage {
+                    Stage::DepthBounds => ([attachment(&t.views.bounds, load), None], 1),
+                    Stage::Transmittance => ([attachment(c0, load), attachment(c1, load)], 2),
+                    Stage::Accumulate => ([attachment(&t.views.accumulated, load), None], 1),
+                };
                 // Over the world's own depth, even where a water mask patched
                 // the terrain's: the masks only hide water.
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(label),
                     timestamp_writes: timing.as_deref_mut().and_then(|t| t.writes("OIT features")),
-                    color_attachments: &[attachment(
-                        match stage {
-                            Stage::DepthBounds => &t.views.bounds,
-                            Stage::Transmittance => c0,
-                            Stage::Accumulate => &t.views.accumulated,
-                        },
-                        load,
-                    )]
-                    .into_iter()
-                    .chain((stage == Stage::Transmittance).then(|| attachment(c1, load)))
-                    .collect::<Vec<_>>(),
+                    color_attachments: &feat_arr[..feat_len],
                     depth_stencil_attachment: read_only(depth),
                     ..Default::default()
                 });
@@ -716,12 +705,18 @@ impl Oit {
                 self.execute_depth_bounds_cull(encoder, t, depth, timing.as_deref_mut());
             }
             if let Some((clouds, cloud_depth)) = cloud_depth {
+                let (then_arr, then_len) = match stage {
+                    // The clouds' bounds join the culled ones.
+                    Stage::DepthBounds => ([attachment(culled, load), None], 1),
+                    Stage::Transmittance => ([attachment(c0, load), attachment(c1, load)], 2),
+                    Stage::Accumulate => ([attachment(&t.views.accumulated, load), None], 1),
+                };
                 self.render_clouds(
                     encoder,
                     t,
                     stage,
                     depth,
-                    (label, group, &then),
+                    (label, group, &then_arr[..then_len]),
                     (clouds, cloud_depth),
                     timing.as_deref_mut(),
                 );
@@ -855,11 +850,7 @@ impl Oit {
         encoder.copy_texture_to_texture(
             t.bounds.as_image_copy(),
             t.culled.as_image_copy(),
-            wgpu::Extent3d {
-                width: t.size[0].max(1),
-                height: t.size[1].max(1),
-                depth_or_array_layers: 1,
-            },
+            extent(t.size),
         );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("OIT cull depth bounds"),

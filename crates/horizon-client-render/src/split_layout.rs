@@ -109,6 +109,7 @@ pub fn place(windows: &[usize], sizes: &[PhysicalSize<u32>], two: u8, three: u8)
 
 /// Five to sixteen players: `slot`'s cell `[x0, x1, y0, y1]` in balanced rows (`ROWS`), or
 /// in columns when the window is taller than wide.
+#[inline]
 fn rows(n: usize, slot: u32, w: u32, h: u32) -> [u32; 4] {
     let counts = ROWS[n.clamp(5, MAX_PLAYERS) - 5];
     let bands = counts.len() as u32;
@@ -142,6 +143,7 @@ pub struct Monitor {
 impl Monitor {
     /// Where it is on the desktop and its size, as windows are placed: macOS places them in
     /// points, each monitor at its own scale; Windows and X11 in desktop pixels.
+    #[inline]
     pub fn desktop(&self) -> [f64; 4] {
         let k = if cfg!(target_os = "macos") {
             self.scale
@@ -173,6 +175,7 @@ pub const NEW_WINDOW: [f64; 2] = [854.0, 480.0];
 /// How far window `number` opens right and down of the centre, in logical pixels: Window 2
 /// centred, each next one a step further, as systems cascade new windows (back to the centre
 /// after six), so new windows never open exactly on one another.
+#[inline]
 pub fn cascade(number: u8) -> f64 {
     f64::from(number.saturating_sub(2) % 6) * 32.0
 }
@@ -325,6 +328,7 @@ impl Draft {
     }
 
     /// Whether nobody plays in window `number`.
+    #[inline]
     pub fn empty(&self, number: u8) -> bool {
         !self.players.contains(&number)
     }
@@ -337,7 +341,7 @@ impl Draft {
                 && !monitors.iter().any(|m| &m.name == name)
             {
                 out.push(Warning::Unplugged(w.number, name.clone()));
-            } else if w.number != 1 && w.placement == Placement::Fill(main.to_owned()) {
+            } else if w.number != 1 && matches!(&w.placement, Placement::Fill(name) if name == main) {
                 out.push(Warning::OnWindow1(w.number));
             } else if !self.players.contains(&w.number) {
                 out.push(Warning::Empty(w.number));

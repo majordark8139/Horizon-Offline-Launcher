@@ -64,17 +64,30 @@ pub struct Image {
 }
 impl Image {
     fn resized(&self, size: u32) -> Self {
+        let s = size as usize;
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let mut pixels = vec![[0u8; 4]; s * s];
+        for y in 0..s {
+            let sy = y * sh / s;
+            let src_row = &self.pixels[sy * sw..(sy + 1) * sw];
+            let dst_row = &mut pixels[y * s..(y + 1) * s];
+            for (x, dst) in dst_row.iter_mut().enumerate() {
+                *dst = src_row[x * sw / s];
+            }
+        }
         Self {
             width: size,
             height: size,
-            pixels: (0..size * size)
-                .map(|i| self.get(i % size * self.width / size, i / size * self.height / size))
-                .collect(),
+            pixels,
         }
     }
+    #[inline(always)]
     fn get(&self, x: u32, y: u32) -> [u8; 4] {
         self.pixels[(x + y * self.width) as usize]
     }
+    #[inline(always)]
+    #[allow(dead_code)]
     fn set(&mut self, x: u32, y: u32, p: [u8; 4]) {
         self.pixels[(x + y * self.width) as usize] = p;
     }
@@ -118,28 +131,45 @@ fn alpha_float(p: [u8; 4]) -> f32 {
 /// `MipmapGenerator.alphaTestCoverage`: the share of the image (bilinearly
 /// subsampled 4x4 per texel) whose scaled alpha passes `alpha_ref`.
 fn alpha_test_coverage(image: &Image, alpha_ref: f32, alpha_scale: f32) -> f32 {
-    let (width, height) = (image.width as i32, image.height as i32);
+    const F: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    const OF: [f32; 4] = [0.875, 0.625, 0.375, 0.125];
+    let (width, height) = (image.width as usize, image.height as usize);
+    let lut: [f32; 256] =
+        std::array::from_fn(|i| ((i as f32 / 255.0) * alpha_scale).clamp(0.0, 1.0));
     let mut coverage = 0.0f32;
-    let a =
-        |x: i32, y: i32| (alpha_float(image.get(x as u32, y as u32)) * alpha_scale).clamp(0.0, 1.0);
+    let hi_safe = alpha_ref + 1.0e-6;
+    let lo_safe = alpha_ref - 1.0e-6;
     for y in 0..height - 1 {
+        let row0 = &image.pixels[y * width..(y + 1) * width];
+        let row1 = &image.pixels[(y + 1) * width..(y + 2) * width];
         for x in 0..width - 1 {
-            let (a00, a10, a01, a11) = (a(x, y), a(x + 1, y), a(x, y + 1), a(x + 1, y + 1));
-            let mut texel = 0.0f32;
+            let a00 = lut[usize::from(row0[x][3])];
+            let a10 = lut[usize::from(row0[x + 1][3])];
+            let a01 = lut[usize::from(row1[x][3])];
+            let a11 = lut[usize::from(row1[x + 1][3])];
+            let min_a = a00.min(a10).min(a01.min(a11));
+            if min_a > hi_safe {
+                coverage += 1.0;
+                continue;
+            }
+            let max_a = a00.max(a10).max(a01.max(a11));
+            if max_a <= lo_safe {
+                continue;
+            }
+            let mut texel = 0u32;
             for sy in 0..4 {
-                let fy = (sy as f32 + 0.5) / 4.0;
+                let fy = F[sy];
+                let ofy = OF[sy];
                 for sx in 0..4 {
-                    let fx = (sx as f32 + 0.5) / 4.0;
-                    let alpha = a00 * (1.0 - fx) * (1.0 - fy)
-                        + a10 * fx * (1.0 - fy)
-                        + a01 * (1.0 - fx) * fy
-                        + a11 * fx * fy;
+                    let fx = F[sx];
+                    let ofx = OF[sx];
+                    let alpha = a00 * ofx * ofy + a10 * fx * ofy + a01 * ofx * fy + a11 * fx * fy;
                     if alpha > alpha_ref {
-                        texel += 1.0;
+                        texel += 1;
                     }
                 }
             }
-            coverage += texel / 16.0;
+            coverage += texel as f32 * 0.0625;
         }
     }
     coverage / ((width - 1) * (height - 1)) as f32
@@ -169,9 +199,12 @@ fn scale_alpha_to_coverage(image: &mut Image, desired: f32, alpha_ref: f32, bias
         }
         scale = (min_scale + max_scale) * 0.5;
     }
+    let remap: [u8; 256] = std::array::from_fn(|i| {
+        let alpha = ((i as f32 / 255.0) * best_scale + bias + 0.025).clamp(0.0, 1.0);
+        (alpha * 255.0).floor() as u8
+    });
     for p in &mut image.pixels {
-        let alpha = (alpha_float(*p) * best_scale + bias + 0.025).clamp(0.0, 1.0);
-        p[3] = (alpha * 255.0).floor() as u8;
+        p[3] = remap[usize::from(p[3])];
     }
 }
 
@@ -180,38 +213,82 @@ fn scale_alpha_to_coverage(image: &mut Image, desired: f32, alpha_ref: f32, bias
 fn solidify(image: &mut Image) {
     let (width, height) = (image.width as i32, image.height as i32);
     let n = image.pixels.len();
-    let mut nearest = vec![[0u8; 4]; n];
-    let mut distance = vec![i32::MAX; n];
-    let mut queue = std::collections::VecDeque::new();
+    let mut remaining = 0usize;
+    for p in &image.pixels {
+        if p[3] == 0 {
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
+        return;
+    }
+    if remaining == n {
+        image.pixels.fill([0, 0, 0, 0]);
+        return;
+    }
+    let mut visited = vec![0u8; n];
+    let mut queue = std::collections::VecDeque::with_capacity(n);
+    // Preserve exact column-major seed order for equidistant tie-breaking.
     for x in 0..width {
         for y in 0..height {
             let i = (x + y * width) as usize;
-            let p = image.pixels[i];
-            if p[3] != 0 {
-                distance[i] = 0;
-                nearest[i] = p;
-                queue.push_back(i);
+            if image.pixels[i][3] != 0 {
+                visited[i] = 1;
+                queue.push_back((x, y, i));
             }
         }
     }
-    while let Some(i) = queue.pop_front() {
-        let (x, y) = (i as i32 % width, i as i32 / width);
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let (nx, ny) = (x + dx, y + dy);
-            if nx >= 0 && ny >= 0 && nx < width && ny < height {
-                let j = (nx + ny * width) as usize;
-                if distance[j] > distance[i] + 1 {
-                    distance[j] = distance[i] + 1;
-                    nearest[j] = nearest[i];
-                    queue.push_back(j);
+    let w_usize = width as usize;
+    while let Some((x, y, i)) = queue.pop_front() {
+        let c = image.pixels[i];
+        let fill = [c[0], c[1], c[2], 0];
+        if x + 1 < width {
+            let j = i + 1;
+            if visited[j] == 0 {
+                visited[j] = 1;
+                image.pixels[j] = fill;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
                 }
+                queue.push_back((x + 1, y, j));
             }
         }
-    }
-    for (i, p) in image.pixels.iter_mut().enumerate() {
-        if p[3] == 0 {
-            let c = nearest[i];
-            *p = [c[0], c[1], c[2], 0];
+        if x > 0 {
+            let j = i - 1;
+            if visited[j] == 0 {
+                visited[j] = 1;
+                image.pixels[j] = fill;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+                queue.push_back((x - 1, y, j));
+            }
+        }
+        if y + 1 < height {
+            let j = i + w_usize;
+            if visited[j] == 0 {
+                visited[j] = 1;
+                image.pixels[j] = fill;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+                queue.push_back((x, y + 1, j));
+            }
+        }
+        if y > 0 {
+            let j = i - w_usize;
+            if visited[j] == 0 {
+                visited[j] = 1;
+                image.pixels[j] = fill;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+                queue.push_back((x, y - 1, j));
+            }
         }
     }
 }
@@ -219,6 +296,9 @@ fn solidify(image: &mut Image) {
 /// `TextureUtil.fillEmptyAreasWithDarkColor`: transparent pixels take three
 /// quarters of the darkest visible colour.
 fn fill_empty_dark(image: &mut Image) {
+    if !image.pixels.iter().any(|p| p[3] == 0) {
+        return;
+    }
     let mut darkest = [255u8; 4];
     let mut min = i32::MAX;
     for x in 0..image.width {
@@ -243,35 +323,64 @@ fn fill_empty_dark(image: &mut Image) {
 }
 
 /// `ARGB.meanLinear`.
+#[inline(always)]
+fn mean_linear_with(c: [[u8; 4]; 4], to_linear: &[u16; 256], to_srgb: &[u8; 1024]) -> [u8; 4] {
+    let r = u32::from(to_linear[usize::from(c[0][0])])
+        + u32::from(to_linear[usize::from(c[1][0])])
+        + u32::from(to_linear[usize::from(c[2][0])])
+        + u32::from(to_linear[usize::from(c[3][0])]);
+    let g = u32::from(to_linear[usize::from(c[0][1])])
+        + u32::from(to_linear[usize::from(c[1][1])])
+        + u32::from(to_linear[usize::from(c[2][1])])
+        + u32::from(to_linear[usize::from(c[3][1])]);
+    let b = u32::from(to_linear[usize::from(c[0][2])])
+        + u32::from(to_linear[usize::from(c[1][2])])
+        + u32::from(to_linear[usize::from(c[2][2])])
+        + u32::from(to_linear[usize::from(c[3][2])]);
+    let a = u32::from(c[0][3]) + u32::from(c[1][3]) + u32::from(c[2][3]) + u32::from(c[3][3]);
+    [
+        to_srgb[(r >> 2) as usize],
+        to_srgb[(g >> 2) as usize],
+        to_srgb[(b >> 2) as usize],
+        (a >> 2) as u8,
+    ]
+}
+
+#[allow(dead_code)]
 fn mean_linear(c: [[u8; 4]; 4]) -> [u8; 4] {
-    let (to_linear, to_srgb) = (srgb_to_linear(), linear_to_srgb());
-    let channel = |k: usize| {
-        let sum: u32 = c.iter().map(|p| u32::from(to_linear[p[k] as usize])).sum();
-        to_srgb[(sum / 4) as usize]
-    };
-    let alpha = c.iter().map(|p| u32::from(p[3])).sum::<u32>() / 4;
-    [channel(0), channel(1), channel(2), alpha as u8]
+    mean_linear_with(c, srgb_to_linear(), linear_to_srgb())
 }
 
 /// `MipmapGenerator.darkenedAlphaBlend`: the visible pixels' mean in linear
 /// light, transparent ones counting as black.
-fn darkened_alpha_blend(c: [[u8; 4]; 4]) -> [u8; 4] {
-    let to_linear = srgb_to_linear();
-    let linear = |v: u8| f32::from(to_linear[v as usize]) / 1023.0;
+#[inline(always)]
+fn darkened_alpha_blend_with(
+    c: [[u8; 4]; 4],
+    to_linear: &[u16; 256],
+    to_srgb: &[u8; 1024],
+) -> [u8; 4] {
+    let linear = |v: u8| f32::from(to_linear[usize::from(v)]) / 1023.0;
     let mut total = [0.0f32; 4];
-    for p in c.iter().filter(|p| p[3] != 0) {
-        total[3] += linear(p[3]);
-        for k in 0..3 {
-            total[k] += linear(p[k]);
+    for p in &c {
+        if p[3] != 0 {
+            total[3] += linear(p[3]);
+            total[0] += linear(p[0]);
+            total[1] += linear(p[1]);
+            total[2] += linear(p[2]);
         }
     }
-    let to_srgb = |v: f32| linear_to_srgb()[(v / 4.0 * 1023.0).floor() as usize];
+    let to_u8 = |v: f32| to_srgb[(v * 0.25 * 1023.0).floor() as usize];
     [
-        to_srgb(total[0]),
-        to_srgb(total[1]),
-        to_srgb(total[2]),
-        to_srgb(total[3]),
+        to_u8(total[0]),
+        to_u8(total[1]),
+        to_u8(total[2]),
+        to_u8(total[3]),
     ]
+}
+
+#[allow(dead_code)]
+fn darkened_alpha_blend(c: [[u8; 4]; 4]) -> [u8; 4] {
+    darkened_alpha_blend_with(c, srgb_to_linear(), linear_to_srgb())
 }
 
 /// `MipmapGenerator.generateMipLevels` from the base image (`levels` mips
@@ -332,31 +441,50 @@ fn generate_native(mut base: Image, levels: u32, settings: Settings) -> Vec<Imag
     } else {
         0.0
     };
-    let mut out = vec![base];
+    let to_linear = srgb_to_linear();
+    let to_srgb = linear_to_srgb();
+    let dark_cutout = strategy == Strategy::DarkCutout;
+    let mut out = Vec::with_capacity(levels as usize + 1);
+    out.push(base);
     for _ in 1..=levels {
         let last = out.last().expect("the base level");
         let (width, height) = (last.width >> 1, last.height >> 1);
+        let (w, h, lw) = (width as usize, height as usize, last.width as usize);
+        let mut pixels = vec![[0u8; 4]; w * h];
+        if dark_cutout {
+            for y in 0..h {
+                let row0 = &last.pixels[(y * 2) * lw..(y * 2 + 1) * lw];
+                let row1 = &last.pixels[(y * 2 + 1) * lw..(y * 2 + 2) * lw];
+                let dst = &mut pixels[y * w..(y + 1) * w];
+                for x in 0..w {
+                    let sx = x * 2;
+                    dst[x] = darkened_alpha_blend_with(
+                        [row0[sx], row0[sx + 1], row1[sx], row1[sx + 1]],
+                        to_linear,
+                        to_srgb,
+                    );
+                }
+            }
+        } else {
+            for y in 0..h {
+                let row0 = &last.pixels[(y * 2) * lw..(y * 2 + 1) * lw];
+                let row1 = &last.pixels[(y * 2 + 1) * lw..(y * 2 + 2) * lw];
+                let dst = &mut pixels[y * w..(y + 1) * w];
+                for x in 0..w {
+                    let sx = x * 2;
+                    dst[x] = mean_linear_with(
+                        [row0[sx], row0[sx + 1], row1[sx], row1[sx + 1]],
+                        to_linear,
+                        to_srgb,
+                    );
+                }
+            }
+        }
         let mut data = Image {
             width,
             height,
-            pixels: vec![[0; 4]; (width * height) as usize],
+            pixels,
         };
-        for x in 0..width {
-            for y in 0..height {
-                let c = [
-                    last.get(x * 2, y * 2),
-                    last.get(x * 2 + 1, y * 2),
-                    last.get(x * 2, y * 2 + 1),
-                    last.get(x * 2 + 1, y * 2 + 1),
-                ];
-                let p = if strategy == Strategy::DarkCutout {
-                    darkened_alpha_blend(c)
-                } else {
-                    mean_linear(c)
-                };
-                data.set(x, y, p);
-            }
-        }
         if cutout {
             scale_alpha_to_coverage(&mut data, coverage, alpha_ref, alpha_cutoff_bias);
         }
@@ -376,11 +504,11 @@ const DITHERED_CUTOUT_SIZE: u32 = 64;
 /// Each level below the base takes the base's mean alpha through an ordered dither instead:
 /// its texels are in or out, about as many in as the base has.
 fn dither_cutout_levels(levels: &mut [Image]) {
-    const BAYER: [[f32; 4]; 4] = [
-        [0.0, 8.0, 2.0, 10.0],
-        [12.0, 4.0, 14.0, 6.0],
-        [3.0, 11.0, 1.0, 9.0],
-        [15.0, 7.0, 13.0, 5.0],
+    const THRESHOLDS: [[f32; 4]; 4] = [
+        [0.5 / 16.0, 8.5 / 16.0, 2.5 / 16.0, 10.5 / 16.0],
+        [12.5 / 16.0, 4.5 / 16.0, 14.5 / 16.0, 6.5 / 16.0],
+        [3.5 / 16.0, 11.5 / 16.0, 1.5 / 16.0, 9.5 / 16.0],
+        [15.5 / 16.0, 7.5 / 16.0, 13.5 / 16.0, 5.5 / 16.0],
     ];
     let (mut w, mut h) = (levels[0].width as usize, levels[0].height as usize);
     let mut alpha: Vec<f32> = levels[0]
@@ -392,14 +520,17 @@ fn dither_cutout_levels(levels: &mut [Image]) {
         let (nw, nh) = (level.width as usize, level.height as usize);
         let mut next = vec![0.0; nw * nh];
         for y in 0..nh {
+            let y0 = (y * 2).min(h - 1) * w;
+            let y1 = (y * 2 + 1).min(h - 1) * w;
+            let thresh_row = &THRESHOLDS[y & 3];
+            let dst_row = &mut level.pixels[y * nw..(y + 1) * nw];
+            let next_row = &mut next[y * nw..(y + 1) * nw];
             for x in 0..nw {
-                let at = |dx: usize, dy: usize| {
-                    alpha[(y * 2 + dy).min(h - 1) * w + (x * 2 + dx).min(w - 1)]
-                };
-                let mean = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0;
-                next[y * nw + x] = mean;
-                let threshold = (BAYER[y % 4][x % 4] + 0.5) / 16.0;
-                level.pixels[y * nw + x][3] = if mean > threshold { 255 } else { 0 };
+                let x0 = (x * 2).min(w - 1);
+                let x1 = (x * 2 + 1).min(w - 1);
+                let mean = (alpha[y0 + x0] + alpha[y0 + x1] + alpha[y1 + x0] + alpha[y1 + x1]) * 0.25;
+                next_row[x] = mean;
+                dst_row[x][3] = if mean > thresh_row[x & 3] { 255 } else { 0 };
             }
         }
         alpha = next;

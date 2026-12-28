@@ -19,20 +19,24 @@ pub struct FrameBlend {
     pub millis: u32,
 }
 impl SpriteAnimation {
+    #[inline]
     pub(crate) fn has_materials(&self) -> bool {
         self.materials.iter().any(Option::is_some)
     }
     /// Material categories follow the selected colour frame, without colour interpolation.
+    #[inline]
     pub(crate) fn material_pixels(&self, kind: usize, tick: u64) -> Option<&[u8]> {
         let frames = self.materials[kind].as_ref()?;
         Some(&frames[self.frame(tick) % frames.len()])
     }
+    #[inline]
     pub fn frame(&self, tick: u64) -> usize {
         self.clip.sample(tick).frame as usize
     }
     /// `SpriteContents.AnimationState.drawToAtlas`: an animation with
     /// `interpolate` mixes the frame with the next one by
     /// `(int)(subFrame / time * 1000)` thousandths; others show the frame.
+    #[inline]
     pub fn blend(&self, tick: u64) -> FrameBlend {
         let sample = self.clip.sample(tick);
         let frame = sample.frame as usize;
@@ -54,18 +58,33 @@ impl SpriteAnimation {
     pub fn resized_pixels(&self, frame: usize, width: u32, height: u32) -> Vec<u8> {
         let source = self.pixels(frame);
         let side = (source.len() / 4).isqrt() as u32;
+        if width == side && height == side {
+            return source.to_vec();
+        }
+        if width == height {
+            return resample(source, side, width);
+        }
         let mut out = Vec::with_capacity((width * height * 4) as usize);
+        let side_usize = side as usize;
+        let row_bytes = side_usize * 4;
         for y in 0..height {
-            for x in 0..width {
-                let offset = ((y * side / height * side + x * side / width) * 4) as usize;
-                out.extend_from_slice(&source[offset..offset + 4]);
+            let row_base = (y * side / height) as usize * row_bytes;
+            if width == side {
+                out.extend_from_slice(&source[row_base..row_base + row_bytes]);
+            } else {
+                for x in 0..width {
+                    let offset = row_base + (x * side / width) as usize * 4;
+                    out.extend_from_slice(&source[offset..offset + 4]);
+                }
             }
         }
         out
     }
+    #[inline]
     pub fn pixels(&self, frame: usize) -> &[u8] {
         &self.frames[frame]
     }
+    #[inline]
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
@@ -108,12 +127,12 @@ pub struct Sprites {
     /// Still textures by their pixels, their LabPBR maps and mip settings: mods copy vanilla's
     /// textures under their own names, and one layer serves them all (the GPU's array may
     /// hold as few as 2048).
-    still: std::collections::HashMap<StillKey, u32>,
+    still: crate::fast_hash::FxHashMap<StillKey, u32>,
     /// Decoded textures kept on disk between launches ([`Sprites::with_disk_cache`]).
     disk: Option<crate::sprite_cache::SpriteCache>,
     /// Textures [`Sprites::prefetch`] decoded ahead of their insert, by sprite name or
     /// resource path.
-    ready: std::collections::HashMap<String, crate::sprite_cache::Decoded>,
+    ready: crate::fast_hash::FxHashMap<String, crate::sprite_cache::Decoded>,
 }
 /// Edge length of vanilla's block textures: the smallest array layer.
 pub const SPRITE_SIZE: u32 = 16;
@@ -170,11 +189,58 @@ fn side_within(start: u32, layers: u64, bytes: u64) -> u32 {
     size
 }
 /// Reduce data maps by selecting whole texels: material IDs and sentinel bytes cannot be averaged.
+#[cfg(test)]
 fn shrink_map(frame: Vec<u8>, side: u32, max: u32) -> (u32, Vec<u8>) {
     if side <= max || !side.is_power_of_two() || !max.is_power_of_two() {
         return (side, frame);
     }
     (max, resample(&frame, side, max))
+}
+/// Nearest-resample a square RGBA frame directly onto the end of `out`.
+fn resample_into(frame: &[u8], from: u32, to: u32, out: &mut Vec<u8>) {
+    if from == to {
+        out.extend_from_slice(frame);
+        return;
+    }
+    out.reserve((to as usize) * (to as usize) * 4);
+    if to > from && to % from == 0 {
+        let scale = (to / from) as usize;
+        let from_row_bytes = from as usize * 4;
+        for sr in 0..from as usize {
+            let row_start = out.len();
+            let src_row = &frame[sr * from_row_bytes..(sr + 1) * from_row_bytes];
+            for px in src_row.chunks_exact(4) {
+                for _ in 0..scale {
+                    out.extend_from_slice(px);
+                }
+            }
+            let row_end = out.len();
+            for _ in 1..scale {
+                out.extend_from_within(row_start..row_end);
+            }
+        }
+        return;
+    }
+    if from > to && from % to == 0 {
+        let step = (from / to) as usize;
+        let from_usize = from as usize;
+        for row in 0..to as usize {
+            let src_row = (row * step) * from_usize;
+            for column in 0..to as usize {
+                let offset = (src_row + column * step) * 4;
+                out.extend_from_slice(&frame[offset..offset + 4]);
+            }
+        }
+        return;
+    }
+    let from_row_bytes = from as usize * 4;
+    for row in 0..to {
+        let row_base = (row * from / to) as usize * from_row_bytes;
+        for column in 0..to {
+            let offset = row_base + (column * from / to) as usize * 4;
+            out.extend_from_slice(&frame[offset..offset + 4]);
+        }
+    }
 }
 /// Nearest-resample a square RGBA frame to another square size.
 pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
@@ -182,13 +248,7 @@ pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
         return frame.to_vec();
     }
     let mut out = Vec::with_capacity((to * to * 4) as usize);
-    for row in 0..to {
-        let source_row = row * from / to;
-        for column in 0..to {
-            let offset = ((source_row * from + column * from / to) * 4) as usize;
-            out.extend_from_slice(&frame[offset..offset + 4]);
-        }
-    }
+    resample_into(frame, from, to, &mut out);
     out
 }
 impl Sprites {
@@ -218,20 +278,44 @@ impl Sprites {
         }
         let (side, frames, _) = &self.native[layer as usize];
         let side = *side as usize;
-        let range = |axis: usize| {
-            let lo = uv.iter().map(|p| p[axis]).fold(f32::INFINITY, f32::min);
-            let hi = uv.iter().map(|p| p[axis]).fold(f32::NEG_INFINITY, f32::max);
-            let clamp = |v: f32| (v.max(0.0) as usize).min(side);
-            clamp((lo * side as f32).floor())..clamp((hi * side as f32).ceil())
-        };
-        let (columns, rows) = (range(0), range(1));
-        frames.iter().all(|frame| {
-            rows.clone().all(|y| {
-                columns
-                    .clone()
-                    .all(|x| frame[(y * side + x) * 4 + 3] == 255)
-            })
-        })
+        let side_f = side as f32;
+        let u_lo = f32::INFINITY
+            .min(uv[0][0])
+            .min(uv[1][0])
+            .min(uv[2][0])
+            .min(uv[3][0]);
+        let u_hi = f32::NEG_INFINITY
+            .max(uv[0][0])
+            .max(uv[1][0])
+            .max(uv[2][0])
+            .max(uv[3][0]);
+        let v_lo = f32::INFINITY
+            .min(uv[0][1])
+            .min(uv[1][1])
+            .min(uv[2][1])
+            .min(uv[3][1]);
+        let v_hi = f32::NEG_INFINITY
+            .max(uv[0][1])
+            .max(uv[1][1])
+            .max(uv[2][1])
+            .max(uv[3][1]);
+        let clamp = |v: f32| (v.max(0.0) as usize).min(side);
+        let (x0, x1) = (clamp((u_lo * side_f).floor()), clamp((u_hi * side_f).ceil()));
+        let (y0, y1) = (clamp((v_lo * side_f).floor()), clamp((v_hi * side_f).ceil()));
+        if x0 >= x1 || y0 >= y1 {
+            return true;
+        }
+        for frame in frames.iter() {
+            for y in y0..y1 {
+                let row = y * side;
+                for x in x0..x1 {
+                    if frame[(row + x) * 4 + 3] != 255 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
     /// Lay every layer out at one size: the largest texture's (resource packs
     /// may ship 32x, 64x... textures, like vanilla's stitched atlas), rounded
@@ -266,16 +350,19 @@ impl Sprites {
             self.size = size;
             return;
         }
-        let mut resized = Vec::with_capacity(self.native.len());
+        let layer_bytes = (size as usize) * (size as usize) * 4;
         self.pixels.clear();
+        self.pixels.reserve(self.native.len() * layer_bytes);
         for (from, frames, initial) in &self.native {
-            let frames: Arc<Vec<Vec<u8>>> =
-                Arc::new(frames.iter().map(|f| resample(f, *from, size)).collect());
-            self.pixels.extend_from_slice(&frames[*initial]);
-            resized.push(frames);
+            resample_into(&frames[*initial], *from, size, &mut self.pixels);
         }
         for animation in &mut self.animations {
-            animation.frames = resized[animation.layer as usize].clone();
+            let (from, frames, _) = &self.native[animation.layer as usize];
+            animation.frames = if *from == size {
+                Arc::clone(frames)
+            } else {
+                Arc::new(frames.iter().map(|f| resample(f, *from, size)).collect())
+            };
         }
         self.size = size;
         self.normals.clear();
@@ -299,20 +386,27 @@ impl Sprites {
                     })
                 });
             }
-            for (layer, maps) in std::mem::take(&mut self.pbr).into_iter().enumerate() {
-                for (map, (out, none)) in maps.into_iter().zip([
-                    (&mut self.normals, FLAT_NORMAL),
-                    (&mut self.specular, NO_SPECULAR),
-                ]) {
-                    match map {
-                        Some((from, frames)) => {
-                            let initial = self.native[layer].2 % frames.len();
-                            let (from, pixels) =
-                                shrink_map(frames[initial].clone(), from, pbr_size);
-                            out.extend(resample(&pixels, from, pbr_size));
-                        }
-                        None => out.extend(none.repeat((pbr_size * pbr_size) as usize)),
+            let pbr_texels = (pbr_size as usize) * (pbr_size as usize);
+            let pbr_layer_bytes = pbr_texels * 4;
+            self.normals.reserve(self.native.len() * pbr_layer_bytes);
+            self.specular.reserve(self.native.len() * pbr_layer_bytes);
+            let flat_normal_tile = FLAT_NORMAL.repeat(pbr_texels);
+            for (layer, [normal_map, specular_map]) in
+                std::mem::take(&mut self.pbr).into_iter().enumerate()
+            {
+                match normal_map {
+                    Some((from, frames)) => {
+                        let initial = self.native[layer].2 % frames.len();
+                        resample_into(&frames[initial], from, pbr_size, &mut self.normals);
                     }
+                    None => self.normals.extend_from_slice(&flat_normal_tile),
+                }
+                match specular_map {
+                    Some((from, frames)) => {
+                        let initial = self.native[layer].2 % frames.len();
+                        resample_into(&frames[initial], from, pbr_size, &mut self.specular);
+                    }
+                    None => self.specular.resize(self.specular.len() + pbr_layer_bytes, 0),
                 }
             }
         }
@@ -581,26 +675,52 @@ impl Sprites {
         if width == 0 || height == 0 || png_width % width != 0 || png_height % height != 0 {
             return Err(format!("sprite {name} has invalid frame dimensions").into());
         }
+        let mut has_transparent = false;
+        let mut opaque = true;
+        let mut translucent = false;
+        for p in pixels.as_chunks::<4>().0 {
+            let a = p[3];
+            if a == 0 {
+                has_transparent = true;
+                opaque = false;
+            } else if a != 255 {
+                translucent = true;
+                opaque = false;
+            }
+            if has_transparent && translucent {
+                break;
+            }
+        }
         let columns = png_width / width;
         let count = columns * (png_height / height);
         // Layers are square; a frame of another shape is nearest-resampled to
         // its longer side so UVs (normalized per layer) are unchanged.
         let side = width.max(height);
-        let mut frames = Vec::new();
-        for index in 0..count {
-            let x = index % columns * width;
-            let y = index / columns * height;
-            let mut frame = Vec::with_capacity((side * side * 4) as usize);
-            for row in 0..side {
-                let source_row = y + row * height / side;
-                for column in 0..side {
-                    let offset =
-                        ((source_row * png_width + x + column * width / side) * 4) as usize;
-                    frame.extend_from_slice(&pixels[offset..offset + 4]);
+        let frames = if count == 1 && width == height {
+            vec![pixels]
+        } else if columns == 1 && width == height {
+            let frame_bytes = (side as usize) * (side as usize) * 4;
+            (0..count as usize)
+                .map(|index| pixels[index * frame_bytes..(index + 1) * frame_bytes].to_vec())
+                .collect()
+        } else {
+            let mut frames = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let x = index % columns * width;
+                let y = index / columns * height;
+                let mut frame = Vec::with_capacity((side * side * 4) as usize);
+                for row in 0..side {
+                    let source_row = y + row * height / side;
+                    for column in 0..side {
+                        let offset =
+                            ((source_row * png_width + x + column * width / side) * 4) as usize;
+                        frame.extend_from_slice(&pixels[offset..offset + 4]);
+                    }
                 }
+                frames.push(frame);
             }
-            frames.push(frame);
-        }
+            frames
+        };
         let texture = texture_section(metadata.as_ref());
         Ok(crate::sprite_cache::Decoded {
             side,
@@ -615,13 +735,9 @@ impl Sprites {
                 .as_ref()
                 .and_then(|t| t["alpha_cutoff_bias"].as_f64())
                 .unwrap_or(0.0) as f32,
-            has_transparent: pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 0),
-            opaque: pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
-            translucent: pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|p| p[3] != 0 && p[3] != 255),
+            has_transparent,
+            opaque,
+            translucent,
         })
     }
     /// Give a decoded texture its layer (or the one an identical still has).
@@ -734,19 +850,46 @@ fn read_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
             .ok_or("sprite exceeds decoder limits")?
     ];
     let info = reader.next_frame(&mut bytes)?;
+    let buf_size = info.buffer_size();
+    if info.color_type == png::ColorType::Rgba {
+        bytes.truncate(buf_size);
+        return Ok((info.width, info.height, bytes));
+    }
     let channels = info.color_type.samples();
+    let src = &bytes[..buf_size];
     let mut pixels = Vec::with_capacity(info.width as usize * info.height as usize * 4);
-    for pixel in bytes[..info.buffer_size()].chunks_exact(channels) {
-        let rgba = match info.color_type {
-            png::ColorType::Rgba => [pixel[0], pixel[1], pixel[2], pixel[3]],
-            png::ColorType::Rgb => [pixel[0], pixel[1], pixel[2], 255],
-            png::ColorType::Grayscale => [pixel[0], pixel[0], pixel[0], 255],
-            png::ColorType::GrayscaleAlpha => [pixel[0], pixel[0], pixel[0], pixel[1]],
-            _ => return Err("unsupported expanded sprite format".into()),
-        };
-        pixels.extend(rgba);
+    match info.color_type {
+        png::ColorType::Rgb => {
+            for pixel in src.chunks_exact(channels) {
+                pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &v in src {
+                pixels.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in src.chunks_exact(channels) {
+                pixels.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        _ => return Err("unsupported expanded sprite format".into()),
     }
     Ok((info.width, info.height, pixels))
+}
+
+fn png_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if let Ok(head) = horizon_core::prepared_files::read_head(path, 24)
+        && head.len() >= 24
+        && head[..8] == *b"\x89PNG\r\n\x1a\n"
+        && head[12..16] == *b"IHDR"
+    {
+        let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+        let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+        return Some((w, h));
+    }
+    read_rgba(path).ok().map(|(w, h, _)| (w, h))
 }
 
 /// Companion frames use the colour image's grid; a single-frame map stays static.
@@ -759,7 +902,7 @@ fn pbr_map(
     let stem = path.file_stem()?.to_str()?;
     let map = path.with_file_name(format!("{stem}{suffix}.png"));
     let (map_width, map_height, pixels) = read_rgba(&map).ok()?;
-    let (width, height, _) = read_rgba(path).ok()?;
+    let (width, height) = png_dimensions(path)?;
     let [frame_width, frame_height] = animation.map_or([width as i32, height as i32], |a| {
         a.frame_size(width as i32, height as i32)
     });
@@ -791,20 +934,32 @@ fn pbr_map(
     }
     let side = w.max(h);
     let output_side = side_within(side, LAYERS_AT_LEAST, max_map_bytes()).min(side);
-    let frames = (0..columns * rows)
-        .map(|index| {
-            let (x, y) = (index % columns * w, index / columns * h);
-            let mut frame = Vec::with_capacity((side * side * 4) as usize);
-            for row in 0..side {
-                for column in 0..side {
-                    let offset =
-                        (((y + row * h / side) * map_width + x + column * w / side) * 4) as usize;
-                    frame.extend_from_slice(&pixels[offset..offset + 4]);
+    let frames = if columns == 1 && rows == 1 && w == h {
+        vec![if output_side == side {
+            pixels
+        } else {
+            resample(&pixels, side, output_side)
+        }]
+    } else {
+        (0..columns * rows)
+            .map(|index| {
+                let (x, y) = (index % columns * w, index / columns * h);
+                let mut frame = Vec::with_capacity((side * side * 4) as usize);
+                for row in 0..side {
+                    let row_base = (y + row * h / side) as usize * map_width as usize * 4;
+                    for column in 0..side {
+                        let offset = row_base + (x + column * w / side) as usize * 4;
+                        frame.extend_from_slice(&pixels[offset..offset + 4]);
+                    }
                 }
-            }
-            resample(&frame, side, output_side)
-        })
-        .collect();
+                if output_side == side {
+                    frame
+                } else {
+                    resample(&frame, side, output_side)
+                }
+            })
+            .collect()
+    };
     Some((output_side, frames))
 }
 /// SpriteContents: the `.mcmeta` `texture` section (TextureMetadataSection's

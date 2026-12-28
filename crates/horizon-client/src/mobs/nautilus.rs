@@ -27,9 +27,11 @@ const ANGER_DURATION: i32 = 400;
 /// `ZombieNautilusVariants`: the variant keys in index order.
 pub const VARIANTS: [&str; 2] = ["temperate", "warm"];
 
+#[inline]
 pub fn is_nautilus(s: Species) -> bool {
     matches!(s, Species::Nautilus | Species::ZombieNautilus)
 }
+#[inline]
 fn zombie(m: &Mob) -> bool {
     m.species() == Species::ZombieNautilus
 }
@@ -77,6 +79,7 @@ pub fn finalize(m: &mut Mob, warm_ocean: bool) {
     }
 }
 /// `getControllingPassenger`: a player on a saddled nautilus.
+#[inline]
 pub fn controlled(m: &Mob) -> bool {
     m.rider.is_some() && m.extra.saddled
 }
@@ -124,6 +127,7 @@ pub fn sounds(m: &Mob) -> [&'static str; 3] {
         ],
     }
 }
+#[inline]
 fn dash_sound(m: &Mob) -> &'static str {
     match (zombie(m), m.fluids.eye_in_water) {
         (true, true) => "entity.zombie_nautilus.dash",
@@ -132,6 +136,7 @@ fn dash_sound(m: &Mob) -> &'static str {
         (false, false) => "entity.nautilus.dash_land",
     }
 }
+#[inline]
 fn dash_ready_sound(m: &Mob) -> &'static str {
     match (zombie(m), m.fluids.eye_in_water) {
         (true, true) => "entity.zombie_nautilus.dash_ready",
@@ -141,6 +146,7 @@ fn dash_ready_sound(m: &Mob) -> &'static str {
     }
 }
 /// `playEatingSound`.
+#[inline]
 pub fn eat_sound(m: &Mob) -> &'static str {
     match (zombie(m), m.is_baby()) {
         (true, _) => "entity.zombie_nautilus.eat",
@@ -149,6 +155,7 @@ pub fn eat_sound(m: &Mob) -> &'static str {
     }
 }
 /// `getEquipSound(SADDLE)`.
+#[inline]
 pub fn saddle_sound(m: &Mob) -> &'static str {
     if m.fluids.eye_in_water {
         "item.nautilus_saddle_underwater_equip"
@@ -183,8 +190,9 @@ pub fn ridden(m: &mut Mob) {
     m.ai.mov.operation = Operation::Wait;
     let (mut forward, mut up) = (0.0, 0.0);
     if r.forward != 0.0 {
-        let mut f = r.pitch.to_radians().cos();
-        let mut u = -r.pitch.to_radians().sin();
+        let (sin_p, cos_p) = r.pitch.to_radians().sin_cos();
+        let mut f = cos_p;
+        let mut u = -sin_p;
         if r.forward < 0.0 {
             f *= -0.5;
             u *= -0.5;
@@ -225,11 +233,12 @@ pub fn on_player_jump(m: &mut Mob, data: i32) -> bool {
 /// look, 1.2 in water and 0.5 on land.
 fn dash(m: &mut Mob, amount: f32) {
     let Some(r) = m.rider else { return };
-    let (yaw, pitch) = (r.yaw.to_radians(), r.pitch.to_radians());
+    let (sin_y, cos_y) = r.yaw.to_radians().sin_cos();
+    let (sin_p, cos_p) = r.pitch.to_radians().sin_cos();
     let look = Vec3::new(
-        f64::from(-yaw.sin() * pitch.cos()),
-        f64::from(-pitch.sin()),
-        f64::from(yaw.cos() * pitch.cos()),
+        f64::from(-sin_y * cos_p),
+        f64::from(-sin_p),
+        f64::from(cos_y * cos_p),
     );
     let power = if m.fluids.in_water { 1.2 } else { 0.5 };
     let k = f64::from(power * amount) * m.movement_speed();
@@ -245,6 +254,7 @@ fn dash(m: &mut Mob, amount: f32) {
 }
 /// `AbstractNautilus.getNautilusRestrictionRadius`: 32 blocks, or 16 for a
 /// baby or a saddled one.
+#[inline]
 fn restriction_radius(m: &Mob) -> i32 {
     if !m.is_baby() && !m.extra.saddled {
         32
@@ -337,14 +347,12 @@ fn bubbles(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if f64::from(m.random.next_float()) >= chance {
         return;
     }
-    let (yaw, pitch) = (
-        m.yaw.to_radians(),
-        m.head_pitch.clamp(-10.0, 10.0).to_radians(),
-    );
+    let (sin_y, cos_y) = m.yaw.to_radians().sin_cos();
+    let (sin_p, cos_p) = m.head_pitch.clamp(-10.0, 10.0).to_radians().sin_cos();
     let dir = [
-        f64::from(-yaw.sin() * pitch.cos()),
-        f64::from(-pitch.sin()),
-        f64::from(yaw.cos() * pitch.cos()),
+        f64::from(-sin_y * cos_p),
+        f64::from(-sin_p),
+        f64::from(cos_y * cos_p),
     ];
     let spread = m.random.next_double() * 0.8 * (1.0 + speed);
     let velocity = [
@@ -369,12 +377,14 @@ pub fn client_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
         bubbles(m, events);
     }
 }
+#[inline]
 fn in_water_at(w: &MobWorld, p: Vec3) -> bool {
     w.fluid(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32) == Fluid::Water
 }
 /// `AbstractNautilus.isAggravated`: the brain holds an `ANGRY_AT` or an
 /// `ATTACK_TARGET` memory. Horizon keeps those as the anger timer (whose
 /// target is `last_hurt_by`) and the current attack target.
+#[inline]
 pub fn aggravated(m: &Mob) -> bool {
     m.extra.anger > 0 || m.ai.target.is_some()
 }
@@ -410,13 +420,13 @@ fn find_target(
     // (`Sensor.isEntityTargetable`: line of sight).
     let mut near: Vec<(f64, u32)> = w
         .nearby(m.position, 16.0, |s| {
-            s.species == Species::Pufferfish && in_water_at(w, s.position)
+            s.species == Species::Pufferfish
+                && s.position.distance_squared(m.position) <= 16.0 * 16.0
+                && in_water_at(w, s.position)
         })
         .map(|s| (s.position.distance_squared(m.position), s.id))
-        // TargetingConditions.range(16): feet to feet.
-        .filter(|&(d, _)| d <= 16.0 * 16.0)
         .collect();
-    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     near.into_iter()
         .map(|(_, id)| Who::Mob(id))
         .find(|&who| m.sees(w, who))

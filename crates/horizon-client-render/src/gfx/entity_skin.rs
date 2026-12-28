@@ -38,14 +38,21 @@ pub struct SkinPart {
 
 impl SkinPart {
     /// An item layer's part: its pose, and its quads' colours by axis.
+    #[inline]
     pub fn item(matrix: glam::Mat4, colors: [u32; 6]) -> Self {
-        let mut normal = [0.0; 9];
-        for (word, color) in normal.iter_mut().zip(colors) {
-            *word = f32::from_bits(color);
-        }
         Self {
             matrix: matrix.to_cols_array(),
-            normal,
+            normal: [
+                f32::from_bits(colors[0]),
+                f32::from_bits(colors[1]),
+                f32::from_bits(colors[2]),
+                f32::from_bits(colors[3]),
+                f32::from_bits(colors[4]),
+                f32::from_bits(colors[5]),
+                0.0,
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -131,8 +138,9 @@ impl SkinFrame {
     /// (`Frame::glowing`'s, on the GPU), as `glowing.rs`'s `mark_outline` copies
     /// vertices: the same ones, in `color` (`Vertex::color`) with no normal.
     pub fn outline_since(&mut self, first: usize, color: u32) {
-        for i in first..self.jobs.len() {
-            let job = self.jobs[i];
+        let slice = &self.jobs[first..];
+        self.outline_jobs.reserve(slice.len());
+        for &job in slice {
             self.outline_jobs.push(SkinJob {
                 dst: self.outline_vertices,
                 color,
@@ -369,25 +377,29 @@ impl EntitySkin {
         outline_out: &wgpu::Buffer,
         outline_base: u32,
     ) {
-        self.dispatch_jobs(
-            device,
-            uploads,
-            encoder,
-            &frame.parts,
-            frame.jobs.iter().copied(),
-            out,
-        );
-        self.dispatch_jobs(
-            device,
-            uploads,
-            encoder,
-            &frame.parts,
-            frame.outline_jobs.iter().map(|job| SkinJob {
-                dst: job.dst + outline_base,
-                ..*job
-            }),
-            outline_out,
-        );
+        if !frame.jobs.is_empty() {
+            self.dispatch_jobs(
+                device,
+                uploads,
+                encoder,
+                &frame.parts,
+                frame.jobs.iter().copied(),
+                out,
+            );
+        }
+        if !frame.outline_jobs.is_empty() {
+            self.dispatch_jobs(
+                device,
+                uploads,
+                encoder,
+                &frame.parts,
+                frame.outline_jobs.iter().map(|job| SkinJob {
+                    dst: job.dst + outline_base,
+                    ..*job
+                }),
+                outline_out,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -424,29 +436,46 @@ impl EntitySkin {
         let (Some(parts_buffer), Some(jobs)) = (&self.parts.buffer, &self.jobs.buffer) else {
             return;
         };
-        uploads.buffer(encoder, parts_buffer, 0, bytemuck::cast_slice(parts));
+        if !parts.is_empty() {
+            uploads.buffer(encoder, parts_buffer, 0, bytemuck::cast_slice(parts));
+        }
         uploads.buffer(encoder, jobs, 0, bytemuck::cast_slice(&self.staged));
-        let key = [
-            model.clone(),
-            parts_buffer.clone(),
-            jobs.clone(),
-            out.clone(),
-        ];
-        if self.group.as_ref().is_none_or(|(_, k)| *k != key) {
-            let entries: Vec<_> = key
-                .iter()
-                .enumerate()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
-                })
-                .collect();
+        let matches = self.group.as_ref().is_some_and(|(_, k)| {
+            &k[0] == model && &k[1] == parts_buffer && &k[2] == jobs && &k[3] == out
+        });
+        if !matches {
+            let entries = [
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: model.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: parts_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: jobs.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out.as_entire_binding(),
+                },
+            ];
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Entity skinning"),
                 layout: &self.layout,
                 entries: &entries,
             });
-            self.group = Some((group, key));
+            self.group = Some((
+                group,
+                [
+                    model.clone(),
+                    parts_buffer.clone(),
+                    jobs.clone(),
+                    out.clone(),
+                ],
+            ));
         }
         let Some((group, _)) = &self.group else {
             return;
@@ -481,42 +510,55 @@ fn expand_jobs(
 ) -> Vec<Vertex> {
     let mut out = vec![bytemuck::Zeroable::zeroed(); vertices as usize];
     for job in jobs {
+        let r = job.rect;
+        let du = r[2] - r[0];
+        let dv = r[3] - r[1];
+        let has_scroll = job.scroll != 0.0;
+        let glint = job.glint != 0;
+        let mode = job.mode;
+        let w = if job.cull != 0 {
+            crate::mesher::SHADED_CULL_W
+        } else {
+            -127
+        };
+        let mut cached_part = u32::MAX;
+        let mut cached_mat = glam::Mat4::IDENTITY;
         for k in 0..job.count {
             let v = model[(job.first + k) as usize];
-            let part = &frame.parts[(job.part + v.part) as usize];
-            let m = glam::Mat4::from_cols_array(&part.matrix);
-            let pos = m.transform_point3(glam::Vec3::from_array(v.pos));
-            let c = (v.axis % 3) as usize * 3;
-            let column = glam::Vec3::from_slice(&part.normal[c..c + 3]);
-            let n = if v.axis >= 3 { -column } else { column };
-            let packed = n.to_array().map(|v| (v.clamp(-1.0, 1.0) * 127.0) as i8);
-            let u = if job.scroll == 0.0 {
-                v.uv[0]
-            } else {
+            let part_idx = job.part + v.part;
+            let part = &frame.parts[part_idx as usize];
+            if part_idx != cached_part {
+                cached_part = part_idx;
+                cached_mat = glam::Mat4::from_cols_array(&part.matrix);
+            }
+            let pos = cached_mat.transform_point3(glam::Vec3::from_array(v.pos));
+            let u = if has_scroll {
                 (v.uv[0] + job.scroll) % 1.0
+            } else {
+                v.uv[0]
             };
-            let r = job.rect;
-            let (color, normal) = if job.mode == SkinJob::ITEM {
-                let color = part.normal[v.axis as usize].to_bits();
-                (color, crate::mesher::CULL_BACK)
-            } else if job.mode == SkinJob::FLAT {
+            let (color, normal) = if mode == SkinJob::ITEM {
+                (
+                    part.normal[v.axis as usize].to_bits(),
+                    crate::mesher::CULL_BACK,
+                )
+            } else if mode == SkinJob::FLAT {
                 (job.color, [0; 4])
             } else {
-                let w = if job.cull != 0 {
-                    crate::mesher::SHADED_CULL_W
-                } else {
-                    -127
-                };
+                let c = (v.axis % 3) as usize * 3;
+                let column = glam::Vec3::from_slice(&part.normal[c..c + 3]);
+                let n = if v.axis >= 3 { -column } else { column };
+                let packed = n.to_array().map(|v| (v.clamp(-1.0, 1.0) * 127.0) as i8);
                 (job.color, [packed[0], packed[1], packed[2], w])
             };
             out[(job.dst + k) as usize] = Vertex {
                 pos: pos.to_array(),
-                uv: [r[0] + (r[2] - r[0]) * u, r[1] + (r[3] - r[1]) * v.uv[1]],
+                uv: [r[0] + du * u, r[1] + dv * v.uv[1]],
                 layer: job.overlay,
                 color,
                 light: job.light,
                 normal,
-                glint_uv: if job.glint != 0 { v.uv } else { [0.0, 0.0] },
+                glint_uv: if glint { v.uv } else { [0.0, 0.0] },
             };
         }
     }

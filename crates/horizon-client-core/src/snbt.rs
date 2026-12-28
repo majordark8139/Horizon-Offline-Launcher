@@ -23,6 +23,7 @@ struct Pretty {
     depth: usize,
     piston: Option<PistonPart>,
 }
+#[inline]
 fn is_numeric(t: &Tag) -> bool {
     matches!(
         t,
@@ -50,13 +51,16 @@ impl Pretty {
         self.lit(inner, Some(color));
         self.lit(open, None);
     }
-    fn array<T: std::fmt::Display>(&mut self, prefix: &str, items: &[T], suffix: &str) {
+    fn array<T>(&mut self, prefix: &str, items: &[T], suffix: &str, fmt: impl Fn(&T, &mut String)) {
         self.lit("[", None);
         self.lit(prefix, Some(text::RED));
         self.lit(";", None);
+        let mut buf = String::new();
         for (i, v) in items.iter().enumerate().take(128) {
             self.lit(" ", None);
-            self.number(&v.to_string(), suffix);
+            buf.clear();
+            fmt(v, &mut buf);
+            self.number(&buf, suffix);
             if i != items.len() - 1 {
                 self.lit(",", None);
             }
@@ -92,12 +96,15 @@ impl Pretty {
             Tag::Float(v) => self.number(&java_float(f32::from_bits(*v)), "f"),
             Tag::Double(v) => self.number(&java_double(f64::from_bits(*v)), "d"),
             Tag::String(s) => self.quoted(&string_of(s), text::GREEN),
-            Tag::ByteArray(a) => {
-                let v: Vec<i8> = a.iter().map(|b| *b as i8).collect();
-                self.array("B", &v, "b");
-            }
-            Tag::IntArray(a) => self.array("I", a, ""),
-            Tag::LongArray(a) => self.array("L", a, "L"),
+            Tag::ByteArray(a) => self.array("B", a, "b", |b, buf| {
+                let _ = std::fmt::Write::write_fmt(buf, format_args!("{}", *b as i8));
+            }),
+            Tag::IntArray(a) => self.array("I", a, "", |v, buf| {
+                let _ = std::fmt::Write::write_fmt(buf, format_args!("{v}"));
+            }),
+            Tag::LongArray(a) => self.array("L", a, "L", |v, buf| {
+                let _ = std::fmt::Write::write_fmt(buf, format_args!("{v}"));
+            }),
             Tag::List(l) => self.list(l),
             Tag::Compound(c) => self.compound(c),
         }
@@ -180,8 +187,8 @@ impl Pretty {
                 let key = string_of(k);
                 if !key.is_empty()
                     && key
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-'))
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'+' | b'-'))
                 {
                     self.lit(&key, Some(text::AQUA));
                 } else {
@@ -209,6 +216,7 @@ impl Pretty {
         }
     }
 }
+#[inline]
 fn hash_bucket(len: usize, key: &horizon_world::nbt::JavaString) -> usize {
     let mut capacity = 16usize;
     while len > capacity * 3 / 4 {
@@ -227,32 +235,34 @@ fn piston_hash_order(
     match part {
         PistonPart::Entity => {
             // saveAdditional, then the base's components and saveMetadata.
-            let fields = [
-                "blockState",
-                "facing",
-                "progress",
-                "extending",
-                "source",
-                "components",
-                "id",
-                "x",
-                "y",
-                "z",
-            ];
-            entries.sort_by_key(|(k, _)| {
-                (
-                    hash_bucket(c.len(), k),
-                    fields
-                        .iter()
-                        .position(|s| *s == string_of(k))
-                        .unwrap_or(fields.len()),
-                )
+            let len = c.len();
+            entries.sort_by_cached_key(|(k, _)| {
+                let rank = match string_of(k).as_str() {
+                    "blockState" => 0,
+                    "facing" => 1,
+                    "progress" => 2,
+                    "extending" => 3,
+                    "source" => 4,
+                    "components" => 5,
+                    "id" => 6,
+                    "x" => 7,
+                    "y" => 8,
+                    "z" => 9,
+                    _ => 10,
+                };
+                (hash_bucket(len, k), rank)
             });
         }
         PistonPart::Properties => {
             // StateDefinition builds property codecs in sorted-name order.
             // DFU's nested map-pair encoder writes the second codec first.
-            entries.sort_by_key(|(k, _)| (hash_bucket(c.len(), k), std::cmp::Reverse(*k)));
+            let len = c.len();
+            let mut keyed: Vec<_> = entries
+                .into_iter()
+                .map(|(k, v)| (hash_bucket(len, k), k, v))
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)));
+            return keyed.into_iter().map(|(_, k, v)| (k, v)).collect();
         }
         PistonPart::State => return java_hash_order(c),
     }
@@ -266,71 +276,62 @@ pub fn java_hash_order(
 ) -> Vec<(&horizon_world::nbt::JavaString, &Tag)> {
     // Keys sharing a bucket iterate in insertion order: the order vanilla's
     // savers write them, as far as it is known here.
-    const WRITE_ORDER: &[&str] = &[
+    let rank = |k: &horizon_world::nbt::JavaString| match string_of(k).as_str() {
         // ItemStack.CODEC.
-        "id",
-        "count",
-        "components",
+        "id" => 0,
+        "count" => 1,
+        "components" => 2,
         // Entity.saveWithoutId.
-        "Pos",
-        "Motion",
-        "Rotation",
-        "fall_distance",
-        "Fire",
-        "Air",
-        "OnGround",
-        "Invulnerable",
-        "PortalCooldown",
-        "UUID",
-        "CustomName",
-        "CustomNameVisible",
-        "Silent",
-        "NoGravity",
-        "Glowing",
-        "TicksFrozen",
-        "HasVisualFire",
-        "Tags",
-        "data",
-        "Passengers",
+        "Pos" => 3,
+        "Motion" => 4,
+        "Rotation" => 5,
+        "fall_distance" => 6,
+        "Fire" => 7,
+        "Air" => 8,
+        "OnGround" => 9,
+        "Invulnerable" => 10,
+        "PortalCooldown" => 11,
+        "UUID" => 12,
+        "CustomName" => 13,
+        "CustomNameVisible" => 14,
+        "Silent" => 15,
+        "NoGravity" => 16,
+        "Glowing" => 17,
+        "TicksFrozen" => 18,
+        "HasVisualFire" => 19,
+        "Tags" => 20,
+        "data" => 21,
+        "Passengers" => 22,
         // LivingEntity.addAdditionalSaveData.
-        "Health",
-        "HurtTime",
-        "DeathTime",
-        "AbsorptionAmount",
-        "current_impulse_context_reset_grace_time",
-        "current_explosion_impact_pos",
-        "attributes",
-        "active_effects",
-        "FallFlying",
-        "sleeping_pos",
-        "Brain",
-        "equipment",
+        "Health" => 23,
+        "HurtTime" => 24,
+        "DeathTime" => 25,
+        "AbsorptionAmount" => 26,
+        "current_impulse_context_reset_grace_time" => 27,
+        "current_explosion_impact_pos" => 28,
+        "attributes" => 29,
+        "active_effects" => 30,
+        "FallFlying" => 31,
+        "sleeping_pos" => 32,
+        "Brain" => 33,
+        "equipment" => 34,
         // ArmorStand.
-        "Invisible",
-        "Small",
-        "ShowArms",
-        "DisabledSlots",
-        "NoBasePlate",
-        "Marker",
-        "Pose",
-    ];
-    // BlockEntity.saveMetadata writes the position after the entity's data.
-    const AFTER: &[&str] = &["x", "y", "z"];
-    let rank = |k: &horizon_world::nbt::JavaString| {
-        let k = string_of(k);
-        WRITE_ORDER
-            .iter()
-            .position(|w| *w == k)
-            .or_else(|| {
-                AFTER
-                    .iter()
-                    .position(|w| *w == k)
-                    .map(|i| WRITE_ORDER.len() + 1 + i)
-            })
-            .unwrap_or(WRITE_ORDER.len())
+        "Invisible" => 35,
+        "Small" => 36,
+        "ShowArms" => 37,
+        "DisabledSlots" => 38,
+        "NoBasePlate" => 39,
+        "Marker" => 40,
+        "Pose" => 41,
+        // BlockEntity.saveMetadata writes the position after the entity's data.
+        "x" => 43,
+        "y" => 44,
+        "z" => 45,
+        _ => 42,
     };
+    let len = c.len();
     let mut entries: Vec<_> = c.iter().collect();
-    entries.sort_by_key(|(k, _)| (hash_bucket(c.len(), k), rank(k)));
+    entries.sort_by_cached_key(|(k, _)| (hash_bucket(len, k), rank(k)));
     entries
 }
 /// `NbtUtils.toPrettyComponent`: the coloured, unindented form.

@@ -216,7 +216,7 @@ pub const ARCHETYPES: [Archetype; 12] = [
 ];
 /// `SulfurCubeArchetype.DEFAULT_*`: no block swallowed.
 const DEFAULT_PUSH: (&str, f32, f32) = ("entity.sulfur_cube.regular.push", 0.5, 0.2);
-static ITEMS: OnceLock<Vec<HashSet<String>>> = OnceLock::new();
+static ITEMS: OnceLock<Vec<crate::fast_hash::FxHashSet<String>>> = OnceLock::new();
 /// The items of each archetype's `#sulfur_cube_archetype/<name>` tag.
 pub fn load_archetype_items(tags: &HashMap<String, HashSet<String>>) {
     let _ = ITEMS.set(
@@ -224,7 +224,7 @@ pub fn load_archetype_items(tags: &HashMap<String, HashSet<String>>) {
             .iter()
             .map(|a| {
                 tags.get(&format!("minecraft:sulfur_cube_archetype/{}", a.name))
-                    .cloned()
+                    .map(|s| s.iter().cloned().collect())
                     .unwrap_or_default()
             })
             .collect(),
@@ -247,6 +247,7 @@ fn test_archetype_items() {
 }
 /// `matchingArchetypes`: the last one wins (as `collectEquipmentChanges`
 /// leaves it), buoyancy if any.
+#[inline]
 pub fn archetype_of(item: &str) -> Option<&'static Archetype> {
     let items = ITEMS.get()?;
     ARCHETYPES
@@ -257,9 +258,11 @@ pub fn archetype_of(item: &str) -> Option<&'static Archetype> {
         .map(|(a, _)| a)
 }
 /// `isSwallowableItem`: the `sulfur_cube_swallowable` tag.
+#[inline]
 pub fn swallowable(m: &Mob, item: &str) -> bool {
     m.kind.tempt.iter().any(|t| t == item)
 }
+#[inline]
 pub fn has_body(m: &Mob) -> bool {
     m.extra.body.is_some()
 }
@@ -285,11 +288,13 @@ mod knockback_sync_tests {
         assert!(m.needs_sync);
     }
 }
+#[inline]
 pub fn archetype(m: &Mob) -> Option<&'static Archetype> {
     m.extra.body.as_deref().and_then(archetype_of)
 }
 /// The archetype whose bounciness, friction and air drag attributes a
 /// sulfur cube's physics use (no other mob has those modifiers).
+#[inline]
 pub fn physics(m: &Mob) -> Option<&'static Archetype> {
     if m.species() == super::Species::SulfurCube {
         archetype(m)
@@ -297,15 +302,18 @@ pub fn physics(m: &Mob) -> Option<&'static Archetype> {
         None
     }
 }
+#[inline]
 pub fn fuse(m: &Mob) -> i32 {
     m.extra.counter2 - 1
 }
+#[inline]
 pub fn primed(m: &Mob) -> bool {
     fuse(m) >= 0
 }
 /// `hurtServer`'s priming by a hit whose direct entity is a burning
 /// `AbstractArrow` (an arrow or a trident): a cube with a block that can
 /// explode lights its fuse, the long one.
+#[inline]
 pub fn burning_arrow_hit(m: &mut Mob) -> bool {
     has_body(m) && can_explode(m) && prime(m, false)
 }
@@ -379,6 +387,7 @@ pub fn client_tick(m: &mut Mob) {
         m.extra.counter2 -= 1;
     }
 }
+#[inline]
 fn can_explode(m: &Mob) -> bool {
     archetype(m).is_some_and(|a| a.explosion.is_some()) && m.alive() && !primed(m)
 }
@@ -496,12 +505,15 @@ pub fn finalize(m: &mut Mob) {
     set_size(m, size, true);
 }
 /// `getSplitCount`: two babies, none from a primed cube.
+#[inline]
 pub fn split_count(m: &Mob) -> i32 {
     if primed(m) { 0 } else { 2 }
 }
+#[inline]
 pub fn tiny(m: &Mob) -> bool {
     m.extra.size <= 1
 }
+#[inline]
 pub fn jump_sound(m: &Mob) -> &'static str {
     if tiny(m) {
         "entity.small_sulfur_cube.jump"
@@ -509,6 +521,7 @@ pub fn jump_sound(m: &Mob) -> &'static str {
         "entity.sulfur_cube.jump"
     }
 }
+#[inline]
 pub fn squish_sound(m: &Mob) -> &'static str {
     if tiny(m) {
         "entity.small_sulfur_cube.squish"
@@ -519,6 +532,7 @@ pub fn squish_sound(m: &Mob) -> &'static str {
     }
 }
 /// The hurt and death sounds by size.
+#[inline]
 pub fn sounds(m: &Mob) -> [&'static str; 3] {
     if tiny(m) {
         [
@@ -561,6 +575,7 @@ pub fn prime(m: &mut Mob, imminent: bool) -> bool {
 }
 /// `#sulfur_cube_with_block_immune_to`: the damage a cube with a block shrugs off and is only
 /// knocked by.
+#[inline]
 pub fn immune_to(source: &Damage) -> bool {
     matches!(
         source.kind,
@@ -595,7 +610,7 @@ pub fn accepts_damage(m: &mut Mob, source: &Damage, amount: f32) -> bool {
     if !has_body(m) {
         return true;
     }
-    if can_explode(m) && !primed(m) {
+    if !primed(m) && can_explode(m) {
         if source.is_fire() {
             prime(m, false);
         } else if matches!(source.kind, DamageKind::Explosion | DamageKind::Fireworks) {
@@ -681,10 +696,12 @@ fn vertical_hit_angle_power_transfer(
 }
 /// The `knockback_resistance` attribute's value: vanilla clamps it to -2..1, and a negative one
 /// (an explosive or bouncy block) adds knockback.
+#[inline]
 fn resistance(attribute: f64) -> f32 {
     attribute.clamp(-2.0, 1.0) as f32
 }
 /// `playerPush`'s scale: `Math.max(0, 1 - knockback_resistance)`, in double like vanilla.
+#[inline]
 fn push_factor(attribute: f64) -> f64 {
     (1.0 - attribute.clamp(-2.0, 1.0)).max(0.0)
 }

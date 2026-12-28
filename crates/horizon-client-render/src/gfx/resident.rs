@@ -27,8 +27,22 @@ struct Column {
 
 impl Column {
     fn bounds(&mut self) {
-        self.low = self.sections.iter().map(|s| s.0).min().unwrap_or(0);
-        self.high = self.sections.iter().map(|s| s.0).max().unwrap_or(0);
+        let Some(&(first_y, _)) = self.sections.first() else {
+            self.low = 0;
+            self.high = 0;
+            return;
+        };
+        let (mut low, mut high) = (first_y, first_y);
+        for &(y, _) in &self.sections[1..] {
+            if y < low {
+                low = y;
+            }
+            if y > high {
+                high = y;
+            }
+        }
+        self.low = low;
+        self.high = high;
     }
 }
 
@@ -62,6 +76,7 @@ impl<T> Default for Resident<T> {
 }
 
 impl<T> Resident<T> {
+    #[inline]
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -82,6 +97,7 @@ impl<T> Resident<T> {
                 .sum::<usize>()
             + self.column_index.capacity() * (size_of::<((i32, i32), u32)>() + 1)
     }
+    #[inline]
     pub fn contains(&self, key: SectionKey) -> bool {
         self.slots.contains_key(&key)
     }
@@ -110,17 +126,21 @@ impl<T> Resident<T> {
             .is_some_and(|&slot| self.marked[slot as usize])
     }
     /// `key`'s value, when it is resident.
+    #[inline]
     pub fn find(&self, key: SectionKey) -> Option<&T> {
         self.slots.get(&key).map(|&slot| self.get(slot))
     }
+    #[inline]
     pub fn find_mut(&mut self, key: SectionKey) -> Option<&mut T> {
         let slot = *self.slots.get(&key)?;
         Some(self.get_mut(slot))
     }
     /// The section in `slot` (`Visible::slot`).
+    #[inline]
     pub fn get(&self, slot: u32) -> &T {
         &self.items[slot as usize].1
     }
+    #[inline]
     pub fn get_mut(&mut self, slot: u32) -> &mut T {
         &mut self.items[slot as usize].1
     }
@@ -129,6 +149,7 @@ impl<T> Resident<T> {
         self.min_y = min_y;
     }
     /// The minimum Y of section index 0.
+    #[inline]
     pub fn min_y(&self) -> i32 {
         self.min_y
     }
@@ -219,12 +240,33 @@ impl<T> Resident<T> {
             column.marked.swap_remove(at);
         }
     }
-    /// Removes every section of the `gone` columns, the others keeping their order and
-    /// marks: one pass over the store, where `remove` moves a slot and looks its column
-    /// up for each.
+    /// Removes every section of the `gone` columns, keeping surviving columns
+    /// and marks intact. Uses an in-place O(removed) swap-remove pass when a
+    /// minority of columns unload (walking across chunk borders) to avoid
+    /// rebuilding and reallocating every surviving column.
     pub fn remove_columns(&mut self, gone: &FxHashSet<(i32, i32)>) -> Vec<T> {
+        if self.columns.is_empty() || gone.is_empty() {
+            return Vec::new();
+        }
+        let mut gone_cols = 0usize;
+        if gone.len() < self.columns.len() {
+            for col in gone {
+                if self.column_index.contains_key(col) {
+                    gone_cols += 1;
+                }
+            }
+        } else {
+            for c in &self.columns {
+                if gone.contains(&(c.x, c.z)) {
+                    gone_cols += 1;
+                }
+            }
+        }
+        if gone_cols == 0 {
+            return Vec::new();
+        }
         // Every column (a far teleport): emptied, without a lookup per section.
-        if self.columns.iter().all(|c| gone.contains(&(c.x, c.z))) {
+        if gone_cols == self.columns.len() {
             self.bounds.clear();
             self.marked.clear();
             self.slots.clear();
@@ -235,6 +277,53 @@ impl<T> Resident<T> {
                 .map(|(_, value)| value)
                 .collect();
         }
+        if gone_cols * 4 < self.columns.len() {
+            let mut removed_slots = Vec::new();
+            for &(x, z) in gone {
+                let Some(c) = self.column_index.remove(&(x, z)) else {
+                    continue;
+                };
+                let c = c as usize;
+                let column = self.columns.swap_remove(c);
+                if let Some(moved) = self.columns.get(c) {
+                    self.column_index.insert((moved.x, moved.z), c as u32);
+                }
+                removed_slots.extend(column.sections.into_iter().map(|(_, slot)| slot));
+            }
+            // Pop highest slot indices first so any item swapped in from the
+            // tail is guaranteed to belong to a surviving column.
+            removed_slots.sort_unstable_by(|a, b| b.cmp(a));
+            let mut removed = Vec::with_capacity(removed_slots.len());
+            for slot in removed_slots {
+                let s = slot as usize;
+                let _ = self.bounds.swap_remove(s);
+                let _ = self.marked.swap_remove(s);
+                let (key, value) = self.items.swap_remove(s);
+                self.slots.remove(&key);
+                removed.push(value);
+                if let Some(&(moved, _)) = self.items.get(s) {
+                    let last = self.items.len() as u32;
+                    self.slots.insert(moved, slot);
+                    let column = &mut self.columns[self.column_index[&(moved.0, moved.2)] as usize];
+                    let entry = column
+                        .sections
+                        .iter_mut()
+                        .find(|e| e.1 == last)
+                        .expect("moved section in its column");
+                    entry.1 = slot;
+                    if self.marked[s] {
+                        let entry = column
+                            .marked
+                            .iter_mut()
+                            .find(|e| e.1 == last)
+                            .expect("moved marked section in its column's list");
+                        entry.1 = slot;
+                    }
+                }
+            }
+            return removed;
+        }
+        let prev_len = self.items.len();
         let items = std::mem::take(&mut self.items);
         let bounds = std::mem::take(&mut self.bounds);
         let marked = std::mem::take(&mut self.marked);
@@ -242,6 +331,9 @@ impl<T> Resident<T> {
         self.columns.clear();
         self.column_index.clear();
         let mut removed = Vec::new();
+        self.items.reserve(prev_len);
+        self.bounds.reserve(prev_len);
+        self.marked.reserve(prev_len);
         for (((key, value), bounds), marked) in items.into_iter().zip(bounds).zip(marked) {
             if gone.contains(&(key.0, key.2)) {
                 removed.push(value);
@@ -268,7 +360,7 @@ impl<T> Resident<T> {
             if let Some(moved) = self.columns.get(c) {
                 self.column_index.insert((moved.x, moved.z), c as u32);
             }
-        } else {
+        } else if key.1 == column.low || key.1 == column.high {
             column.bounds();
         }
         let _ = self.bounds.swap_remove(slot as usize);
@@ -312,6 +404,7 @@ pub struct Visible {
 }
 
 /// The camera-relative origin of the section at `key`.
+#[inline]
 pub(super) fn origin(key: SectionKey, min_y: i32, camera: DVec3) -> DVec3 {
     DVec3::new(
         f64::from(key.0 * 16),
@@ -321,6 +414,7 @@ pub(super) fn origin(key: SectionKey, min_y: i32, camera: DVec3) -> DVec3 {
 }
 
 /// The camera's chunk column.
+#[inline]
 pub(super) fn camera_column(camera: DVec3) -> (i32, i32) {
     (
         (camera.x.floor() as i32) >> 4,
@@ -422,6 +516,8 @@ impl<T> Resident<T> {
         out: &mut Vec<Visible>,
     ) {
         let from = camera_column(camera);
+        let min_y = self.min_y;
+        let tight = frustum.tight();
         for column in &self.columns {
             let near = in_view_distance(from, radius, column.x, column.z);
             if !near && !beyond(column.x, column.z) {
@@ -435,17 +531,25 @@ impl<T> Resident<T> {
             if list.is_empty() {
                 continue;
             }
-            let min = origin((column.x, column.low, column.z), self.min_y, camera).as_vec3();
-            let top = origin((column.x, column.high, column.z), self.min_y, camera).as_vec3();
-            let max = top + Vec3::splat(16.0);
-            let inside = frustum.contains(min, max);
-            if !inside && !frustum.intersects(min, max) {
-                continue;
-            }
             let ox = f64::from(column.x * 16) - camera.x;
             let oz = f64::from(column.z * 16) - camera.z;
             let min_x = ox as f32;
             let min_z = oz as f32;
+            let col_min = Vec3::new(
+                min_x,
+                (f64::from(min_y + column.low * 16) - camera.y) as f32,
+                min_z,
+            );
+            let col_max = Vec3::new(
+                min_x + 16.0,
+                (f64::from(min_y + column.high * 16) - camera.y) as f32 + 16.0,
+                min_z + 16.0,
+            );
+            // Reject outside columns (~70% of the world) before testing full containment.
+            if !frustum.intersects(col_min, col_max) {
+                continue;
+            }
+            let inside = frustum.contains(col_min, col_max);
             let dx8 = ox + 8.0;
             let dz8 = oz + 8.0;
             let xz_sq = dx8 * dx8 + dz8 * dz8;
@@ -456,15 +560,14 @@ impl<T> Resident<T> {
                     if near && !reachable(key) {
                         continue;
                     }
-                    let oy = f64::from(self.min_y + y * 16) - camera.y;
-                    let min = Vec3::new(min_x, oy as f32, min_z);
+                    let oy = f64::from(min_y + y * 16) - camera.y;
                     let dy8 = oy + 8.0;
                     let distance = xz_sq + dy8 * dy8;
                     out.push(Visible {
                         distance: distance.to_bits(),
                         key,
                         slot,
-                        origin: min.to_array(),
+                        origin: [min_x, oy as f32, min_z],
                     });
                 }
             } else {
@@ -473,9 +576,10 @@ impl<T> Resident<T> {
                     if near && !reachable(key) {
                         continue;
                     }
-                    let oy = f64::from(self.min_y + y * 16) - camera.y;
-                    let min = Vec3::new(min_x, oy as f32, min_z);
-                    let bounds = self.bounds[slot as usize].filter(|_| frustum.tight());
+                    let oy = f64::from(min_y + y * 16) - camera.y;
+                    let min_y_f = oy as f32;
+                    let min = Vec3::new(min_x, min_y_f, min_z);
+                    let bounds = if tight { self.bounds[slot as usize] } else { None };
                     let (bmin, bmax) = section_box(min, bounds);
                     if !frustum.intersects(bmin, bmax) {
                         continue;
@@ -486,12 +590,12 @@ impl<T> Resident<T> {
                         distance: distance.to_bits(),
                         key,
                         slot,
-                        origin: min.to_array(),
+                        origin: [min_x, min_y_f, min_z],
                     });
                 }
             }
         }
-        out.sort_unstable_by_key(|v| (v.distance, v.key));
+        out.sort_unstable_by(|a, b| a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key)));
     }
 }
 

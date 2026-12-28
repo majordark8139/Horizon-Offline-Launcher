@@ -16,7 +16,7 @@
 use naga::ShaderStage;
 use naga::front::glsl::{Frontend, Options};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use std::path::Path;
+use std::{fmt::Write as _, path::Path};
 
 /// One program, ready for wgpu.
 pub struct Program {
@@ -28,6 +28,7 @@ pub struct Program {
     pub samplers: Vec<(String, u32)>,
 }
 
+#[inline]
 fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
@@ -76,7 +77,7 @@ fn include(root: &Path, src: &str, depth: u32) -> Result<String, String> {
     if depth > 8 {
         return Err("#include nested too deep".into());
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(src.len());
     for line in src.lines() {
         let t = line.trim_start();
         if let Some(rest) = t.strip_prefix("#include") {
@@ -109,7 +110,7 @@ fn include(root: &Path, src: &str, depth: u32) -> Result<String, String> {
 
 /// Every `uniform` declaration of a source: (start of the declaration including a
 /// `layout(...)` before it, end of the type or of the whole `;`, type, name, is a sampler).
-fn declarations(src: &str) -> Vec<(usize, usize, String, String, bool)> {
+fn declarations(src: &str) -> Vec<(usize, usize, &str, &str, bool)> {
     let plain = blank_comments(src);
     let b = plain.as_bytes();
     let mut out = Vec::new();
@@ -134,7 +135,7 @@ fn declarations(src: &str) -> Vec<(usize, usize, String, String, bool)> {
         let Some((ts, te)) = word(start + 7) else {
             continue;
         };
-        let ty = plain[ts..te].to_owned();
+        let ty = &src[ts..te];
         // The `layout(...)` right before `uniform`, if any.
         let before = plain[..start].trim_end();
         let decl_start = before
@@ -148,14 +149,14 @@ fn declarations(src: &str) -> Vec<(usize, usize, String, String, bool)> {
         if ty.starts_with("sampler") {
             let Some((ns, ne)) = word(te) else { continue };
             let end = plain[ne..].find(';').map_or(ne, |p| ne + p + 1);
-            out.push((decl_start, end, ty, plain[ns..ne].to_owned(), true));
+            out.push((decl_start, end, ty, &src[ns..ne], true));
         } else {
             let mut s = te;
             while s < b.len() && b[s].is_ascii_whitespace() {
                 s += 1;
             }
             if b.get(s) == Some(&b'{') {
-                out.push((decl_start, te, String::new(), ty, false));
+                out.push((decl_start, te, "", ty, false));
             }
         }
     }
@@ -164,25 +165,33 @@ fn declarations(src: &str) -> Vec<(usize, usize, String, String, bool)> {
 
 /// The source with each declaration given its binding from the shared tables.
 fn rewrite(src: &str, blocks: &[(String, u32)], samplers: &[(String, u32)]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(src.len() + 128);
     let mut pos = 0;
     for (start, end, ty, name, sampler) in declarations(src) {
         out.push_str(&src[pos..start]);
         pos = end;
         if sampler {
-            let tex = samplers.iter().find(|(n, _)| *n == name).map_or(0, |s| s.1);
-            let kind = if ty == "sampler2D" { "texture2D" } else { &ty };
-            out.push_str(&format!(
+            let tex = samplers
+                .iter()
+                .find(|(n, _)| n.as_str() == name)
+                .map_or(0, |s| s.1);
+            let kind = if ty == "sampler2D" { "texture2D" } else { ty };
+            let _ = write!(
+                out,
                 "layout(set = 0, binding = {tex}) uniform {kind} {name}_hz_tex; \
                  layout(set = 0, binding = {}) uniform sampler {name}_hz_smp;\n\
                  #define {name} sampler2D({name}_hz_tex, {name}_hz_smp)\n",
                 tex + 1
-            ));
+            );
         } else {
-            let binding = blocks.iter().find(|(n, _)| *n == name).map_or(0, |s| s.1);
-            out.push_str(&format!(
+            let binding = blocks
+                .iter()
+                .find(|(n, _)| n.as_str() == name)
+                .map_or(0, |s| s.1);
+            let _ = write!(
+                out,
                 "layout(std140, set = 0, binding = {binding}) uniform {name}"
-            ));
+            );
         }
     }
     out.push_str(&src[pos..]);
@@ -238,11 +247,11 @@ pub fn translate(root: &Path, vertex: &str, fragment: &str) -> Result<Program, S
     for src in [&vs, &fs] {
         for (_, _, _, name, sampler) in declarations(src) {
             if sampler {
-                if !names.contains(&name) {
-                    names.push(name);
+                if !names.iter().any(|n| n.as_str() == name) {
+                    names.push(name.to_owned());
                 }
-            } else if !blocks.iter().any(|(n, _)| *n == name) {
-                blocks.push((name, blocks.len() as u32));
+            } else if !blocks.iter().any(|(n, _)| n.as_str() == name) {
+                blocks.push((name.to_owned(), blocks.len() as u32));
             }
         }
     }

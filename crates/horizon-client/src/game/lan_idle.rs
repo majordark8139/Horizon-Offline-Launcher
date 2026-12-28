@@ -46,11 +46,17 @@ impl IdleStates {
     /// The level in place's idle entities, or None before its tracking ran.
     pub(super) fn pass(&mut self, hub: &Hub, percent: i32) -> Option<IdlePass<'_>> {
         let now = hub.tracking_ticks()?;
-        let viewers = (hub.guests.iter().enumerate())
-            .filter(|(_, g)| hub.watches(g))
-            .map(|(i, g)| (i, [g.position[0], g.position[2]], g.view_distance * 16))
-            .collect();
-        let kept = self.levels.entry(hub.config.dimension.clone()).or_default();
+        let mut viewers = Vec::with_capacity(hub.guests.len());
+        for (i, g) in hub.guests.iter().enumerate() {
+            if hub.watches(g) {
+                viewers.push((i, [g.position[0], g.position[2]], g.view_distance * 16));
+            }
+        }
+        if !self.levels.contains_key(&hub.config.dimension) {
+            self.levels
+                .insert(hub.config.dimension.clone(), FxHashMap::default());
+        }
+        let kept = self.levels.get_mut(&hub.config.dimension).unwrap();
         Some(IdlePass {
             kept,
             now,
@@ -65,6 +71,7 @@ impl IdlePass<'_> {
     /// described bare: it was in the tracker's last pass at the same place,
     /// carries no passengers (whose ranges widen its own), and every client
     /// within its tracking range already tracks it. Notes it either way.
+    #[inline]
     pub(super) fn bare(&mut self, hub: &Hub, id: i32, kind: &str, at: &Place) -> bool {
         self.unchanged(id, kind, at, |i| hub.guests[i].tracker.is_tracking(id))
             && hub.riding.passengers(id).is_empty()
@@ -97,6 +104,7 @@ impl IdlePass<'_> {
     }
 
     /// Forget the entities this pass did not note: they left, or tick again.
+    #[inline]
     pub(super) fn finish(self) {
         let now = self.now;
         self.kept.retain(|_, (stamp, _)| *stamp == now);

@@ -10,11 +10,11 @@
 use super::{BlockStateId, DecodeError, Modifier, ProcessorList, ProcessorRandom};
 use crate::worldgen::{block_feature::FeatureBlockBindings, structure::StructureResources};
 use horizon_core::{
+    fast_hash::FxHashSet,
     position::BlockPos,
     random::{LegacyRandom, position_seed},
 };
 use serde_json::Value;
-use std::collections::BTreeSet;
 
 /// `random_mode` (`condition`, `set_block`) or `mode` (`apply_random`).
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +37,7 @@ impl Draws {
         Ok(Self { per_piece, salt })
     }
     /// The random for the block at `pos` of the piece at `piece`.
+    #[inline]
     pub(super) fn random(self, world_seed: i64, piece: [i32; 3], pos: [i32; 3]) -> LegacyRandom {
         let [x, y, z] = if self.per_piece { piece } else { pos };
         LegacyRandom::new(world_seed ^ self.salt ^ position_seed(BlockPos::new(x, y, z)))
@@ -117,6 +118,7 @@ impl ApplyRandom {
         })
     }
     /// The list drawn: one bounded draw over the total weight.
+    #[inline]
     pub(super) fn pick(&self, random: &mut impl ProcessorRandom) -> Option<&ProcessorList> {
         if self.total <= 0 {
             return None;
@@ -143,7 +145,7 @@ pub(super) enum Condition {
     /// `matching_blocks`: the template's block (`input`) or the world's
     /// (`location`) is one of `blocks`, with `properties`.
     Matching {
-        blocks: BTreeSet<String>,
+        blocks: FxHashSet<String>,
         properties: Vec<(String, String)>,
         location: bool,
     },
@@ -235,14 +237,14 @@ impl Condition {
 fn blocks(
     value: &Value,
     bindings: &FeatureBlockBindings<'_>,
-) -> Result<BTreeSet<String>, DecodeError> {
+) -> Result<FxHashSet<String>, DecodeError> {
     let names: Vec<&str> = match value {
         Value::String(s) => vec![s.as_str()],
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
         _ => return Err(DecodeError::Field("matching_blocks blocks")),
     };
     let registry = bindings.registry();
-    let mut out = BTreeSet::new();
+    let mut out = FxHashSet::default();
     for name in names {
         match name.strip_prefix('#') {
             Some(tag) => {
@@ -333,6 +335,7 @@ impl SetBlock {
         })
     }
     /// The provider's state: WeightedList.getRandom, one bounded draw.
+    #[inline]
     pub(super) fn state(&self, random: &mut impl ProcessorRandom) -> BlockStateId {
         let mut at = random.int(self.total);
         for (weight, state) in &self.states {

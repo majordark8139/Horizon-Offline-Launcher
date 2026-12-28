@@ -67,6 +67,7 @@ impl DebugHost for Host<'_, '_> {
 }
 
 impl Game<'_> {
+    #[inline]
     fn open_screen(&self) -> OpenScreen {
         if self.title.is_some() {
             return OpenScreen::Other;
@@ -188,6 +189,7 @@ impl Game<'_> {
         }
     }
     /// `Util.getMillis` (positive: KeyboardHandler treats 0 as unset).
+    #[inline]
     pub(super) fn debug_millis(&self) -> i64 {
         self.started.elapsed().as_millis() as i64 + 1_000_000
     }
@@ -253,15 +255,16 @@ impl Game<'_> {
         let keys = &self.settings.keys;
         let modifier = keys.get("key.debug.modifier");
         let key = |mapping: &str| {
-            let prefix = if modifier == "key.keyboard.unknown" {
-                String::new()
+            let bound = keybinds::display_name(keys.get(mapping));
+            if modifier == "key.keyboard.unknown" {
+                format!("[{}]", bound.plain())
             } else {
-                format!("{}+", keybinds::display_name(modifier).plain())
-            };
-            format!(
-                "[{prefix}{}]",
-                keybinds::display_name(keys.get(mapping)).plain()
-            )
+                format!(
+                    "[{}+{}]",
+                    keybinds::display_name(modifier).plain(),
+                    bound.plain()
+                )
+            }
         };
         let chart = |mapping: &str, name: &str, on: bool| {
             format!(
@@ -425,15 +428,14 @@ impl Game<'_> {
                     (self.fps * (1.0 + share)).round() as i32
                 )
             });
-        d.priority(format!(
-            "{} fps{generated} T: {}{present} @{refresh}Hz",
-            self.fps.round() as i32,
-            if limit == 260 {
-                "inf".into()
-            } else {
-                limit.to_string()
-            },
-        ));
+        let fps = self.fps.round() as i32;
+        if limit == 260 {
+            d.priority(format!("{fps} fps{generated} T: inf{present} @{refresh}Hz"));
+        } else {
+            d.priority(format!(
+                "{fps} fps{generated} T: {limit}{present} @{refresh}Hz"
+            ));
+        }
     }
     /// `DebugEntrySimplePerformanceImpactors`.
     pub(super) fn debug_performance_lines(&self, d: &mut debug_overlay::Displayer) {
@@ -538,17 +540,14 @@ impl Game<'_> {
     pub(super) fn debug_tps_line(&self, d: &mut debug_overlay::Displayer) {
         if self.player.is_some() {
             let [tx, rx] = self.debug_charts.packet_rates.map(|n| n.round() as i64);
-            let (target, status) = if self.clock.sprinting() {
-                ("-".to_owned(), " (sprinting)")
+            let status = if self.clock.sprinting() {
+                " (sprinting)"
             } else if self.clock.stepping() {
-                (
-                    format!("{:.1}", 1000.0 / self.clock.rate()),
-                    " (frozen - stepping)",
-                )
+                " (frozen - stepping)"
             } else if self.clock.frozen() {
-                (format!("{:.1}", 1000.0 / self.clock.rate()), " (frozen)")
+                " (frozen)"
             } else {
-                (format!("{:.1}", 1000.0 / self.clock.rate()), "")
+                ""
             };
             if self.remote.is_none() || self.integrated.is_some() {
                 let tick_ms = self
@@ -557,9 +556,16 @@ impl Game<'_> {
                     .map_or(self.debug_charts.smoothed_tick_ms, |server| {
                         server.smoothed_tick_ms()
                     });
-                d.line(format!(
-                    "Integrated server @ {tick_ms:.1}/{target} ms{status}, {tx} tx, {rx} rx",
-                ));
+                if self.clock.sprinting() {
+                    d.line(format!(
+                        "Integrated server @ {tick_ms:.1}/- ms{status}, {tx} tx, {rx} rx",
+                    ));
+                } else {
+                    d.line(format!(
+                        "Integrated server @ {tick_ms:.1}/{:.1} ms{status}, {tx} tx, {rx} rx",
+                        1000.0 / self.clock.rate(),
+                    ));
+                }
             } else if let Some(remote) = &self.remote {
                 d.line(format!(
                     "\"{}\" server{status}, {tx} tx, {rx} rx",
@@ -600,21 +606,25 @@ impl Game<'_> {
         self.debug_feedback(Text::translate(key, &[]));
     }
     /// `LocalPlayer.isReducedDebugInfo`: the server's rule or the option.
+    #[inline]
     pub(super) fn reduced_debug_info(&self) -> bool {
         self.settings.reduced_debug_info
             || self.ui.rules.bool("reduced_debug_info")
             || self.remote.as_ref().is_some_and(|r| r.reduced_debug_info)
     }
     /// `DebugScreenEntryList.isCurrentlyEnabled` for an entry's path.
+    #[inline]
     pub(super) fn debug_entry(&self, path: &str) -> bool {
         self.debug_entries
             .enabled(path, self.debug, self.reduced_debug_info())
     }
     /// The `3d_crosshair` entry.
+    #[inline]
     pub(super) fn debug_crosshair(&self) -> bool {
         self.debug_entry("3d_crosshair")
     }
     /// `Permissions.COMMANDS_GAMEMASTER` (`GameModeCommand.PERMISSION_CHECK`).
+    #[inline]
     pub(super) fn gamemaster(&self) -> bool {
         self.ui.registries.permission >= 2
     }
@@ -1050,12 +1060,20 @@ impl Game<'_> {
         };
         for p in &self.paintings {
             let (min, max) = p.bounds();
-            let centre = std::array::from_fn(|i| (min[i] + max[i]) / 2.0);
+            let centre = [
+                (min[0] + max[0]) / 2.0,
+                (min[1] + max[1]) / 2.0,
+                (min[2] + max[2]) / 2.0,
+            ];
             g.entity_box(min, max, centre, 0.425, false, step_view(p.step()));
         }
         for f in self.item_frames.iter().filter(|f| !f.invisible) {
             let (min, max) = f.bounds();
-            let centre = std::array::from_fn(|i| (min[i] + max[i]) / 2.0);
+            let centre = [
+                (min[0] + max[0]) / 2.0,
+                (min[1] + max[1]) / 2.0,
+                (min[2] + max[2]) / 2.0,
+            ];
             g.entity_box(min, max, centre, 0.0, false, step_view(f.step()));
         }
         for c in &self.cushions {
@@ -1265,8 +1283,9 @@ impl Game<'_> {
 }
 
 /// The (x, y) rotations whose view vector is the step of a direction.
+#[inline]
 fn step_view(step: [i32; 3]) -> (f32, f32) {
-    let [x, y, z] = step.map(f64::from);
+    let (x, y, z) = (f64::from(step[0]), f64::from(step[1]), f64::from(step[2]));
     (
         (-y).asin().to_degrees() as f32,
         (-x.atan2(z)).to_degrees() as f32,
@@ -1305,6 +1324,7 @@ pub(super) enum QueryReply {
 impl DebugQuery {
     /// `DebugQueryHandler.startTransaction`: the next transaction id, which
     /// replaces any query still waiting.
+    #[inline]
     fn start(&mut self, reply: QueryReply) -> i32 {
         self.pending = Some(reply);
         self.transaction = self.transaction.wrapping_add(1);
@@ -1312,6 +1332,7 @@ impl DebugQuery {
     }
     /// `DebugQueryHandler.handleResponse`: what the answer to `transaction`
     /// completes, once, when it answers the newest query.
+    #[inline]
     fn answer(&mut self, transaction: i32) -> Option<QueryReply> {
         if transaction == self.transaction {
             self.pending.take()
@@ -1349,6 +1370,7 @@ impl DensityCache {
         self.0.as_ref().and_then(|(_, _, line)| line.as_deref())
     }
     /// Another world: its generator, not the last one's line.
+    #[inline]
     pub(super) fn clear(&mut self) {
         self.0 = None;
     }

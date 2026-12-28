@@ -77,10 +77,12 @@ struct Out {
     @location(14) scene: f32,
 }
 // Shipped light.glsl; normals are already transformed and RGBA8_SNORM packed.
+const ENTITY_LIGHT_0: vec3<f32> = vec3(0.16169041669, 0.80845208345, -0.56591645842);
+const ENTITY_LIGHT_1_OVERWORLD: vec3<f32> = vec3(-0.16169041669, 0.80845208345, 0.56591645842);
+const ENTITY_LIGHT_1_NETHER: vec3<f32> = vec3(-0.16169041669, -0.80845208345, 0.56591645842);
 fn entity_light(normal: vec3<f32>, nether: bool) -> f32 {
-    let l0 = normalize(vec3(0.2, 1.0, -0.7));
-    let l1 = normalize(vec3(-0.2, select(1.0, -1.0, nether), 0.7));
-    return min(1.0, (max(0.0, dot(l0, normal)) + max(0.0, dot(l1, normal))) * 0.6 + 0.4);
+    let l1 = select(ENTITY_LIGHT_1_OVERWORLD, ENTITY_LIGHT_1_NETHER, nether);
+    return min(1.0, (max(0.0, dot(ENTITY_LIGHT_0, normal)) + max(0.0, dot(l1, normal))) * 0.6 + 0.4);
 }
 // The OverlayTexture texel entity.vsh fetches (constants from overlay.rs):
 // the hurt red for overlays 1 and 8, the white row at column 15 for the
@@ -135,12 +137,12 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.uv = uv;
     let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
     let lm = textureSampleLevel(lightmap, lightmap_sampler,
-        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
+        clamp(l * (1.0 / 256.0) + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
     // Celestial bodies, clouds, beacon beams, End portals and breaking cracks are unlit.
     let unlit = overlay == 2u || overlay == 4u || overlay == 6u || overlay == 9u || overlay == 10u
         || overlay == 11u || overlay == 12u;
     out.light_color = select(lm, vec4(1.0), unlit);
-    out.scene = select(hdr_scene(l.x / 16.0, l.y / 16.0), 0.0, unlit);
+    out.scene = select(hdr_scene(l.x * 0.0625, l.y * 0.0625), 0.0, unlit);
     if globals.colored_count.x > 0u && !unlit {
         out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
     }
@@ -162,11 +164,12 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.back_color = back;
     out.overlay_color = overlay_texel(overlay);
     // Sky geometry (clouds, celestial bodies) is exempt from render-distance fog.
-    out.fog_distance.x = select(length(position), 0.0, overlay >= 2u && overlay <= 4u);
+    let sky_exempt = overlay == 2u || overlay == 3u;
+    let dist = length(position);
+    out.fog_distance.x = select(dist, 0.0, sky_exempt);
     out.fog_distance.y = select(max(length(position.xz), abs(position.y)), 0.0, overlay >= 2u && overlay <= 4u);
     out.overlay = overlay;
     out.glint_uv = vec2(0.0);
-    if overlay == 4u { out.fog_distance.x = length(position); }
     return out;
 }
 @vertex fn vs_entity(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
@@ -241,14 +244,13 @@ fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
 // common period of both offsets.
 fn armor_glint_uv(model: vec2<f32>) -> vec2<f32> {
     let ticks = globals.time.w;
-    let offset0 = (ticks % 110000.0) / 110000.0;
-    let offset1 = (ticks % 30000.0) / 30000.0;
-    let angle = 0.17453292;
-    let c = cos(angle);
-    let s = sin(angle);
+    let offset0 = (ticks % 110000.0) * (1.0 / 110000.0);
+    let offset1 = (ticks % 30000.0) * (1.0 / 30000.0);
+    const C: f32 = 0.984807753915;
+    const S: f32 = 0.173648172546;
     let scaled = model * 0.16;
-    return vec2(scaled.x * c - scaled.y * s - offset0,
-                scaled.x * s + scaled.y * c + offset1);
+    return vec2(scaled.x * C - scaled.y * S - offset0,
+                scaled.x * S + scaled.y * C + offset1);
 }
 // PvP & HUD's glint colour (pvp.rs `Tweaks::glint_texel`, 0 for vanilla's): the sample's
 // brightest channel over the chosen colour, so the shimmer keeps its pattern and strength.

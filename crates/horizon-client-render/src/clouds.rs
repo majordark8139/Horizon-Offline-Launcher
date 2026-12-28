@@ -216,17 +216,16 @@ fn push_quad(
     normal: [i8; 4],
     uv: [f32; 2],
 ) {
-    for pos in p {
-        vertices.push(crate::mesher::Vertex {
-            normal,
-            pos,
-            uv,
-            layer: 4,
-            color: u32::MAX,
-            light: shade,
-            glint_uv: [0.0, 0.0],
-        });
-    }
+    let v = |pos: [f32; 3]| crate::mesher::Vertex {
+        normal,
+        pos,
+        uv,
+        layer: 4,
+        color: u32::MAX,
+        light: shade,
+        glint_uv: [0.0, 0.0],
+    };
+    vertices.extend_from_slice(&[v(p[0]), v(p[1]), v(p[2]), v(p[3])]);
 }
 
 #[inline(always)]
@@ -333,41 +332,78 @@ impl Mesh {
         self.vertices.clear();
 
         let (w, h, tex_cells) = input.texture;
+        let (w, h) = (*w, *h);
         let (cell_x, cell_z) = (key.cell_x, key.cell_z);
-        let bottom = uniform.offset[1];
         let uv = input.uv;
+        let fast = input.fast;
+        let base_mask = (u16::from(key.top) << 1) | u16::from(key.bottom);
 
-        let (w_i64, h_i64) = (i64::from(*w), i64::from(*h));
-        let filled = |cx: i64, cz: i64| {
-            tex_cells[(cz.rem_euclid(h_i64) * w_i64 + cx.rem_euclid(w_i64)) as usize]
-        };
-
-        for &(dx, dz) in &self.cells {
-            let (dx_i64, dz_i64) = (i64::from(dx), i64::from(dz));
-            let (cx, cz) = (cell_x + dx_i64, cell_z + dz_i64);
-            if !filled(cx, cz) {
-                continue;
+        if w.is_power_of_two() && h.is_power_of_two() {
+            let w_shift = w.trailing_zeros();
+            let w_mask = (w as usize) - 1;
+            let h_mask = (h as usize) - 1;
+            let bx = cell_x as usize;
+            let bz = cell_z as usize;
+            for &(dx, dz) in &self.cells {
+                let ux = bx.wrapping_add(dx as isize as usize) & w_mask;
+                let uz = bz.wrapping_add(dz as isize as usize) & h_mask;
+                if !tex_cells[(uz << w_shift) | ux] {
+                    continue;
+                }
+                let x0 = dx as f32 * 12.0;
+                let z0 = dz as f32 * 12.0;
+                if fast {
+                    emit_flat_cell(&mut self.vertices, x0, z0, uv);
+                    continue;
+                }
+                let mut mask = base_mask;
+                if dz > 0 && !tex_cells[((uz.wrapping_sub(1) & h_mask) << w_shift) | ux] {
+                    mask |= 1 << 2;
+                } else if dz < 0 && !tex_cells[((uz.wrapping_add(1) & h_mask) << w_shift) | ux] {
+                    mask |= 1 << 3;
+                }
+                if dx > 0 && !tex_cells[(uz << w_shift) | (ux.wrapping_sub(1) & w_mask)] {
+                    mask |= 1 << 4;
+                } else if dx < 0 && !tex_cells[(uz << w_shift) | (ux.wrapping_add(1) & w_mask)] {
+                    mask |= 1 << 5;
+                }
+                if dx.abs() <= 1 && dz.abs() <= 1 {
+                    mask |= 63 << 6;
+                }
+                emit_faces(&mut self.vertices, mask, x0, z0, uv);
             }
-            let x0 = dx as f32 * 12.0;
-            let z0 = dz as f32 * 12.0;
-
-            if input.fast {
-                emit_flat_cell(&mut self.vertices, x0, z0, uv);
-                continue;
+        } else {
+            let (w_i64, h_i64) = (i64::from(w), i64::from(h));
+            let filled = |cx: i64, cz: i64| {
+                tex_cells[(cz.rem_euclid(h_i64) * w_i64 + cx.rem_euclid(w_i64)) as usize]
+            };
+            for &(dx, dz) in &self.cells {
+                let (cx, cz) = (cell_x + i64::from(dx), cell_z + i64::from(dz));
+                if !filled(cx, cz) {
+                    continue;
+                }
+                let x0 = dx as f32 * 12.0;
+                let z0 = dz as f32 * 12.0;
+                if fast {
+                    emit_flat_cell(&mut self.vertices, x0, z0, uv);
+                    continue;
+                }
+                let mut mask = base_mask;
+                if dz > 0 && !filled(cx, cz - 1) {
+                    mask |= 1 << 2;
+                } else if dz < 0 && !filled(cx, cz + 1) {
+                    mask |= 1 << 3;
+                }
+                if dx > 0 && !filled(cx - 1, cz) {
+                    mask |= 1 << 4;
+                } else if dx < 0 && !filled(cx + 1, cz) {
+                    mask |= 1 << 5;
+                }
+                if dx.abs() <= 1 && dz.abs() <= 1 {
+                    mask |= 63 << 6;
+                }
+                emit_faces(&mut self.vertices, mask, x0, z0, uv);
             }
-
-            let mask = face_mask(
-                dx,
-                dz,
-                bottom,
-                [
-                    !filled(cx, cz - 1),
-                    !filled(cx, cz + 1),
-                    !filled(cx - 1, cz),
-                    !filled(cx + 1, cz),
-                ],
-            );
-            emit_faces(&mut self.vertices, mask, x0, z0, uv);
         }
 
         self.key = Some(key);

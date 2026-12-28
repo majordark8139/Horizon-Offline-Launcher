@@ -19,10 +19,12 @@ const MAX_PASSENGERS_ON_ONE_HOGLIN: i32 = 3;
 
 /// `LivingEntity.getScale`: the `minecraft:scale` the server sent on any
 /// living entity, 1 when unset (`Mob::model_scale`).
+#[inline]
 pub(super) fn scale(m: &Mob) -> f64 {
     f64::from(m.model_scale())
 }
 /// Players and mannequins (`Avatar`).
+#[inline]
 fn avatar(m: &Mob) -> bool {
     matches!(&*m.kind.id, "minecraft:player" | "minecraft:mannequin")
 }
@@ -40,16 +42,19 @@ pub fn passenger_attachment(v: &Mob) -> [f64; 3] {
 /// An `EntityType` attachment point: the builder takes floats, so the double
 /// the position math sees is the float's widening (`Vec3(x, y, z)` of
 /// `0.86875F` is `0.8687499761581421`).
+#[inline]
 fn pt(x: f32, y: f32, z: f32) -> [f64; 3] {
     [f64::from(x), f64::from(y), f64::from(z)]
 }
 /// `EntityTypes` `passengerAttachments(y)` with one height.
+#[inline]
 fn up(y: f32) -> [f64; 3] {
     pt(0.0, y, 0.0)
 }
 /// `EntityType.HAPPY_GHAST` `passengerAttachments`: four seats at the corners
 /// of the back (front, left, back, right), picked by the rider's place in
 /// `getPassengers` (`EntityAttachments.get` clamps the index to the last).
+#[inline]
 pub fn happy_ghast_attachment(index: usize) -> [f64; 3] {
     const SEATS: [[f32; 3]; 4] = [
         [0.0, 4.0, 1.7],
@@ -62,11 +67,11 @@ pub fn happy_ghast_attachment(index: usize) -> [f64; 3] {
 }
 /// `Pig.getDefaultDimensions` and other species' age-specific passenger attachments.
 fn base_attachment(v: &Mob) -> [f64; 3] {
-    let baby = v.is_baby();
     // Players and mannequins have no `passengerAttachments`: their box top.
     if avatar(v) {
         return [0.0, f64::from(v.height()) / scale(v), 0.0];
     }
+    let baby = v.is_baby();
     match v.species() {
         Species::Chicken => pt(0.0, 0.7, -0.1),
         Species::Spider => up(0.765),
@@ -138,14 +143,15 @@ fn unscaled_vehicle_attachment(r: &Mob, vehicle_width: f32) -> f64 {
     // a vehicle no wider than the rider takes the spider's fixed seat, and a
     // wider one the type's default. A cave spider's super call reaches the
     // spider's rule, which then sees the same width and takes the default too.
+    let species = r.species();
     if vehicle_width <= r.width() {
-        match r.species() {
+        match species {
             S::CaveSpider => return 0.21875,
             S::Spider => return 0.3125,
             _ => {}
         }
     }
-    match r.species() {
+    match species {
         S::Zombie | S::Husk | S::Drowned if r.is_baby() => 0.1875,
         S::ZombieVillager if r.is_baby() => 0.125,
         // `Piglin.BABY_DIMENSIONS`' vehicle attachment.
@@ -172,9 +178,9 @@ fn unscaled_vehicle_attachment(r: &Mob, vehicle_width: f32) -> f64 {
     }
 }
 /// `Vec3.yRot(-yaw)` of an attachment point.
+#[inline]
 fn rotated([x, y, z]: [f64; 3], yaw: f32) -> [f64; 3] {
-    let a = -f64::from(yaw).to_radians();
-    let (sin, cos) = (a.sin(), a.cos());
+    let (sin, cos) = (-f64::from(yaw).to_radians()).sin_cos();
     [x * cos + z * sin, y, z * cos - x * sin]
 }
 /// `Entity.positionRider`: the vehicle's position plus its rotated passenger
@@ -237,10 +243,15 @@ pub fn start_riding(mobs: &mut [Mob], rider: u32, vehicle: u32) -> bool {
     let Some(r) = mobs.iter().find(|m| m.id == rider) else {
         return false;
     };
-    let on_hoglin = mobs
-        .iter()
-        .any(|m| m.id == vehicle && m.species() == Species::Hoglin);
-    let vehicle = if r.species() == Species::Piglin && r.is_baby() && on_hoglin {
+    if r.extra.boarding_cooldown > 0 {
+        return false;
+    }
+    let vehicle = if r.species() == Species::Piglin
+        && r.is_baby()
+        && mobs
+            .iter()
+            .any(|m| m.id == vehicle && m.species() == Species::Hoglin)
+    {
         top_passenger(mobs, vehicle, MAX_PASSENGERS_ON_ONE_HOGLIN)
     } else {
         vehicle
@@ -266,7 +277,7 @@ pub fn start_riding(mobs: &mut [Mob], rider: u32, vehicle: u32) -> bool {
             .filter(|m| m.extra.mount == Some(vehicle))
             .count()
             .max(usize::from(v.extra.rider.is_some()));
-    if r.extra.boarding_cooldown > 0 || !can_add_passenger(v, count) {
+    if !can_add_passenger(v, count) {
         return false;
     }
     link(mobs, rider, vehicle);
@@ -352,6 +363,7 @@ pub fn dismount_location(w: &MobWorld, vehicle: &Seen, width: f32, height: f32) 
 
 /// Ranged riders keep this far from their target instead of closing in.
 const RANGED_DISTANCE: f64 = 8.0;
+#[inline]
 fn ranged(s: Species) -> bool {
     matches!(
         s,
@@ -370,25 +382,37 @@ fn controller<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a Seen> {
         return None;
     }
     m.extra.rider.and_then(|id| w.seen(id)).filter(|r| {
-        r.alive
-            && !w.data.entity_has(
-                "minecraft:non_controlling_rider",
-                &format!("minecraft:{}", super::species::def(r.species).name),
-            )
+        if !r.alive {
+            return false;
+        }
+        let name = super::species::def(r.species).name;
+        const PREFIX: &[u8] = b"minecraft:";
+        let mut buf = [0u8; 64];
+        let owned;
+        let id: &str = if PREFIX.len() + name.len() <= buf.len() {
+            let n = PREFIX.len() + name.len();
+            buf[..PREFIX.len()].copy_from_slice(PREFIX);
+            buf[PREFIX.len()..n].copy_from_slice(name.as_bytes());
+            if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+                s
+            } else {
+                owned = format!("minecraft:{name}");
+                &owned
+            }
+        } else {
+            owned = format!("minecraft:{name}");
+            &owned
+        };
+        !w.data.entity_has("minecraft:non_controlling_rider", id)
     })
 }
 /// Vehicle goal flags are independent of whether the rider has a combat target.
 /// Ravager.updateControlFlags permits raiders, unlike Mob.updateControlFlags.
 pub fn drive(m: &mut Mob, w: &MobWorld) {
     let rider = controller(m, w);
-    let disabled = rider
-        .is_some_and(|r| m.species() != Species::Ravager || !super::raider::is_raider(r.species));
-    let flags = CONTROLLED
-        | if m.species() == Species::Ravager {
-            TARGET
-        } else {
-            0
-        };
+    let is_ravager = m.species() == Species::Ravager;
+    let disabled = rider.is_some_and(|r| !is_ravager || !super::raider::is_raider(r.species));
+    let flags = CONTROLLED | if is_ravager { TARGET } else { 0 };
     if disabled {
         m.ai.goals.disabled |= flags;
     } else {
@@ -473,6 +497,7 @@ pub fn tick(
     kept
 }
 /// `Mob.requiresCustomPersistence`: a passenger never despawns.
+#[inline]
 pub fn keeps_alive(m: &Mob) -> bool {
     m.extra.mount.is_some()
 }

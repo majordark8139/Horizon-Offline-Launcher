@@ -202,6 +202,7 @@ pub enum Family {
     Panda,
     PolarBear,
 }
+#[inline]
 pub fn family(s: Species) -> Family {
     use Species as S;
     match s {
@@ -463,49 +464,49 @@ pub fn native_register_goals(mob: &mut Mob) {
 }
 /// Mob.tick additions that run before the entity tick (cube/creeper fuses, puffing).
 fn pre_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if m.species() == Species::SulfurCube {
+    match m.species() {
         // SulfurCube.tick calls tickFuse before super.tick, outside serverAiStep.
-        super::sulfur_cube::tick_fuse(m, events);
-    }
-    if m.species() == Species::Wither && m.alive() {
-        super::wither::steer(m);
-    }
-    if m.species() == Species::Breeze {
-        super::breeze::tick(m, w, events);
-    }
-    match family(m.species()) {
-        Family::Hostile => {
-            if m.species() == Species::Creeper {
-                hostile::creeper_tick(m, events)
+        Species::SulfurCube => super::sulfur_cube::tick_fuse(m, events),
+        Species::Wither => {
+            if m.alive() {
+                super::wither::steer(m);
             }
         }
-        Family::Aquatic => aquatic::tick(m, events),
+        Species::Breeze => super::breeze::tick(m, w, events),
+        Species::Creeper => hostile::creeper_tick(m, events),
+        Species::Squid
+        | Species::GlowSquid
+        | Species::Cod
+        | Species::Tadpole
+        | Species::Salmon
+        | Species::TropicalFish
+        | Species::Pufferfish
+        | Species::Dolphin
+        | Species::Axolotl => aquatic::tick(m, events),
         _ => {}
     }
 }
 /// Move controls implemented by the species (MoveKind::Custom).
 pub fn custom_move_control(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if m.species() == Species::Drowned {
-        return undead::drowned_move_control(m, w);
-    }
-    if m.species() == Species::Ghast {
-        return super::nether::ghast_move_control(m, w);
-    }
-    if m.species() == Species::HappyGhast {
-        return super::happy_ghast::move_control(m, w);
-    }
-    if m.species() == Species::Phantom {
-        return super::phantom::move_control(m);
-    }
-    if family(m.species()) == Family::Guardian {
-        return super::guardian::move_control(m);
-    }
-    if m.species() == Species::Vex {
-        return super::vex::move_control(m);
-    }
-    match family(m.species()) {
-        Family::Aquatic => aquatic::fish_move_control(m),
-        Family::Cube => super::cube::move_control(m, events),
+    match m.species() {
+        Species::Drowned => undead::drowned_move_control(m, w),
+        Species::Ghast => super::nether::ghast_move_control(m, w),
+        Species::HappyGhast => super::happy_ghast::move_control(m, w),
+        Species::Phantom => super::phantom::move_control(m),
+        Species::Guardian | Species::ElderGuardian => super::guardian::move_control(m),
+        Species::Vex => super::vex::move_control(m),
+        Species::Squid
+        | Species::GlowSquid
+        | Species::Cod
+        | Species::Tadpole
+        | Species::Salmon
+        | Species::TropicalFish
+        | Species::Pufferfish
+        | Species::Dolphin
+        | Species::Axolotl => aquatic::fish_move_control(m),
+        Species::Slime | Species::MagmaCube | Species::SulfurCube => {
+            super::cube::move_control(m, events)
+        }
         _ => {}
     }
 }
@@ -550,6 +551,7 @@ fn generic(m: &mut Mob) {
     }
 }
 /// Subclasses of `net.minecraft.world.entity.monster.Monster`.
+#[inline]
 pub fn is_monster(s: Species) -> bool {
     use Species as S;
     matches!(
@@ -741,13 +743,14 @@ pub fn tick(
     }
     effects_from_blocks(m, w, level_random, events);
     extinguish_if_wet(m, w, was_on_fire, events);
-    if m.species() == Species::SulfurCube && m.alive() {
-        // SulfurCube.doPush applies the body's contact damage even with NoAI.
-        // Player contact keeps its existing player_push route.
-        super::sulfur_cube::mob_contacts(m, w, events);
-    }
-    if m.species() == Species::Rabbit {
-        super::rabbit::post_tick(m);
+    match m.species() {
+        Species::SulfurCube if m.alive() => {
+            // SulfurCube.doPush applies the body's contact damage even with NoAI.
+            // Player contact keeps its existing player_push route.
+            super::sulfur_cube::mob_contacts(m, w, events);
+        }
+        Species::Rabbit => super::rabbit::post_tick(m),
+        _ => {}
     }
     // Mob.tickHeadTurn -> BodyRotationControl.clientTick (a frozen
     // creaking's waits).
@@ -757,36 +760,29 @@ pub fn tick(
     {
         m.body_rotation_tick();
     }
-    events.append(&mut m.outbox);
+    if !m.outbox.is_empty() {
+        events.append(&mut m.outbox);
+    }
     m.update_walk_animation();
     super::axolotl::tick_animation(m);
     m.anim.end_tick(m.ai.swinging);
     tick_swing(m);
     flower_contact_effects(m, w);
-    if m.species() == Species::CopperGolem {
+    match m.species() {
         // CopperGolem.tick: updateWeathering after the living tick.
-        super::copper_golem::update_weathering(m, w, level_random, events);
-    }
-    if m.species() == Species::Strider {
-        super::strider::float(m, w);
-    }
-    if m.species() == Species::Bat {
-        super::bat::tick(m);
-    }
-    if m.species() == Species::Bee {
-        super::bee::tick(m, level_random);
-    }
-    if m.species() == Species::Allay {
-        super::allay::tick(m, w, events);
-    }
-    if m.species() == Species::Panda {
-        super::panda::tick(m, w, events);
+        Species::CopperGolem => {
+            super::copper_golem::update_weathering(m, w, level_random, events);
+        }
+        Species::Strider => super::strider::float(m, w),
+        Species::Bat => super::bat::tick(m),
+        Species::Bee => super::bee::tick(m, level_random),
+        Species::Allay => super::allay::tick(m, w, events),
+        Species::Panda => super::panda::tick(m, w, events),
+        // Dolphin.tick: after super.tick, NoAI restores the species maximum.
+        Species::Dolphin if m.no_ai => m.air = m.max_air_supply(),
+        _ => {}
     }
     aquatic::school_tick(m, w, level_random);
-    // Dolphin.tick: after super.tick, NoAI restores the species maximum.
-    if m.no_ai && m.species() == Species::Dolphin {
-        m.air = m.max_air_supply();
-    }
     true
 }
 /// `LivingEntity.aiStep` -> `Entity.applyEffectsFromBlocks` for the blocks
@@ -808,151 +804,238 @@ fn effects_from_blocks(
         // 0.2 below the feet, or the supporting block when the centre is over
         // its edge.
         let [x, y, z] = m.block_on_legacy(w);
+        let state = w.world.block(x, y, z);
+        let name = &*w.facts.get(state).name;
         crate::block_contact::emit(crate::block_contact::Event::StepOn(
             crate::block_contact::Contact {
                 entity: m.id as i32,
                 kind: &m.kind.id,
-                block: w.block_name(x, y, z),
-                state: w.world.block(x, y, z),
+                block: name,
+                state,
                 position: horizon_core::position::BlockPos::new(x, y, z),
             },
         ));
-        if w.block_name(x, y, z) == "minecraft:magma_block" {
+        if name == "minecraft:magma_block" {
             m.damage(1.0, Damage::of(DamageKind::HotFloor));
-        }
-        // TurtleEggBlock.stepOn: a mob never steps carefully, so an egg under
-        // it breaks one time in a hundred (`destroyEgg`), unless it is a turtle
-        // or a bat or mob griefing is off (`canDestroyEgg`); the roll is the
-        // level's and comes only after those checks.
-        if w.block_name(x, y, z) == "minecraft:turtle_egg"
+        } else if name == "minecraft:turtle_egg"
             && !matches!(m.species(), Species::Turtle | Species::Bat)
             && w.mob_griefing
             && level_random.next_int_bound(100).unwrap_or(1) == 0
         {
+            // TurtleEggBlock.stepOn: a mob never steps carefully, so an egg under
+            // it breaks one time in a hundred (`destroyEgg`), unless it is a turtle
+            // or a bat or mob griefing is off (`canDestroyEgg`); the roll is the
+            // level's and comes only after those checks.
             events.push(MobEvent::CrackTurtleEgg { pos: [x, y, z] });
         }
     }
-    let mut visited: Vec<[i32; 3]> = Vec::new();
     let travel = m.position.subtract(m.previous);
     let longest = travel.x.abs().max(travel.y.abs()).max(travel.z.abs());
     let steps = ((longest / 0.2).ceil() as i32).clamp(1, 100);
-    for step in 0..=steps {
+    let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
+    let mut visit_cell = |m: &mut Mob, x: i32, y: i32, z: i32| {
+        let p = [x, y, z];
+        let key = (x >> 4, z >> 4);
+        let chunk = match cached_chunk {
+            Some((k, c)) if k == key => c,
+            _ => {
+                let c = w.world.chunks.get(&key).map(|c| &**c);
+                cached_chunk = Some((key, c));
+                c
+            }
+        };
+        let state = chunk.map_or_else(|| w.world.block(x, y, z), |c| c.block(x, y, z));
+        let name = &*w.facts.get(state).name;
+        crate::block_contact::emit(crate::block_contact::Event::Inside(
+            crate::block_contact::Contact {
+                entity: m.id as i32,
+                kind: &m.kind.id,
+                block: name,
+                state,
+                position: horizon_core::position::BlockPos::new(x, y, z),
+            },
+        ));
+        if w.facts.is_air(state) {
+            return;
+        }
+        match name {
+            "minecraft:cactus" => {
+                m.damage(1.0, Damage::of(DamageKind::Cactus));
+            }
+            // CampfireBlock.entityInside: a lit campfire hurts a
+            // living entity by its fire damage (1, soul 2).
+            "minecraft:campfire" | "minecraft:soul_campfire"
+                if w.prop(x, y, z, "lit") == Some("true") =>
+            {
+                let damage = if name == "minecraft:campfire" {
+                    1.0
+                } else {
+                    2.0
+                };
+                m.damage(damage, Damage::of(DamageKind::Campfire));
+            }
+            // WebBlock.entityInside -> makeStuckInBlock, which a
+            // spider ignores for cobwebs and a wither always.
+            "minecraft:cobweb"
+                if !matches!(
+                    m.species(),
+                    Species::Spider | Species::CaveSpider | Species::Wither
+                ) =>
+            {
+                m.fall_distance = 0.0;
+                m.stuck_multiplier = if m.has_effect("minecraft:weaving") {
+                    Vec3::new(0.5, 0.25, 0.5)
+                } else {
+                    Vec3::new(0.25, f64::from(0.05_f32), 0.25)
+                };
+            }
+            "minecraft:sweet_berry_bush"
+                if !matches!(m.species(), Species::Fox | Species::Bee) =>
+            {
+                if m.species() != Species::Wither {
+                    m.fall_distance = 0.0;
+                    m.stuck_multiplier = Vec3::new(f64::from(0.8_f32), 0.75, f64::from(0.8_f32));
+                }
+                let moved = m.previous.subtract(m.position);
+                if w.prop(x, y, z, "age") != Some("0")
+                    && moved.horizontal_distance_squared() > 0.0
+                    && (moved.x.abs() >= f64::from(0.003_f32)
+                        || moved.z.abs() >= f64::from(0.003_f32))
+                {
+                    m.damage(1.0, Damage::of(DamageKind::SweetBerryBush));
+                }
+            }
+            // PowderSnowBlock.entityInside: a burning mob destroys the
+            // block (with `mob_griefing`), then EXTINGUISH puts it out;
+            // a living entity is stuck (and forgets its fall) only while
+            // the block at its own feet is powder snow.
+            "minecraft:powder_snow" => {
+                if m.is_on_fire() && w.mob_griefing {
+                    events.push(MobEvent::BreakBlock {
+                        pos: p,
+                        drop: false,
+                    });
+                }
+                m.extinguish_fire();
+                if w.block_name(
+                    m.position.x.floor() as i32,
+                    m.position.y.floor() as i32,
+                    m.position.z.floor() as i32,
+                ) == "minecraft:powder_snow"
+                {
+                    if m.species() != Species::Wither {
+                        m.fall_distance = 0.0;
+                        m.stuck_multiplier =
+                            Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32));
+                    }
+                    let known_movement = w.controlling_player_movement.unwrap_or(m.velocity);
+                    if let Some(velocity) =
+                        powder_snow_particle_velocity(known_movement, level_random)
+                    {
+                        events.push(MobEvent::PowderSnowParticle {
+                            at: [m.position.x, f64::from(y + 1), m.position.z],
+                            velocity,
+                        });
+                    }
+                }
+            }
+            "minecraft:honey_block" => honey_slide(m, p, level_random, events),
+            _ => {}
+        }
+    };
+    let cell_range = |m: &Mob, at: Vec3| {
+        let b = m.bounds_at(at).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+        let (lo, hi) = (b.min_position(), b.max_position());
+        (
+            lo.x.floor() as i32,
+            lo.y.floor() as i32,
+            lo.z.floor() as i32,
+            hi.x.floor() as i32,
+            hi.y.floor() as i32,
+            hi.z.floor() as i32,
+        )
+    };
+    if steps == 1 {
         if !m.alive() {
             return;
         }
+        let b0 = cell_range(m, m.previous);
+        for x in b0.0..=b0.3 {
+            for y in b0.1..=b0.4 {
+                for z in b0.2..=b0.5 {
+                    visit_cell(m, x, y, z);
+                }
+            }
+        }
+        if !m.alive() {
+            return;
+        }
+        let b1 = cell_range(m, m.previous.add_vector(travel));
+        if b1 == b0 {
+            return;
+        }
+        for x in b1.0..=b1.3 {
+            let x_in = x >= b0.0 && x <= b0.3;
+            for y in b1.1..=b1.4 {
+                let xy_in = x_in && y >= b0.1 && y <= b0.4;
+                for z in b1.2..=b1.5 {
+                    if xy_in && z >= b0.2 && z <= b0.5 {
+                        continue;
+                    }
+                    visit_cell(m, x, y, z);
+                }
+            }
+        }
+        return;
+    }
+    thread_local! {
+        static VISITED_SCRATCH: std::cell::RefCell<Vec<[i32; 3]>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut visited = VISITED_SCRATCH
+        .try_with(|s| s.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    visited.clear();
+    let inv_steps = 1.0 / f64::from(steps);
+    let mut prev_box: Option<(i32, i32, i32, i32, i32, i32)> = None;
+    for step in 0..=steps {
+        if !m.alive() {
+            break;
+        }
         let at = m
             .previous
-            .add_vector(travel.scale(f64::from(step) / f64::from(steps)));
-        let b = m.bounds_at(at).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
-        for x in b.min_position().x.floor() as i32..=b.max_position().x.floor() as i32 {
-            for y in b.min_position().y.floor() as i32..=b.max_position().y.floor() as i32 {
-                for z in b.min_position().z.floor() as i32..=b.max_position().z.floor() as i32 {
+            .add_vector(travel.scale(f64::from(step) * inv_steps));
+        let b = cell_range(m, at);
+        if prev_box == Some(b) {
+            continue;
+        }
+        prev_box = Some(b);
+        for x in b.0..=b.3 {
+            for y in b.1..=b.4 {
+                for z in b.2..=b.5 {
                     let p = [x, y, z];
                     if visited.contains(&p) {
                         continue;
                     }
-                    crate::block_contact::emit(crate::block_contact::Event::Inside(
-                        crate::block_contact::Contact {
-                            entity: m.id as i32,
-                            kind: &m.kind.id,
-                            block: w.block_name(x, y, z),
-                            state: w.world.block(x, y, z),
-                            position: horizon_core::position::BlockPos::new(x, y, z),
-                        },
-                    ));
                     visited.push(p);
-                    // PowderSnowBlock.entityInside: a burning mob destroys the
-                    // block (with `mob_griefing`), then EXTINGUISH puts it out.
-                    if w.block_name(x, y, z) == "minecraft:powder_snow" {
-                        if m.is_on_fire() && w.mob_griefing {
-                            events.push(MobEvent::BreakBlock {
-                                pos: p,
-                                drop: false,
-                            });
-                        }
-                        m.extinguish_fire();
-                    }
-                    match w.block_name(x, y, z) {
-                        "minecraft:cactus" => {
-                            m.damage(1.0, Damage::of(DamageKind::Cactus));
-                        }
-                        // CampfireBlock.entityInside: a lit campfire hurts a
-                        // living entity by its fire damage (1, soul 2).
-                        name @ ("minecraft:campfire" | "minecraft:soul_campfire")
-                            if w.prop(x, y, z, "lit") == Some("true") =>
-                        {
-                            let damage = if name == "minecraft:campfire" {
-                                1.0
-                            } else {
-                                2.0
-                            };
-                            m.damage(damage, Damage::of(DamageKind::Campfire));
-                        }
-                        // WebBlock.entityInside -> makeStuckInBlock, which a
-                        // spider ignores for cobwebs and a wither always.
-                        "minecraft:cobweb"
-                            if !matches!(
-                                m.species(),
-                                Species::Spider | Species::CaveSpider | Species::Wither
-                            ) =>
-                        {
-                            m.fall_distance = 0.0;
-                            m.stuck_multiplier = if m.has_effect("minecraft:weaving") {
-                                Vec3::new(0.5, 0.25, 0.5)
-                            } else {
-                                Vec3::new(0.25, f64::from(0.05_f32), 0.25)
-                            };
-                        }
-                        "minecraft:sweet_berry_bush"
-                            if !matches!(m.species(), Species::Fox | Species::Bee) =>
-                        {
-                            if m.species() != Species::Wither {
-                                m.fall_distance = 0.0;
-                                m.stuck_multiplier =
-                                    Vec3::new(f64::from(0.8_f32), 0.75, f64::from(0.8_f32));
-                            }
-                            let moved = m.previous.subtract(m.position);
-                            if w.prop(x, y, z, "age") != Some("0")
-                                && moved.horizontal_distance_squared() > 0.0
-                                && (moved.x.abs() >= f64::from(0.003_f32)
-                                    || moved.z.abs() >= f64::from(0.003_f32))
-                            {
-                                m.damage(1.0, Damage::of(DamageKind::SweetBerryBush));
-                            }
-                        }
-                        // PowderSnowBlock.entityInside: a living entity is stuck
-                        // (and forgets its fall) only while the block at its
-                        // own feet is powder snow.
-                        "minecraft:powder_snow"
-                            if w.block_name(
-                                m.position.x.floor() as i32,
-                                m.position.y.floor() as i32,
-                                m.position.z.floor() as i32,
-                            ) == "minecraft:powder_snow" =>
-                        {
-                            if m.species() != Species::Wither {
-                                m.fall_distance = 0.0;
-                                m.stuck_multiplier =
-                                    Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32));
-                            }
-                            let known_movement =
-                                w.controlling_player_movement.unwrap_or(m.velocity);
-                            if let Some(velocity) =
-                                powder_snow_particle_velocity(known_movement, level_random)
-                            {
-                                events.push(MobEvent::PowderSnowParticle {
-                                    at: [m.position.x, f64::from(y + 1), m.position.z],
-                                    velocity,
-                                });
-                            }
-                        }
-                        "minecraft:honey_block" => honey_slide(m, p, level_random, events),
-                        _ => continue,
-                    }
+                    visit_cell(m, x, y, z);
                 }
             }
         }
     }
+    visited.clear();
+    if visited.capacity() > 256 {
+        visited.shrink_to(256);
+    }
+    let _ = VISITED_SCRATCH.try_with(|s| {
+        if let Ok(mut slot) = s.try_borrow_mut()
+            && visited.capacity() >= slot.capacity()
+        {
+            *slot = visited;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1068,24 +1151,30 @@ fn honey_slide(
     }
 }
 /// LivingEntity.updateSwingTime.
+#[inline]
 pub fn tick_swing(m: &mut Mob) {
-    let duration = m.swing_duration();
-    if m.ai.swinging {
-        m.ai.swing_time += 1;
-        if m.ai.swing_time >= duration {
-            m.ai.swing_time = 0;
-            m.ai.swinging = false;
-            m.ai.swing_duration = 0;
-            m.extra.swing_right_arm = None;
-            m.extra.swing_stab = false;
-        }
-    } else {
+    if !m.ai.swinging {
         m.ai.swing_time = 0;
+        m.anim.attack_anim = 0.0;
+        return;
+    }
+    let duration = m.swing_duration();
+    m.ai.swing_time += 1;
+    if m.ai.swing_time >= duration {
+        m.ai.swing_time = 0;
+        m.ai.swinging = false;
+        m.ai.swing_duration = 0;
+        m.extra.swing_right_arm = None;
+        m.extra.swing_stab = false;
     }
     m.anim.attack_anim = m.ai.swing_time as f32 / duration as f32;
 }
 /// `Entity.isInRain`: rain at the block position, or at the top of the box.
+#[inline]
 pub(super) fn in_rain(m: &Mob, w: &MobWorld) -> bool {
+    if !w.raining {
+        return false;
+    }
     let (x, y, z) = (
         m.position.x.floor() as i32,
         m.position.y.floor() as i32,
@@ -1201,18 +1290,36 @@ fn base_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
     if m.alive() {
         // LivingEntity.baseTick: a suffocating shape intersects the eye. Entity.isInWall
         // is false under noPhysics, which Vex.tick holds while it ticks.
-        let mut scene = crate::collisions::SceneCollisions {
-            world: w.world,
-            binding: w.collision,
-            subject: None,
-        };
-        if m.species() != Species::Vex
-            && in_wall(
-                m.width(),
-                [m.position.x, m.eye_y(), m.position.z],
+        let (mob_w, _, eye_h) = m.dims();
+        let eye_y = m.position.y + eye_h;
+        if m.species() != Species::Vex {
+            let mut scene = crate::collisions::SceneCollisions {
+                world: w.world,
+                binding: w.collision,
+                subject: None,
+            };
+            let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
+            if in_wall(
+                mob_w as f32,
+                [m.position.x, eye_y, m.position.z],
                 |x, y, z, eye_bounds| {
+                    let key = (x >> 4, z >> 4);
+                    let chunk = match cached_chunk {
+                        Some((k, c)) if k == key => c,
+                        _ => {
+                            let c = w.world.chunks.get(&key).map(|c| &**c);
+                            cached_chunk = Some((key, c));
+                            c
+                        }
+                    };
+                    let Some(chunk) = chunk else {
+                        return false;
+                    };
+                    let state = chunk.block(x, y, z);
+                    if w.facts.is_air(state) {
+                        return false;
+                    }
                     let p = [x, y, z];
-                    let state = w.world.block(x, y, z);
                     if !w
                         .suffocation
                         .is_suffocating(&mut scene, state, p)
@@ -1233,9 +1340,9 @@ fn base_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
                                 .unwrap_or(false)
                         })
                 },
-            )
-        {
-            m.damage(1.0, Damage::of(DamageKind::InWall));
+            ) {
+                m.damage(1.0, Damage::of(DamageKind::InWall));
+            }
         }
         // Air supply and drowning (WaterAnimal.handleAirSupply for aquatic mobs).
         if m.species() == Species::Axolotl {
@@ -1254,17 +1361,23 @@ fn base_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
             // LivingEntity.baseTick / MobEffectUtil: bubble columns and breathing
             // effects protect submerged mobs. Nautilus alone holds air rather
             // than refilling it; Water Breathing or Conduit Power still refill.
-            let submerged = m.fluids.eye_in_water
+            let (drowns, held) = if m.fluids.eye_in_water
                 && w.block_name(
                     m.position.x.floor() as i32,
-                    m.eye_y().floor() as i32,
+                    eye_y.floor() as i32,
                     m.position.z.floor() as i32,
-                ) != "minecraft:bubble_column";
-            let water_breathing = m.has_effect("minecraft:water_breathing")
-                || m.has_effect("minecraft:conduit_power");
-            let nautilus = m.has_effect("minecraft:breath_of_the_nautilus");
-            let drowns = submerged && !m.kind.flags.breathes_water && !water_breathing && !nautilus;
-            let held = submerged && nautilus && !water_breathing;
+                ) != "minecraft:bubble_column"
+            {
+                let water_breathing = m.has_effect("minecraft:water_breathing")
+                    || m.has_effect("minecraft:conduit_power");
+                let nautilus = m.has_effect("minecraft:breath_of_the_nautilus");
+                (
+                    !m.kind.flags.breathes_water && !water_breathing && !nautilus,
+                    nautilus && !water_breathing,
+                )
+            } else {
+                (false, false)
+            };
             let vanilla = Breath {
                 can_breathe: !drowns,
                 consume: 1,
@@ -1309,7 +1422,9 @@ fn base_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
         m.death_time += 1;
     }
     // Hurt sounds of the damage above come before the ambient sound.
-    events.append(&mut m.outbox);
+    if !m.outbox.is_empty() {
+        events.append(&mut m.outbox);
+    }
     // Mob.baseTick: ambient sounds.
     if m.alive() {
         let roll = m.random.next_int_bound(1000).unwrap_or(999);
@@ -1348,10 +1463,35 @@ fn freeze_tick(m: &mut Mob, w: &MobWorld) {
 pub(super) fn in_powder_snow(m: &Mob, w: &MobWorld) -> bool {
     let b = m.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let (min, max) = (b.min_position(), b.max_position());
-    for x in min.x.floor() as i32..=max.x.floor() as i32 {
-        for y in min.y.floor() as i32..=max.y.floor() as i32 {
-            for z in min.z.floor() as i32..=max.z.floor() as i32 {
-                if &*w.facts.get(w.world.block(x, y, z)).name == "minecraft:powder_snow" {
+    let (x0, y0, z0) = (
+        min.x.floor() as i32,
+        min.y.floor() as i32,
+        min.z.floor() as i32,
+    );
+    let (x1, y1, z1) = (
+        max.x.floor() as i32,
+        max.y.floor() as i32,
+        max.z.floor() as i32,
+    );
+    let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
+    for x in x0..=x1 {
+        let cx = x >> 4;
+        for z in z0..=z1 {
+            let key = (cx, z >> 4);
+            let chunk = match cached_chunk {
+                Some((k, c)) if k == key => c,
+                _ => {
+                    let c = w.world.chunks.get(&key).map(|c| &**c);
+                    cached_chunk = Some((key, c));
+                    c
+                }
+            };
+            let Some(chunk) = chunk else {
+                continue;
+            };
+            for y in y0..=y1 {
+                let state = chunk.block(x, y, z);
+                if !w.facts.is_air(state) && &*w.facts.get(state).name == "minecraft:powder_snow" {
                     return true;
                 }
             }
@@ -1553,68 +1693,73 @@ fn ageable_step(
     // AgeableMob.aiStep: an age counts only for its subclasses (a tadpole
     // counts its own age up, a zombie's baby age never moves). `canAgeUp`:
     // a baby grows unless an age lock holds it; a breeding pause counts down.
-    if m.alive() && super::finalize::ageable(m.species()) {
-        if can_age_up(m) {
-            let (bw, bh, _) = m.dims();
-            // AgeableMob.setAge(getAge() + 1): the crossing is where a species'
-            // ageBoundaryReached runs (a goat's and a hoglin's attack damage, a
-            // sulfur cube's size), which the age write used to skip.
-            let next = m.extra.age + 1;
-            super::finalize::set_age(m, next);
-            // setAge at the age boundary: refreshDimensions.
-            if m.extra.age >= 0 {
-                m.fudge_position_after_size_change(w, bw, bh);
-                if m.species() == Species::Villager {
-                    super::villager_brain::age_boundary_reached(m, w, level_random, events);
+    let is_ageable = super::finalize::ageable(m.species());
+    if is_ageable {
+        if m.alive() {
+            if can_age_up(m) {
+                let (bw, bh, _) = m.dims();
+                // AgeableMob.setAge(getAge() + 1): the crossing is where a species'
+                // ageBoundaryReached runs (a goat's and a hoglin's attack damage, a
+                // sulfur cube's size), which the age write used to skip.
+                let next = m.extra.age + 1;
+                super::finalize::set_age(m, next);
+                // setAge at the age boundary: refreshDimensions.
+                if m.extra.age >= 0 {
+                    m.fudge_position_after_size_change(w, bw, bh);
+                    if m.species() == Species::Villager {
+                        super::villager_brain::age_boundary_reached(m, w, level_random, events);
+                    }
+                    // Turtle.ageBoundaryReached: a grown turtle drops a scute.
+                    if m.species() == Species::Turtle {
+                        events.push(MobEvent::GiftLoot {
+                            mob: m.id,
+                            table: "minecraft:gameplay/turtle_grow",
+                            at: [m.position.x, m.position.y, m.position.z],
+                        });
+                    }
                 }
-                // Turtle.ageBoundaryReached: a grown turtle drops a scute.
-                if m.species() == Species::Turtle {
-                    events.push(MobEvent::GiftLoot {
-                        mob: m.id,
-                        table: "minecraft:gameplay/turtle_grow",
-                        at: [m.position.x, m.position.y, m.position.z],
-                    });
-                }
+            } else if m.extra.age > 0 {
+                m.extra.age -= 1;
             }
-        } else if m.extra.age > 0 {
-            m.extra.age -= 1;
         }
-    }
-    if super::finalize::ageable(m.species()) {
         make_age_locked_particle(m, events);
     }
 }
 
 /// `LivingEntity.aiStep`: both flight effects discard accumulated fall before
 /// travel, even when NoAI skips the server AI step.
+#[inline]
 fn reset_effect_fall_distance(m: &mut Mob) {
-    if m.has_effect("minecraft:slow_falling") || m.has_effect("minecraft:levitation") {
+    if m.fall_distance != 0.0
+        && !m.extra.effects.is_empty()
+        && (m.has_effect("minecraft:slow_falling") || m.has_effect("minecraft:levitation"))
+    {
         m.fall_distance = 0.0;
     }
 }
 
 /// LivingEntity.aiStep (and Mob/AgeableMob/Animal additions).
 fn ai_step(m: &mut Mob, w: &MobWorld, level_random: &mut LegacyRandom, events: &mut Vec<MobEvent>) {
-    if m.species() == Species::Parrot {
-        super::parrot::ai_step(m, w, level_random, events);
-    }
-    // Witch.aiStep runs before super.aiStep().
-    if m.species() == Species::Witch {
-        let far = m
-            .target_info(w)
-            .is_some_and(|t| t.position.distance_squared(m.position) > 121.0);
-        super::witch::ai_step(m, events, far);
-    }
-    if m.species() == Species::Fox {
-        super::fox::pre_ai_step(m);
+    let species = m.species();
+    match species {
+        Species::Parrot => super::parrot::ai_step(m, w, level_random, events),
+        // Witch.aiStep runs before super.aiStep().
+        Species::Witch => {
+            let far = m
+                .target_info(w)
+                .is_some_and(|t| t.position.distance_squared(m.position) > 121.0);
+            super::witch::ai_step(m, events, far);
+        }
+        Species::Fox => super::fox::pre_ai_step(m),
+        _ => {}
     }
     // AbstractHorse.aiStep: the tail swishes now and then (moveTail).
-    if super::equine::is_equine(m.species()) {
+    if super::equine::is_equine(species) {
         super::equine::tail_tick(m);
     }
     // Monster.aiStep: updateNoActionTime (Raider: always +2).
-    if is_monster(m.species())
-        && (super::raider::is_raider(m.species()) || super::hostile::mob_brightness(m, w) > 0.5)
+    if is_monster(species)
+        && (super::raider::is_raider(species) || super::hostile::mob_brightness(m, w) > 0.5)
     {
         m.ai.no_action_time += 2;
     }
@@ -1630,10 +1775,10 @@ fn ai_step(m: &mut Mob, w: &MobWorld, level_random: &mut LegacyRandom, events: &
     // LivingEntity.isImmobile: no goals or input (a biting, stunned or
     // roaring ravager, an eating or rearing horse). A mannequin is an Avatar, not a Mob: LivingEntity's
     // serverAiStep has no goals, so it only falls and is pushed.
-    let immobile = (m.species() == Species::Ravager && super::ravager::immobile(m))
+    let immobile = (species == Species::Ravager && super::ravager::immobile(m))
         || super::equine::immobile(m)
-        || m.species() == Species::Mannequin;
-    if matches!(m.species(), Species::Piglin | Species::Hoglin) && m.alive() {
+        || species == Species::Mannequin;
+    if matches!(species, Species::Piglin | Species::Hoglin) && m.alive() {
         super::piglin::before_goals(m, w, level_random, events);
     }
     if m.alive() && !immobile {
@@ -1738,16 +1883,17 @@ fn push_entities(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         return;
     }
     let bounds = m.bounds();
-    // The pusher's own isPushable, checked by `e.push(this)` before moving it.
-    let self_pushable = m.alive()
-        && m.species() != Species::Shulker
-        && !m.on_climbable
-        && (m.species() != Species::Creaking || super::creaking::can_move(m))
-        && (m.species() != Species::Warden || !super::warden::digging_or_emerging(m))
-        && !super::equine::is_vehicle(m);
-    // Each with whether it rides a vehicle (`Entity.isPassenger`) and
-    // whether it shares this one's root vehicle (`isPassengerOfSameVehicle`).
-    let mut targets: Vec<(Who, Vec3, bool, bool, bool)> = Vec::new();
+    thread_local! {
+        static PUSH_TARGETS_SCRATCH: std::cell::RefCell<
+            Vec<(Who, Vec3, bool, bool, bool, bool)>,
+        > = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut targets = PUSH_TARGETS_SCRATCH
+        .try_with(|s| s.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    targets.clear();
     if let Some(p) = &w.player
         // Entity.push: passengers of the same vehicle never push each other.
         && m.rider.is_none()
@@ -1755,81 +1901,109 @@ fn push_entities(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         && !p.spectator
         && p.bounds.intersects(bounds)
     {
-        targets.push((Who::Player, p.position, p.passenger, false, false));
+        targets.push((Who::Player, p.position, p.passenger, false, false, p.sleeping));
     }
-    let root = root_vehicle(w, m.id, m.extra.mount);
-    for o in w.others_near(bounds) {
-        if o.id != m.id && o.alive && o.pushable && o.bounds.intersects(bounds) {
-            let same = root_vehicle(w, o.id, o.vehicle) == root;
-            targets.push((Who::Mob(o.id), o.position, o.passenger, same, o.is_vehicle));
+    if !w.others.is_empty() {
+        let root = root_vehicle(w, m.id, m.extra.mount);
+        for o in w.others_near(bounds) {
+            if o.id != m.id && o.alive && o.pushable && o.bounds.intersects(bounds) {
+                let same = root_vehicle(w, o.id, o.vehicle) == root;
+                targets.push((
+                    Who::Mob(o.id),
+                    o.position,
+                    o.passenger,
+                    same,
+                    o.is_vehicle,
+                    o.sleeping,
+                ));
+            }
         }
     }
-    // EntitySelector.pushableBy(this): the teams' collision rules.
-    let own = w.teams.of(Who::Mob(m.id));
-    targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
-    // Cramming: a quarter of the ticks spent with `maxEntityCramming` or more
-    // others around that are not riding anything hurts it by 6.
-    let limit = w.max_entity_cramming;
-    if limit > 0
-        && targets.len() as i64 > i64::from(limit) - 1
-        && m.random.next_int_bound(4).unwrap_or(1) == 0
-        && targets.iter().filter(|t| !t.2).count() as i64 > i64::from(limit) - 1
-    {
-        m.damage(6.0, Damage::of(DamageKind::Cramming));
-    }
-    for (who, at, _, same, vehicle) in targets {
-        // Warden.doPush: touching it angers it, then the push itself.
-        if m.species() == Species::Warden {
-            super::warden::do_push(m, w, who, events);
+    if !targets.is_empty() {
+        // EntitySelector.pushableBy(this): the teams' collision rules.
+        let own = w.teams.of(Who::Mob(m.id));
+        targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
+        if !targets.is_empty() {
+            // The pusher's own isPushable, checked by `e.push(this)` before moving it.
+            let species = m.species();
+            let self_pushable = m.alive()
+                && species != Species::Shulker
+                && !m.on_climbable
+                && (species != Species::Creaking || super::creaking::can_move(m))
+                && (species != Species::Warden || !super::warden::digging_or_emerging(m))
+                && !super::equine::is_vehicle(m);
+            // Cramming: a quarter of the ticks spent with `maxEntityCramming` or more
+            // others around that are not riding anything hurts it by 6.
+            let limit = w.max_entity_cramming;
+            if limit > 0
+                && targets.len() as i64 > i64::from(limit) - 1
+                && m.random.next_int_bound(4).unwrap_or(1) == 0
+                && targets.iter().filter(|t| !t.2).count() as i64 > i64::from(limit) - 1
+            {
+                m.damage(6.0, Damage::of(DamageKind::Cramming));
+            }
+            for &(who, at, _, same, vehicle, sleeping) in &targets {
+                // Warden.doPush: touching it angers it, then the push itself.
+                if species == Species::Warden {
+                    super::warden::do_push(m, w, who, events);
+                }
+                // IronGolem.doPush: a monster that is not a creeper becomes its target
+                // one time in 20, and the draw is made for those alone, then the push.
+                if species == Species::IronGolem
+                    && let Who::Mob(id) = who
+                    && w.seen(id).is_some_and(super::golem::golem_prey)
+                    && m.random.next_int_bound(20).unwrap_or(1) == 0
+                {
+                    m.ai.target = Some(who);
+                }
+                // doPush calls the other living entity's push; sleeping vetoes both impulses.
+                if sleeping {
+                    continue;
+                }
+                // Entity.push: passengers of the same vehicle (a rider and its mount
+                // among them) never push each other.
+                if same {
+                    continue;
+                }
+                // Entity.push(Entity) with `this` the other entity.
+                let (mut xa, mut za) = (m.position.x - at.x, m.position.z - at.z);
+                let mut dd = xa.abs().max(za.abs());
+                if dd < f64::from(0.01_f32) {
+                    continue;
+                }
+                dd = dd.sqrt();
+                xa /= dd;
+                za /= dd;
+                let pow = (1.0 / dd).min(1.0);
+                xa *= pow;
+                za *= pow;
+                xa *= f64::from(0.05_f32);
+                za *= f64::from(0.05_f32);
+                // A guest's server-side push never reaches its client (ServerPlayer
+                // motion is synced only when hurt): its client pushes it itself.
+                if !vehicle && (who != Who::Player || w.player.as_ref().is_none_or(|p| !p.remote)) {
+                    events.push(MobEvent::Push {
+                        target: who,
+                        velocity: [-xa, 0.0, -za],
+                    });
+                }
+                if self_pushable {
+                    m.velocity = Vec3::new(m.velocity.x + xa, m.velocity.y, m.velocity.z + za);
+                }
+            }
         }
-        // IronGolem.doPush: a monster that is not a creeper becomes its target
-        // one time in 20, and the draw is made for those alone, then the push.
-        if m.species() == Species::IronGolem
-            && let Who::Mob(id) = who
-            && w.seen(id).is_some_and(super::golem::golem_prey)
-            && m.random.next_int_bound(20).unwrap_or(1) == 0
+    }
+    targets.clear();
+    if targets.capacity() > 64 {
+        targets.shrink_to(64);
+    }
+    let _ = PUSH_TARGETS_SCRATCH.try_with(|s| {
+        if let Ok(mut slot) = s.try_borrow_mut()
+            && targets.capacity() >= slot.capacity()
         {
-            m.ai.target = Some(who);
+            *slot = targets;
         }
-        // doPush calls the other living entity's push; sleeping vetoes both impulses.
-        let sleeping = match who {
-            Who::Player => w.player.as_ref().is_some_and(|p| p.sleeping),
-            Who::Mob(id) => w.seen(id).is_some_and(|o| o.sleeping),
-        };
-        if sleeping {
-            continue;
-        }
-        // Entity.push: passengers of the same vehicle (a rider and its mount
-        // among them) never push each other.
-        if same {
-            continue;
-        }
-        // Entity.push(Entity) with `this` the other entity.
-        let (mut xa, mut za) = (m.position.x - at.x, m.position.z - at.z);
-        let mut dd = xa.abs().max(za.abs());
-        if dd < f64::from(0.01_f32) {
-            continue;
-        }
-        dd = dd.sqrt();
-        xa /= dd;
-        za /= dd;
-        let pow = (1.0 / dd).min(1.0);
-        xa *= pow;
-        za *= pow;
-        xa *= f64::from(0.05_f32);
-        za *= f64::from(0.05_f32);
-        // A guest's server-side push never reaches its client (ServerPlayer
-        // motion is synced only when hurt): its client pushes it itself.
-        if !vehicle && (who != Who::Player || w.player.as_ref().is_none_or(|p| !p.remote)) {
-            events.push(MobEvent::Push {
-                target: who,
-                velocity: [-xa, 0.0, -za],
-            });
-        }
-        if self_pushable {
-            m.velocity = Vec3::new(m.velocity.x + xa, m.velocity.y, m.velocity.z + za);
-        }
-    }
+    });
 }
 /// `Mob.aiStep` -> `Mob.burnUndead`: undead burn in daylight. It runs with
 /// or without AI (`NoAI` only skips `serverAiStep`).
@@ -1860,8 +2034,11 @@ fn sun_burn_tick(m: &mut Mob, w: &MobWorld) -> bool {
         m.position.z.floor() as i32,
     );
     let br = w.brightness(x, y, z);
-    let wet = m.fluids.in_water || in_rain(m, w);
-    br > 0.5 && m.random.next_float() * 30.0 < (br - 0.4) * 2.0 && !wet && w.can_see_sky(x, y, z)
+    br > 0.5
+        && m.random.next_float() * 30.0 < (br - 0.4) * 2.0
+        && w.can_see_sky(x, y, z)
+        && !m.fluids.in_water
+        && !in_rain(m, w)
 }
 /// Mob.serverAiStep
 fn server_ai_step(
@@ -1908,28 +2085,30 @@ fn server_ai_step(
     if !frozen && !super::bee::pollinating(m) {
         m.nav_tick(w);
     }
-    if super::monster_brain::has_brain(m.species()) {
+    let species = m.species();
+    if super::monster_brain::has_brain(species) {
         // Breeze/Creaking.customServerAiStep: the brain, then updateActivity.
         super::monster_brain::tick(m, w, level_random, events);
     }
-    if m.species() == Species::Villager {
-        // Villager.customServerAiStep: the brain, then the raid sound roll.
-        super::villager_brain::tick(m, w, level_random, events);
-        let _ = m.random.next_int_bound(100);
-    }
-    if m.species() == Species::Warden {
-        // Warden.customServerAiStep: the brain and its bookkeeping.
-        super::warden::server_ai_step(m, w, level_random, events);
-    }
-    // Sniffer and HappyGhast.customServerAiStep: the brain (a happy ghast's
-    // only while it is a ghastling), then updateActivity.
-    if m.species() == Species::Sniffer
-        || m.species() == Species::HappyGhast && m.is_baby()
-        || m.species() == Species::CopperGolem
-        || m.species() == Species::Axolotl
-        || m.species() == Species::Tadpole
-    {
-        super::animal_brain::tick(m, w, level_random, events);
+    match species {
+        Species::Villager => {
+            // Villager.customServerAiStep: the brain, then the raid sound roll.
+            super::villager_brain::tick(m, w, level_random, events);
+            let _ = m.random.next_int_bound(100);
+        }
+        Species::Warden => {
+            // Warden.customServerAiStep: the brain and its bookkeeping.
+            super::warden::server_ai_step(m, w, level_random, events);
+        }
+        // Sniffer and HappyGhast.customServerAiStep: the brain (a happy ghast's
+        // only while it is a ghastling), then updateActivity.
+        Species::Sniffer | Species::CopperGolem | Species::Axolotl | Species::Tadpole => {
+            super::animal_brain::tick(m, w, level_random, events);
+        }
+        Species::HappyGhast if m.is_baby() => {
+            super::animal_brain::tick(m, w, level_random, events);
+        }
+        _ => {}
     }
     {
         let mut cx = Cx {
@@ -2028,10 +2207,16 @@ fn species_ai_step(
     level_random: &mut LegacyRandom,
     events: &mut Vec<MobEvent>,
 ) {
-    if family(m.species()) == Family::Aquatic {
-        aquatic::ai_step(m, w, events);
-    }
     match m.species() {
+        Species::Squid
+        | Species::GlowSquid
+        | Species::Cod
+        | Species::Tadpole
+        | Species::Salmon
+        | Species::TropicalFish
+        | Species::Pufferfish
+        | Species::Dolphin
+        | Species::Axolotl => aquatic::ai_step(m, w, events),
         Species::Enderman => super::enderman::ai_step(m, w, events),
         // Endermite.aiStep: `counter` is the life; an endermite not required
         // to persist is discarded at 2400.
@@ -2091,6 +2276,7 @@ fn species_ai_step(
 }
 /// `Entity.checkDespawn` alone, for a mob outside the entity-ticking
 /// chunks. Returns false when the mob is gone.
+#[inline]
 pub fn despawn_check(m: &mut Mob, w: &MobWorld) -> bool {
     if m.removed {
         return false;
@@ -2106,6 +2292,7 @@ pub fn despawn_check(m: &mut Mob, w: &MobWorld) -> bool {
 /// sulfur cube holding a block or let out of a bucket, a fish or axolotl
 /// let out of a bucket (`AbstractFish`/`Axolotl`: `|| fromBucket()`). The spawn
 /// caps do not count these mobs either (`NaturalSpawner.createState`).
+#[inline]
 pub fn requires_custom_persistence(m: &Mob) -> bool {
     super::riders::keeps_alive(m)
         || m.extra.from_bucket
@@ -2115,6 +2302,18 @@ pub fn requires_custom_persistence(m: &Mob) -> bool {
         || super::nautilus::is_nautilus(m.species()) && m.extra.tame
         || m.species() == Species::SulfurCube
             && (super::sulfur_cube::has_body(m) || m.extra.scratch[3] != 0)
+}
+/// `removeWhenFarAway`: animals, villagers, golems, patrols and raiders,
+/// zombie villagers being cured and ridden mobs stay, bar the two felines.
+fn is_removable_when_far(m: &Mob, d: f64) -> bool {
+    let species = m.species();
+    let creature = m.kind.category == "creature";
+    let feline_goes = feline_removed_when_far(species, m.extra.tame || m.extra.trusting, m.age);
+    !(never_removed_when_far(species)
+        || creature && m.kind.flags.animal && !m.extra.jockey && !feline_goes
+        || super::raider::keeps_alive(m, d)
+        || super::zombie_villager::keeps_alive(m)
+        || super::riders::keeps_alive(m))
 }
 /// Mob.checkDespawn, before the tick (players are the only despawn
 /// reference). Returns false when the mob is discarded.
@@ -2131,32 +2330,32 @@ fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
         return true;
     };
     let d = m.distance_sqr(p);
-    let persistent = m.persistent || requires_custom_persistence(m);
-    // removeWhenFarAway: animals, villagers, golems, patrols and raiders,
-    // zombie villagers being cured and ridden mobs stay, bar the two felines.
-    let creature = m.kind.category == "creature";
-    let feline_goes = feline_removed_when_far(m.species(), m.extra.tame || m.extra.trusting, m.age);
-    let removable = !(never_removed_when_far(m.species())
-        || creature && m.kind.flags.animal && !m.extra.jockey && !feline_goes
-        || super::raider::keeps_alive(m, d)
-        || super::zombie_villager::keeps_alive(m)
-        || super::riders::keeps_alive(m));
-    // MobCategory.getDespawnDistance / getNoDespawnDistance
-    let despawn = if m.kind.category == "water_ambient" {
-        64.0
-    } else {
-        128.0
-    };
-    if !persistent && d > despawn * despawn && removable {
-        return false;
+    // Common case: within the shortest despawn radius (64 blocks) and not idle
+    // past 600 ticks, so neither despawn branch nor the RNG draw can fire.
+    if d <= 64.0 * 64.0 && m.ai.no_action_time <= 600 {
+        if d < 32.0 * 32.0 {
+            m.ai.no_action_time = 0;
+        }
+        return true;
     }
-    if !persistent
-        && m.ai.no_action_time > 600
-        && m.random.next_int_bound(800).unwrap_or(1) == 0
-        && d > 32.0 * 32.0
-        && removable
-    {
-        return false;
+    let persistent = m.persistent || requires_custom_persistence(m);
+    if !persistent {
+        // MobCategory.getDespawnDistance / getNoDespawnDistance
+        let despawn_sq = if m.kind.category == "water_ambient" {
+            64.0 * 64.0
+        } else {
+            128.0 * 128.0
+        };
+        if d > despawn_sq && is_removable_when_far(m, d) {
+            return false;
+        }
+        if m.ai.no_action_time > 600
+            && m.random.next_int_bound(800).unwrap_or(1) == 0
+            && d > 32.0 * 32.0
+            && is_removable_when_far(m, d)
+        {
+            return false;
+        }
     }
     if d < 32.0 * 32.0 {
         m.ai.no_action_time = 0;
@@ -2167,6 +2366,7 @@ fn check_despawn(m: &mut Mob, w: &MobWorld) -> bool {
 /// untrusting ocelot is removed once it is older than 2400 ticks. That is
 /// `Entity.tickCount`, not `AgeableMob.age`, which only counts a baby up to
 /// adulthood. `Animal.removeWhenFarAway` keeps every other animal.
+#[inline]
 fn feline_removed_when_far(s: Species, tamed: bool, ticks: u32) -> bool {
     matches!(s, Species::Cat | Species::Ocelot) && !tamed && ticks > 2400
 }
@@ -2174,6 +2374,7 @@ fn feline_removed_when_far(s: Species, tamed: bool, ticks: u32) -> bool {
 /// `WanderingTrader`, `AbstractGolem`: iron, snow and copper golems and
 /// shulkers; `Allay`, `Warden`), and the wither, whose `checkDespawn` never
 /// removes it for distance.
+#[inline]
 fn never_removed_when_far(s: Species) -> bool {
     matches!(
         s,
@@ -2189,6 +2390,7 @@ fn never_removed_when_far(s: Species) -> bool {
     )
 }
 /// Movement speed bonus multiplier (baby zombies are 50% faster, etc.).
+#[inline]
 pub fn speed_bonus(m: &Mob) -> f64 {
     match m.species() {
         Species::Zombie
@@ -2494,78 +2696,80 @@ pub fn sound_volume(m: &Mob) -> f32 {
 /// PathfinderMob.getWalkTargetValue (Animal and Monster overrides).
 pub fn walk_target_value(m: &Mob, w: &MobWorld, p: [i32; 3]) -> f32 {
     let light = || w.brightness(p[0], p[1], p[2]) - 0.5;
-    // Guardian.getWalkTargetValue: water first.
-    if family(m.species()) == Family::Guardian && w.fluid(p[0], p[1], p[2]) == Fluid::Water {
-        return 10.0 + light();
-    }
-    // HappyGhast.getWalkTargetValue: open air, best just above the ground.
-    if m.species() == Species::HappyGhast {
-        let air = |y: i32| w.facts.is_air(w.world.block(p[0], y, p[2]));
-        return if !air(p[1]) {
-            0.0
-        } else if air(p[1] - 1) && !air(p[1] - 2) {
-            10.0
-        } else {
-            5.0
-        };
-    }
-    if m.species() == Species::Strider {
-        return super::strider::walk_target_value(m, w, p);
-    }
-    if m.species() == Species::Turtle {
-        return super::turtle::walk_target_value(m, w, p, light());
-    }
-    // Hoglin.getWalkTargetValue: nowhere near a repellent, crimson nylium best.
-    if m.species() == Species::Hoglin {
-        let near = m.extra.repellent.is_some_and(|r| {
-            let d = |i: usize| i64::from(r[i] - p[i]);
-            d(0) * d(0) + d(1) * d(1) + d(2) * d(2) < 64
-        });
-        return if near {
-            -1.0
-        } else if w.block_name(p[0], p[1] - 1, p[2]) == "minecraft:crimson_nylium" {
-            10.0
-        } else {
-            0.0
-        };
-    }
-    // Bee.getWalkTargetValue: any air block.
-    if m.species() == Species::Bee {
-        return if w.facts.is_air(w.world.block(p[0], p[1], p[2])) {
-            10.0
-        } else {
-            0.0
-        };
-    }
-    // AbstractNautilus, Axolotl and Creaking.getWalkTargetValue: everywhere alike.
-    if matches!(
-        m.species(),
-        Species::Nautilus | Species::ZombieNautilus | Species::Axolotl | Species::Creaking
-    ) {
-        return 0.0;
-    }
-    // Silverfish.getWalkTargetValue: a block sitting on an infested host is
-    // the best place to walk to, so it goes back into the stone.
-    if m.species() == Species::Silverfish
-        && super::hostile::is_infested_host(w.block_name(p[0], p[1] - 1, p[2]))
-    {
-        return 10.0;
-    }
-    if m.hostile()
-        && !matches!(
-            m.species(),
-            Species::Slime | Species::MagmaCube | Species::Ghast | Species::Phantom
-        )
-    {
-        return -light();
-    }
-    if m.kind.flags.animal {
-        if w.block_name(p[0], p[1] - 1, p[2]) == "minecraft:grass_block" {
-            return 10.0;
+    let species = m.species();
+    match species {
+        // Guardian.getWalkTargetValue: water first.
+        Species::Guardian | Species::ElderGuardian if w.fluid(p[0], p[1], p[2]) == Fluid::Water => {
+            10.0 + light()
         }
-        return light();
+        // HappyGhast.getWalkTargetValue: open air, best just above the ground.
+        Species::HappyGhast => {
+            let chunk = w.world.chunks.get(&(p[0] >> 4, p[2] >> 4));
+            let air = |y: i32| {
+                let s = chunk.map_or_else(|| w.world.block(p[0], y, p[2]), |c| c.block(p[0], y, p[2]));
+                w.facts.is_air(s)
+            };
+            if !air(p[1]) {
+                0.0
+            } else if air(p[1] - 1) && !air(p[1] - 2) {
+                10.0
+            } else {
+                5.0
+            }
+        }
+        Species::Strider => super::strider::walk_target_value(m, w, p),
+        Species::Turtle => super::turtle::walk_target_value(m, w, p, light()),
+        // Hoglin.getWalkTargetValue: nowhere near a repellent, crimson nylium best.
+        Species::Hoglin => {
+            let near = m.extra.repellent.is_some_and(|r| {
+                let dx = i64::from(r[0] - p[0]);
+                let dy = i64::from(r[1] - p[1]);
+                let dz = i64::from(r[2] - p[2]);
+                dx * dx + dy * dy + dz * dz < 64
+            });
+            if near {
+                -1.0
+            } else if w.block_name(p[0], p[1] - 1, p[2]) == "minecraft:crimson_nylium" {
+                10.0
+            } else {
+                0.0
+            }
+        }
+        // Bee.getWalkTargetValue: any air block.
+        Species::Bee => {
+            if w.facts.is_air(w.world.block(p[0], p[1], p[2])) {
+                10.0
+            } else {
+                0.0
+            }
+        }
+        // AbstractNautilus, Axolotl and Creaking.getWalkTargetValue: everywhere alike.
+        Species::Nautilus | Species::ZombieNautilus | Species::Axolotl | Species::Creaking => 0.0,
+        // Silverfish.getWalkTargetValue: a block sitting on an infested host is
+        // the best place to walk to, so it goes back into the stone.
+        Species::Silverfish
+            if super::hostile::is_infested_host(w.block_name(p[0], p[1] - 1, p[2])) =>
+        {
+            10.0
+        }
+        _ => {
+            if m.hostile()
+                && !matches!(
+                    species,
+                    Species::Slime | Species::MagmaCube | Species::Ghast | Species::Phantom
+                )
+            {
+                return -light();
+            }
+            if m.kind.flags.animal {
+                if w.block_name(p[0], p[1] - 1, p[2]) == "minecraft:grass_block" {
+                    return 10.0;
+                }
+                return light();
+            }
+            0.0
+        }
     }
-    0.0
 }
 /// `Allay.hurtServer`'s liked-player guard for verified player sources.
 /// Other species and unresolved callers retain their existing filters.
@@ -2651,62 +2855,38 @@ pub fn after_hurt(m: &mut Mob, source: &Damage) {
 }
 /// Mob.doHurtTarget: attack damage (+ species extras) to the target.
 pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
-    if m.species() == Species::IronGolem {
-        return super::golem::iron_hurt_target(m, who, cx);
-    }
-    if m.species() == Species::Bee {
-        return super::bee::sting(m, who, cx);
-    }
-    if matches!(m.species(), Species::Hoglin | Species::Zoglin) {
-        return super::piglin::hoglin_hurt_target(m, who, cx);
-    }
-    if m.species() == Species::Ravager {
-        super::ravager::on_attack(m, cx.events);
-    }
-    if m.species() == Species::Panda {
-        super::panda::bit(m);
-    }
-    if super::creaking::is_creaking(m) {
-        super::creaking::on_attack(m, cx.events);
+    let species = m.species();
+    match species {
+        Species::IronGolem => return super::golem::iron_hurt_target(m, who, cx),
+        Species::Bee => return super::bee::sting(m, who, cx),
+        Species::Hoglin | Species::Zoglin => return super::piglin::hoglin_hurt_target(m, who, cx),
+        Species::Ravager => super::ravager::on_attack(m, cx.events),
+        Species::Panda => super::panda::bit(m),
+        Species::Creaking => super::creaking::on_attack(m, cx.events),
+        _ => {}
     }
     let mut amount = super::gear::attack_damage(m, cx.w.items);
     let from = [m.position.x, m.position.y, m.position.z];
-    let source = Damage::mob(m.id, from).with_species(m.species());
-    let first_event = cx.events.len();
+    let source = Damage::mob(m.id, from).with_species(species);
     // `CaveSpider`, `Husk` and `WitherSkeleton.doHurtTarget` all test
     // `target instanceof LivingEntity`, so the effect reaches a mob the hit
     // lands on and not only the player.
-    match m.species() {
+    let effect = match species {
         // CaveSpider.doHurtTarget: poison for 7 s on normal, 15 s on hard.
-        Species::CaveSpider if cx.w.difficulty.base >= 2 => {
-            cx.events.push(MobEvent::EffectPlayer {
-                effect: "minecraft:poison",
-                ticks: if cx.w.difficulty.base == 2 { 7 } else { 15 } * 20,
-                amplifier: 0,
-                ambient: false,
-            })
-        }
+        Species::CaveSpider if cx.w.difficulty.base >= 2 => Some((
+            "minecraft:poison",
+            if cx.w.difficulty.base == 2 { 7 } else { 15 } * 20,
+            0,
+        )),
         // Husk.doHurtTarget: hunger for 140 ticks per whole point of the
         // local difficulty, only with an empty main hand.
         Species::Husk if m.extra.main_hand.is_none() => {
             let ticks = 140 * cx.w.difficulty.effective as i32;
-            if ticks > 0 {
-                cx.events.push(MobEvent::EffectPlayer {
-                    effect: "minecraft:hunger",
-                    ticks,
-                    amplifier: 0,
-                    ambient: false,
-                })
-            }
+            (ticks > 0).then_some(("minecraft:hunger", ticks, 0))
         }
-        Species::WitherSkeleton => cx.events.push(MobEvent::EffectPlayer {
-            effect: "minecraft:wither",
-            ticks: 200,
-            amplifier: 0,
-            ambient: false,
-        }),
-        _ => {}
-    }
+        Species::WitherSkeleton => Some(("minecraft:wither", 200, 0)),
+        _ => None,
+    };
     if amount <= 0.0 {
         amount = 1.0;
     }
@@ -2728,21 +2908,22 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     // `attack_knockback` attribute plus the Knockback enchantment, halved; the push goes along the
     // attacker's facing through `LivingEntity.knockback` (so the target's resistance applies), and
     // slows the attacker.
-    let power = (m.attrs.attack_knockback as f32 + super::gear::knockback(m) as f32) / 2.0;
+    let power = (m.attrs.attack_knockback as f32 + super::gear::knockback(m) as f32) * 0.5;
     if power > 0.0 {
         use horizon_core::geometry::trig::Mth;
         let to_rad = std::f32::consts::PI / 180.0;
+        let rad = m.yaw * to_rad;
         cx.events.push(MobEvent::Knockback {
             target: who,
             power: f64::from(power),
-            x: f64::from((m.yaw * to_rad).msin()),
-            z: f64::from(-(m.yaw * to_rad).mcos()),
+            x: f64::from(rad.msin()),
+            z: f64::from(-rad.mcos()),
             source,
         });
         m.velocity = Vec3::new(m.velocity.x * 0.6, m.velocity.y, m.velocity.z * 0.6);
     }
     // Zombies set their target on fire while burning (Zombie.doHurtTarget).
-    if m.fire_ticks > 0 && matches!(m.species(), Species::Zombie) && m.random.next_float() < 0.3 {
+    if m.fire_ticks > 0 && species == Species::Zombie && m.random.next_float() < 0.3 {
         cx.events.push(MobEvent::Ignite {
             target: who,
             seconds: 2,
@@ -2751,18 +2932,6 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
     // The effect picked above goes with the hit: it applies only when the
     // target takes damage (a shield-blocked hit gives none), for a mob as for
     // the player, since those `doHurtTarget`s take any `LivingEntity`.
-    let effect = cx.events[first_event..]
-        .iter()
-        .position(|e| matches!(e, MobEvent::EffectPlayer { .. }))
-        .and_then(|k| match cx.events.remove(first_event + k) {
-            MobEvent::EffectPlayer {
-                effect,
-                ticks,
-                amplifier,
-                ..
-            } => Some((effect, ticks, amplifier)),
-            _ => None,
-        });
     match who {
         Who::Player => cx.events.push(match effect {
             Some((effect, ticks, amplifier)) => MobEvent::AttackPlayerWithEffect {
@@ -2791,32 +2960,28 @@ pub fn do_hurt_target(m: &mut Mob, who: Who, cx: &mut Cx) {
         }),
     }
     // Mob.doHurtTarget ends with playAttackSound once the hit landed.
-    if super::creaking::is_creaking(m) {
-        m.voice("entity.creaking.attack", cx.events);
-    }
-    // Rabbit.playAttackSound: only the killer bunny.
-    if m.species() == Species::Rabbit {
-        super::rabbit::attack_sound(m, cx.events);
-    }
-    // Panda.playAttackSound: playSound(PANDA_BITE, 1.0, 1.0).
-    if m.species() == Species::Panda && !m.silent {
-        let at = [m.position.x, m.position.y, m.position.z];
-        cx.events
-            .push(MobEvent::Sound("entity.panda.bite", at, 1.0, 1.0));
-    }
-    // Axolotl.playAttackSound: playSound(AXOLOTL_ATTACK, 1.0, 1.0).
-    if m.species() == Species::Axolotl && !m.silent {
-        let at = [m.position.x, m.position.y, m.position.z];
-        cx.events
-            .push(MobEvent::Sound("entity.axolotl.attack", at, 1.0, 1.0));
-    }
-    // Dolphin.playAttackSound: playSound(DOLPHIN_ATTACK, 1.0, 1.0), once
-    // the blow landed. A dolphin that is hurt takes its attacker as a target
-    // and strikes with the melee goal, so its bite is heard as it lands.
-    if m.species() == Species::Dolphin && !m.silent {
-        let at = [m.position.x, m.position.y, m.position.z];
-        cx.events
-            .push(MobEvent::Sound("entity.dolphin.attack", at, 1.0, 1.0));
+    match species {
+        Species::Creaking => m.voice("entity.creaking.attack", cx.events),
+        // Rabbit.playAttackSound: only the killer bunny.
+        Species::Rabbit => super::rabbit::attack_sound(m, cx.events),
+        // Panda.playAttackSound: playSound(PANDA_BITE, 1.0, 1.0).
+        Species::Panda if !m.silent => {
+            cx.events
+                .push(MobEvent::Sound("entity.panda.bite", from, 1.0, 1.0));
+        }
+        // Axolotl.playAttackSound: playSound(AXOLOTL_ATTACK, 1.0, 1.0).
+        Species::Axolotl if !m.silent => {
+            cx.events
+                .push(MobEvent::Sound("entity.axolotl.attack", from, 1.0, 1.0));
+        }
+        // Dolphin.playAttackSound: playSound(DOLPHIN_ATTACK, 1.0, 1.0), once
+        // the blow landed. A dolphin that is hurt takes its attacker as a target
+        // and strikes with the melee goal, so its bite is heard as it lands.
+        Species::Dolphin if !m.silent => {
+            cx.events
+                .push(MobEvent::Sound("entity.dolphin.attack", from, 1.0, 1.0));
+        }
+        _ => {}
     }
     let _ = Fluid::None;
 }
@@ -2862,24 +3027,27 @@ pub fn forgive_dead_player(m: &mut Mob) {
     }
 }
 /// Species-specific travel (fish, squid, dolphins swim with their own rules).
+#[inline]
 pub fn custom_travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>) -> bool {
-    if m.species() == Species::Drowned {
-        return undead::drowned_travel(m, w, input, events);
-    }
-    if m.species() == Species::Turtle {
-        return super::turtle::travel(m, w, input, events);
-    }
-    if m.species() == Species::Frog {
-        return super::frog::travel(m, w, input, events);
-    }
-    match family(m.species()) {
-        Family::Aquatic => aquatic::travel(m, w, input, events),
-        Family::Guardian => super::guardian::travel(m, w, input, events),
+    match m.species() {
+        Species::Drowned => undead::drowned_travel(m, w, input, events),
+        Species::Turtle => super::turtle::travel(m, w, input, events),
+        Species::Frog => super::frog::travel(m, w, input, events),
+        Species::Squid
+        | Species::GlowSquid
+        | Species::Cod
+        | Species::Tadpole
+        | Species::Salmon
+        | Species::TropicalFish
+        | Species::Pufferfish
+        | Species::Dolphin
+        | Species::Axolotl => aquatic::travel(m, w, input, events),
+        Species::Guardian | Species::ElderGuardian => super::guardian::travel(m, w, input, events),
         // Shulkers never move on their own.
-        Family::Shulker => true,
-        Family::Allay => super::allay::travel(m, w, input, events),
-        Family::Vex => super::vex::travel(m),
-        Family::Nautilus => super::nautilus::travel(m, w, input, events),
+        Species::Shulker => true,
+        Species::Allay => super::allay::travel(m, w, input, events),
+        Species::Vex => super::vex::travel(m),
+        Species::Nautilus | Species::ZombieNautilus => super::nautilus::travel(m, w, input, events),
         _ => false,
     }
 }
@@ -2894,39 +3062,84 @@ fn flower_contact_effects(m: &mut Mob, w: &MobWorld) {
     if !m.alive() {
         return;
     }
-    let half = f64::from(m.width()) / 2.0 - 1.0e-5;
-    let height = f64::from(m.height()) - 1.0e-5;
-    let mut visited: Vec<[i32; 3]> = Vec::new();
-    for at in [m.previous, m.position] {
-        let cells = |lo: f64, hi: f64| lo.floor() as i32..=hi.floor() as i32;
-        for x in cells(at.x - half, at.x + half) {
-            for y in cells(at.y + 1.0e-5, at.y + height) {
-                for z in cells(at.z - half, at.z + half) {
-                    let p = [x, y, z];
-                    if visited.contains(&p) {
-                        continue;
-                    }
-                    match w.block_name(x, y, z) {
-                        "minecraft:wither_rose" => {
-                            // World difficulty, not the regional one, and
-                            // isInvulnerableTo(wither) (the invulnerable
-                            // flag, not the hit timer); a wither and a wither
-                            // skeleton refuse the effect in `addEffect`.
-                            if w.difficulty.base != 0 && !m.invulnerable_flag {
-                                m.add_effect("minecraft:wither", 40, 0);
-                            }
-                        }
-                        "minecraft:open_eyeblossom"
-                            if m.species() == Species::Bee
-                                && super::bee::attracts_bees(w, p)
-                                && !m.has_effect("minecraft:poison") =>
-                        {
-                            m.add_effect("minecraft:poison", 25, 0);
-                        }
-                        _ => continue,
-                    }
-                    visited.push(p);
+    let species = m.species();
+    let can_wither = w.difficulty.base != 0
+        && !m.invulnerable_flag
+        && !matches!(species, Species::Wither | Species::WitherSkeleton);
+    let can_eye = species == Species::Bee && !m.has_effect("minecraft:poison");
+    if !can_wither && !can_eye {
+        return;
+    }
+    let (w_dim, h_dim, _) = m.dims();
+    let half = f64::from(w_dim as f32) * 0.5 - 1.0e-5;
+    let height = f64::from(h_dim as f32) - 1.0e-5;
+    let cell_range = |at: Vec3| {
+        (
+            (at.x - half).floor() as i32,
+            (at.y + 1.0e-5).floor() as i32,
+            (at.z - half).floor() as i32,
+            (at.x + half).floor() as i32,
+            (at.y + height).floor() as i32,
+            (at.z + half).floor() as i32,
+        )
+    };
+    let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
+    let mut check_cell = |m: &mut Mob, x: i32, y: i32, z: i32| {
+        let key = (x >> 4, z >> 4);
+        let chunk = match cached_chunk {
+            Some((k, c)) if k == key => c,
+            _ => {
+                let c = w.world.chunks.get(&key).map(|c| &**c);
+                cached_chunk = Some((key, c));
+                c
+            }
+        };
+        let Some(chunk) = chunk else {
+            return;
+        };
+        let state = chunk.block(x, y, z);
+        if w.facts.is_air(state) {
+            return;
+        }
+        match &*w.facts.get(state).name {
+            // World difficulty, not the regional one, and
+            // isInvulnerableTo(wither) (the invulnerable
+            // flag, not the hit timer); a wither and a wither
+            // skeleton refuse the effect in `addEffect`.
+            "minecraft:wither_rose" if can_wither => {
+                m.add_effect("minecraft:wither", 40, 0);
+            }
+            "minecraft:open_eyeblossom"
+                if can_eye
+                    && super::bee::attracts_bees(w, [x, y, z])
+                    && !m.has_effect("minecraft:poison") =>
+            {
+                m.add_effect("minecraft:poison", 25, 0);
+            }
+            _ => {}
+        }
+    };
+    let b0 = cell_range(m.previous);
+    for x in b0.0..=b0.3 {
+        for y in b0.1..=b0.4 {
+            for z in b0.2..=b0.5 {
+                check_cell(m, x, y, z);
+            }
+        }
+    }
+    let b1 = cell_range(m.position);
+    if b1 == b0 {
+        return;
+    }
+    for x in b1.0..=b1.3 {
+        let x_in = x >= b0.0 && x <= b0.3;
+        for y in b1.1..=b1.4 {
+            let xy_in = x_in && y >= b0.1 && y <= b0.4;
+            for z in b1.2..=b1.5 {
+                if xy_in && z >= b0.2 && z <= b0.5 {
+                    continue;
                 }
+                check_cell(m, x, y, z);
             }
         }
     }
@@ -2935,6 +3148,15 @@ fn flower_contact_effects(m: &mut Mob, w: &MobWorld) {
 /// MobEffect ticking for the effects mobs receive (poison, wither,
 /// regeneration), and a content mod's on a server.
 fn tick_effects(m: &mut Mob, mods: Option<&dyn super::ModEffectTicks>) {
+    if m.extra.effects.is_empty() {
+        if !m.extra.hidden_effects.is_empty() {
+            m.extra.hidden_effects.clear();
+        }
+        if !m.extra.ambient_effects.is_empty() {
+            m.extra.ambient_effects.clear();
+        }
+        return;
+    }
     // LivingEntity.tickEffects ticks each active effect with the mob's list
     // still in place: the damage a Poison or Wither tick deals reads the
     // list it finds (Resistance softens the hit, Infested spawns silverfish,
@@ -3009,23 +3231,34 @@ fn tick_effects(m: &mut Mob, mods: Option<&dyn super::ModEffectTicks>) {
         i += 1;
     }
     // AbsorptionMobEffect.removeAttributeModifiers: the hearts it gave go with it.
+    let mut any_expired = false;
     for i in 0..m.extra.effects.len() {
         let e = m.extra.effects[i];
-        if e.0 == "minecraft:absorption" && e.1 <= 0 && e.1 != -1 {
-            m.absorption = (m.absorption - 4.0 * (e.2 + 1) as f32).max(0.0);
+        if e.1 <= 0 && e.1 != -1 {
+            any_expired = true;
+            if e.0 == "minecraft:absorption" {
+                m.absorption = (m.absorption - 4.0 * (e.2 + 1) as f32).max(0.0);
+            }
         }
     }
-    m.extra.effects.retain(|e| e.1 > 0 || e.1 == -1);
-    m.extra
-        .hidden_effects
-        .retain(|h| m.extra.effects.iter().any(|e| e.0 == *h));
-    m.extra
-        .ambient_effects
-        .retain(|h| m.extra.effects.iter().any(|e| e.0 == *h));
+    if any_expired {
+        m.extra.effects.retain(|e| e.1 > 0 || e.1 == -1);
+    }
+    if !m.extra.hidden_effects.is_empty() {
+        m.extra
+            .hidden_effects
+            .retain(|h| m.extra.effects.iter().any(|e| e.0 == *h));
+    }
+    if !m.extra.ambient_effects.is_empty() {
+        m.extra
+            .ambient_effects
+            .retain(|h| m.extra.effects.iter().any(|e| e.0 == *h));
+    }
 }
 
 /// `Entity.getMovementEmission` is not NONE: only a shulker moves without
 /// emitting anything at all, neither events nor sounds.
+#[inline]
 pub fn emits_movement(m: &Mob) -> bool {
     !matches!(m.species(), Species::Shulker)
 }
@@ -3034,6 +3267,7 @@ pub fn emits_movement(m: &Mob) -> bool {
 /// elder guardian and a breeze answer `EVENTS`, which keeps their footfalls and
 /// swim strokes quiet while `Entity.vibrationAndSoundEffectsFromBlock` still
 /// sends the step game event. Every other type is `ALL`.
+#[inline]
 pub fn movement_sounds(m: &Mob) -> bool {
     !matches!(
         m.species(),
@@ -3138,10 +3372,11 @@ pub fn step_sound(
 }
 /// A block sound id as a static string (the block facts intern them).
 pub fn intern_sound(s: &std::sync::Arc<str>) -> &'static str {
-    use std::{collections::HashSet, sync::Mutex};
-    static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    use crate::fast_hash::FxHashSet;
+    use std::sync::Mutex;
+    static NAMES: Mutex<Option<FxHashSet<&'static str>>> = Mutex::new(None);
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    let set = names.get_or_insert_with(HashSet::new);
+    let set = names.get_or_insert_with(FxHashSet::default);
     let key = s.strip_prefix("minecraft:").unwrap_or(s);
     if let Some(found) = set.get(key) {
         return found;

@@ -183,6 +183,7 @@ fn empty_slots() -> std::collections::HashMap<i32, RealmSlot> {
 
 impl RealmSlot {
     /// `RealmsSlot.isHardcore`: `RealmsSetting.isHardcore` of the settings.
+    #[inline]
     pub fn is_hardcore(&self) -> bool {
         self.settings
             .iter()
@@ -265,84 +266,51 @@ pub struct RealmTierRange {
 
 impl RealmTierRange {
     /// `RealmsSettingsTab.currentOrDefault`.
+    #[inline]
     pub fn current_or_default(&self) -> i32 {
         self.current.unwrap_or(self.default_value)
     }
 
     /// `OptionInstance.IntRange`: a slider position to a value in the range.
+    #[inline]
     pub fn from_slider(&self, value: f32) -> i32 {
         self.min + (value * (self.max - self.min) as f32).round() as i32
     }
 }
 
 /// `RealmsRegion`: each region's `nameId` and its translation key.
+#[inline]
 pub fn region_translation_key(name_id: &str) -> Option<&'static str> {
-    const REGIONS: [(&str, &str); 27] = [
-        (
-            "AustraliaEast",
-            "realms.configuration.region.australia_east",
-        ),
-        (
-            "AustraliaSoutheast",
-            "realms.configuration.region.australia_southeast",
-        ),
-        ("BrazilSouth", "realms.configuration.region.brazil_south"),
-        (
-            "CanadaCentral",
-            "realms.configuration.region.canada_central",
-        ),
-        ("CentralIndia", "realms.configuration.region.central_india"),
-        ("CentralUs", "realms.configuration.region.central_us"),
-        ("EastAsia", "realms.configuration.region.east_asia"),
-        ("EastUs", "realms.configuration.region.east_us"),
-        ("EastUs2", "realms.configuration.region.east_us_2"),
-        (
-            "FranceCentral",
-            "realms.configuration.region.france_central",
-        ),
-        ("JapanEast", "realms.configuration.region.japan_east"),
-        ("JapanWest", "realms.configuration.region.japan_west"),
-        ("KoreaCentral", "realms.configuration.region.korea_central"),
-        (
-            "MexicoCentral",
-            "realms.configuration.region.mexico_central",
-        ),
-        (
-            "NorthCentralUs",
-            "realms.configuration.region.north_central_us",
-        ),
-        ("NorthEurope", "realms.configuration.region.north_europe"),
-        (
-            "SouthCentralUs",
-            "realms.configuration.region.south_central_us",
-        ),
-        (
-            "SoutheastAsia",
-            "realms.configuration.region.southeast_asia",
-        ),
-        (
-            "SouthAfricaNorth",
-            "realms.configuration.region.south_africa_north",
-        ),
-        (
-            "SwedenCentral",
-            "realms.configuration.region.sweden_central",
-        ),
-        ("UAENorth", "realms.configuration.region.uae_north"),
-        ("UKSouth", "realms.configuration.region.uk_south"),
-        (
-            "WestCentralUs",
-            "realms.configuration.region.west_central_us",
-        ),
-        ("WestEurope", "realms.configuration.region.west_europe"),
-        ("WestUs", "realms.configuration.region.west_us"),
-        ("WestUs2", "realms.configuration.region.west_us_2"),
-        ("WestUs3", "realms.configuration.region.west_us_3"),
-    ];
-    REGIONS
-        .iter()
-        .find(|(id, _)| *id == name_id)
-        .map(|(_, key)| *key)
+    Some(match name_id {
+        "AustraliaEast" => "realms.configuration.region.australia_east",
+        "AustraliaSoutheast" => "realms.configuration.region.australia_southeast",
+        "BrazilSouth" => "realms.configuration.region.brazil_south",
+        "CanadaCentral" => "realms.configuration.region.canada_central",
+        "CentralIndia" => "realms.configuration.region.central_india",
+        "CentralUs" => "realms.configuration.region.central_us",
+        "EastAsia" => "realms.configuration.region.east_asia",
+        "EastUs" => "realms.configuration.region.east_us",
+        "EastUs2" => "realms.configuration.region.east_us_2",
+        "FranceCentral" => "realms.configuration.region.france_central",
+        "JapanEast" => "realms.configuration.region.japan_east",
+        "JapanWest" => "realms.configuration.region.japan_west",
+        "KoreaCentral" => "realms.configuration.region.korea_central",
+        "MexicoCentral" => "realms.configuration.region.mexico_central",
+        "NorthCentralUs" => "realms.configuration.region.north_central_us",
+        "NorthEurope" => "realms.configuration.region.north_europe",
+        "SouthCentralUs" => "realms.configuration.region.south_central_us",
+        "SoutheastAsia" => "realms.configuration.region.southeast_asia",
+        "SouthAfricaNorth" => "realms.configuration.region.south_africa_north",
+        "SwedenCentral" => "realms.configuration.region.sweden_central",
+        "UAENorth" => "realms.configuration.region.uae_north",
+        "UKSouth" => "realms.configuration.region.uk_south",
+        "WestCentralUs" => "realms.configuration.region.west_central_us",
+        "WestEurope" => "realms.configuration.region.west_europe",
+        "WestUs" => "realms.configuration.region.west_us",
+        "WestUs2" => "realms.configuration.region.west_us_2",
+        "WestUs3" => "realms.configuration.region.west_us_3",
+        _ => return None,
+    })
 }
 
 /// `RealmsSlotUpdateDto`'s JSON for `slot`.
@@ -486,10 +454,12 @@ impl Default for RealmWorldOptions {
 
 impl RealmServer {
     /// `RealmsServer.State.OPEN` and not expired: the Play button's condition.
+    #[inline]
     pub fn is_open(&self) -> bool {
         self.state.eq_ignore_ascii_case("OPEN") && !self.expired
     }
     /// `Minecraft.isLocalPlayer(server.ownerUUID)`.
+    #[inline]
     pub fn owned_by(&self, uuid: u128) -> bool {
         self.owner_uuid
             .as_deref()
@@ -602,15 +572,11 @@ fn world_template() -> String {
 
 /// `WorldTemplate.parse` keeps vanilla's default type for a missing or unknown one.
 fn template_type<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    const TYPES: [&str; 5] = [
-        "WORLD_TEMPLATE",
-        "MINIGAME",
-        "ADVENTUREMAP",
-        "EXPERIENCE",
-        "INSPIRATION",
-    ];
     let kind = Option::<String>::deserialize(d)?.unwrap_or_default();
-    Ok(if TYPES.contains(&kind.as_str()) {
+    Ok(if matches!(
+        kind.as_str(),
+        "WORLD_TEMPLATE" | "MINIGAME" | "ADVENTUREMAP" | "EXPERIENCE" | "INSPIRATION"
+    ) {
         kind
     } else {
         "WORLD_TEMPLATE".to_owned()
@@ -750,6 +716,7 @@ pub enum RealmsError {
 
 impl RealmsError {
     /// `RealmsError.errorCode`.
+    #[inline]
     pub fn code(&self) -> i32 {
         match self {
             Self::Connectivity(_) => 500,

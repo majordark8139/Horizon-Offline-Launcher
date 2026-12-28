@@ -108,7 +108,7 @@ fn sprite_level(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
 // sprites while `uv` stays inside one (see `tile_uv` below).
 fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv: vec2<f32>,
                   texel_screen: vec2<f32>, tiled: bool) -> vec4<f32> {
-    let texel_coords = uv / pixel;
+    let texel_coords = uv * globals.filtering.y;
     let center = round(texel_coords) - 0.5;
     var offset = texel_coords - center;
     offset = (offset - 0.5) * pixel / max(texel_screen, vec2(1e-12)) + 0.5;
@@ -118,7 +118,7 @@ fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv
         // An anisotropic sampler lays its taps along those gradients, past the sprite's edge,
         // where the clamped sampler reads that edge texel again: long streaks on the far tiles.
         // Asking for the level the gradients give takes the one tap an anisotropy of 1 would.
-        let level = max(length(du), length(dv)) / min(pixel.x, pixel.y);
+        let level = max(length(du), length(dv)) * globals.filtering.y;
         return sprite_level(at, layer, max(0.0, log2(level)));
     }
     return sprite_grad(at, layer, du, dv);
@@ -466,8 +466,12 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     let packed_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
     let g = (lo.y >> (8u * corner)) & 255u;
     let t = lo.x;
-    let color = (g * ((t >> 16u) & 255u) / 255u) | ((g * ((t >> 8u) & 255u) / 255u) << 8u)
-        | ((g * (t & 255u) / 255u) << 16u) | (t & 0xff000000u);
+    let r = g * ((t >> 16u) & 255u);
+    let gr = g * ((t >> 8u) & 255u);
+    let b = g * (t & 255u);
+    // Exact integer /255 for 0..=65025, avoiding three integer divisions per vertex on old GPUs.
+    let color = ((r * 257u + 257u) >> 16u) | (((gr * 257u + 257u) >> 16u) << 8u)
+        | (((b * 257u + 257u) >> 16u) << 16u) | (t & 0xff000000u);
     return ArenaCorner(bitcast<vec3<u32>>(vec3<f32>(pos)),
         vec3((u << 10u) | (v << 26u), (hi.x & 0xffffu) | (packed_light << 16u), color));
 }
@@ -568,32 +572,38 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     out.uv = uv;
     out.layer = layer;
     out.emissive_layer = 0xffffffffu;
-    // The pairs are sorted by base layer: stop at the first past this one.
-    let sprite_layer = layer & 0x7fffu;
-    for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {
-        let pair = globals.emissive_layers[i];
-        if pair.x == sprite_layer {
-            out.emissive_layer = pair.y;
-            break;
-        }
-        if pair.x > sprite_layer {
-            break;
+    if globals.emissive_count.x > 0u {
+        // The pairs are sorted by base layer: stop at the first past this one.
+        let sprite_layer = layer & 0x7fffu;
+        let emissive_len = min(globals.emissive_count.x, 128u);
+        for (var i = 0u; i < emissive_len; i++) {
+            let pair = globals.emissive_layers[i];
+            if pair.x == sprite_layer {
+                out.emissive_layer = pair.y;
+                break;
+            }
+            if pair.x > sprite_layer {
+                break;
+            }
         }
     }
     let block = max(f32(light.y), dynamic_block_light(pos));
-    out.color = vec4(color.rgb, 1.0) * sample_lightmap(f32(light.x) / 16.0, block / 16.0);
-    out.scene = vec2(block / 16.0, f32(light.x) / 16.0);
+    let sky_uv = f32(light.x) * 0.0625;
+    let block_uv = block * 0.0625;
+    out.color = vec4(color.rgb, 1.0) * sample_lightmap(sky_uv, block_uv);
+    out.scene = vec2(block_uv, sky_uv);
     if globals.colored_count.x > 0u {
         out.color = vec4(min(out.color.rgb + color.rgb * native_colored_light(pos), vec3(1.0)), out.color.a);
     }
     out.emission = 15u - (u32(round(color.a * 255.0)) & 15u);
     out.height = pos.y;
-    out.spherical = length(pos);
+    let spherical = length(pos);
+    out.spherical = spherical;
     out.cylindrical = max(length(pos.xz), abs(pos.y));
     out.fade = fade_code(w);
     const CHUNK_FULLY_VISIBLE_RANGE: f32 = 16.0;
     out.visibility = mix(1.0, instance_visibility(w),
-        clamp((length(pos) - CHUNK_FULLY_VISIBLE_RANGE) / CHUNK_FULLY_VISIBLE_RANGE, 0.0, 1.0));
+        clamp((spherical - CHUNK_FULLY_VISIBLE_RANGE) * 0.0625, 0.0, 1.0));
     return out;
 }
 fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
@@ -628,10 +638,14 @@ fn hdr_mark(tier: u32, y: f32) -> f32 {
     if HDR_LIGHTING && globals.hdr_light.z != 0.0 {
         hdr_normal = normalize(cross(dpdy(in.local), dpdx(in.local)));
     }
-    let texel = sprite(in.uv, in.layer & 0x7fffu);
+    let du = dpdx(in.uv);
+    let dv = dpdy(in.uv);
+    let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     var color = texel * in.color;
-    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
-    return solid_finish(in, texel, color);
+    if in.visibility < 1.0 {
+        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    }
+    return solid_finish_at(in, texel, color, du, dv);
 }
 // The water mirror (gfx.rs's reflection pass): what lies below the water plane
 // (`fog_ends.w`, camera-relative) would show above it in the mirror, so it is cut away.
@@ -642,17 +656,21 @@ fn hdr_mark(tier: u32, y: f32) -> f32 {
 fn solid_color(in: TerrainOut) -> vec4<f32> {
     let dx = dpdx(in.local);
     let dy = dpdy(in.local);
+    let du = dpdx(in.uv);
+    let dv = dpdy(in.uv);
     if HDR_LIGHTING && globals.hdr_light.z != 0.0 {
         hdr_normal = normalize(cross(dy, dx));
     }
     if faded(in.fade, in.local, dx, dy) { discard; }
     // Bit 15 of the layer marks opaque leaves (forceOpaque): no alpha cutout.
-    let texel = sprite(in.uv, in.layer & 0x7fffu);
+    let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     var color = texel * in.color;
     // terrain.fsh: the fade-in mixes toward the fog colour.
-    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    if in.visibility < 1.0 {
+        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    }
     if color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
-    return solid_finish(in, texel, color);
+    return solid_finish_at(in, texel, color, du, dv);
 }
 // The rest of a solid pixel's colour once it is kept: emission and fog.
 fn solid_finish(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>) -> vec4<f32> {
@@ -718,7 +736,9 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
 // pixels showed the layer behind through the one in front, twice the water.
 @fragment fn fs_translucent(in: TerrainOut) -> @location(0) vec4<f32> {
     var color = sprite(in.uv, in.layer & 0x7fffu) * in.color;
-    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    if in.visibility < 1.0 {
+        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    }
     if color.a < 0.01 { discard; }
     return apply_fog(color, in.spherical, in.cylindrical);
 }

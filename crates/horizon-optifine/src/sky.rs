@@ -86,19 +86,30 @@ pub enum Blend {
 }
 
 impl Blend {
+    #[inline]
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "add" => Self::Add,
-            "subtract" => Self::Subtract,
-            "multiply" => Self::Multiply,
-            "dodge" => Self::Dodge,
-            "burn" => Self::Burn,
-            "screen" => Self::Screen,
-            "replace" => Self::Replace,
-            "overlay" => Self::Overlay,
-            "alpha" => Self::Alpha,
-            _ => return None,
-        })
+        let v = value.trim();
+        if v.eq_ignore_ascii_case("add") {
+            Some(Self::Add)
+        } else if v.eq_ignore_ascii_case("subtract") {
+            Some(Self::Subtract)
+        } else if v.eq_ignore_ascii_case("multiply") {
+            Some(Self::Multiply)
+        } else if v.eq_ignore_ascii_case("dodge") {
+            Some(Self::Dodge)
+        } else if v.eq_ignore_ascii_case("burn") {
+            Some(Self::Burn)
+        } else if v.eq_ignore_ascii_case("screen") {
+            Some(Self::Screen)
+        } else if v.eq_ignore_ascii_case("replace") {
+            Some(Self::Replace)
+        } else if v.eq_ignore_ascii_case("overlay") {
+            Some(Self::Overlay)
+        } else if v.eq_ignore_ascii_case("alpha") {
+            Some(Self::Alpha)
+        } else {
+            None
+        }
     }
 }
 
@@ -137,16 +148,18 @@ impl Weather {
             thunder: false,
         };
         for word in value.split_whitespace() {
-            match word.to_ascii_lowercase().as_str() {
-                "clear" => out.clear = true,
-                "rain" => out.rain = true,
-                "thunder" => out.thunder = true,
-                _ => {}
+            if word.eq_ignore_ascii_case("clear") {
+                out.clear = true;
+            } else if word.eq_ignore_ascii_case("rain") {
+                out.rain = true;
+            } else if word.eq_ignore_ascii_case("thunder") {
+                out.thunder = true;
             }
         }
         out
     }
 
+    #[inline]
     pub fn admits(self, now: Now) -> bool {
         match now {
             Now::Clear => self.clear,
@@ -186,6 +199,7 @@ impl Fade {
     }
 
     /// The brightness at `day_time` (ticks; any day).
+    #[inline]
     pub fn brightness(&self, day_time: i64) -> f32 {
         let since = |t: i64| (t - self.start_in).rem_euclid(DAY);
         let now = since(day_time);
@@ -274,6 +288,7 @@ impl SkyLayer {
 
     /// Whether the day, weather, biome and height admit the layer; the brightness it then
     /// shows at is [`SkyLayer::brightness`], smoothed by a [`Transition`].
+    #[inline]
     pub fn shows(&self, c: &Conditions) -> bool {
         let day = c
             .day_time
@@ -286,6 +301,7 @@ impl SkyLayer {
     }
 
     /// The brightness of the fade times at `day_time`; a `replace` layer is all or nothing.
+    #[inline]
     pub fn brightness(&self, day_time: i64) -> f32 {
         let b = self.fade.map_or(1.0, |f| f.brightness(day_time));
         if self.blend == Blend::Replace {
@@ -299,6 +315,7 @@ impl SkyLayer {
     /// `sun_turns` (vanilla's sun angle over 360°: `0` at noon). A turn a day at speed 1, so the
     /// layer keeps pace with the sun; counted from noon of day 0, so a slower speed carries on
     /// across days. `0` for a layer that does not rotate.
+    #[inline]
     pub fn turns(&self, day_time: i64, sun_turns: f32) -> f32 {
         if !self.rotate {
             return 0.0;
@@ -320,12 +337,11 @@ fn with_png(path: &str) -> String {
 
 /// `x y z`, normalised; `None` for the zero vector or a malformed one.
 fn axis(value: &str) -> Option<[f32; 3]> {
-    let v: Vec<f32> = value
-        .split_whitespace()
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let [x, y, z] = v[..] else { return None };
+    let mut it = value.split_whitespace();
+    let (Some(xs), Some(ys), Some(zs), None) = (it.next(), it.next(), it.next(), it.next()) else {
+        return None;
+    };
+    let (x, y, z): (f32, f32, f32) = (xs.parse().ok()?, ys.parse().ok()?, zs.parse().ok()?);
     let len = (x * x + y * y + z * z).sqrt();
     (len > 1e-6 && len.is_finite()).then(|| [x / len, y / len, z / len])
 }
@@ -339,6 +355,7 @@ pub struct Transition {
 
 impl Transition {
     /// Moves toward `target` by `seconds` of the transition and returns the new value.
+    #[inline]
     pub fn step(&mut self, target: f32, seconds: f32, transition: f32) -> f32 {
         if transition <= 0.0 {
             self.value = target;
@@ -377,6 +394,7 @@ impl Face {
     ];
 
     /// The face's cell of the texture, `[u0, v0, u1, v1]` in 0..1.
+    #[inline]
     pub fn cell(self) -> [f32; 4] {
         let (col, row) = match self {
             Self::Bottom => (0, 0),
@@ -394,6 +412,7 @@ impl Face {
     /// order of its cell's `(u0, v0)`, `(u1, v0)`, `(u1, v1)`, `(u0, v1)`. The side faces are
     /// seen from inside with up at the top of their cell; the top face has north at the bottom of
     /// its cell, the bottom face north at the top (the template's `N` marks).
+    #[inline]
     pub fn corners(self) -> [[f32; 3]; 4] {
         match self {
             // Seen looking north: west on the left.
@@ -454,6 +473,7 @@ impl Skies {
         out
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.worlds.is_empty()
     }

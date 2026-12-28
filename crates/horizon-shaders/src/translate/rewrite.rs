@@ -1,7 +1,9 @@
 //! The second pass: the stage's code written again for naga, line for line, and the
 //! declarations of ours it needs.
 
-use std::collections::{BTreeMap, HashMap};
+use horizon_core::fast_hash::FxHashMap;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use naga::ShaderStage;
@@ -118,8 +120,13 @@ impl Stage<'_> {
         samplers: &[Sampler],
         uniforms: &BTreeMap<String, String>,
     ) -> String {
-        let removed = |i: usize| self.removed.iter().any(|r| r.contains(&i));
-        let sampler_ty: HashMap<&str, &str> = samplers
+        let mut removed_flags = vec![false; self.tokens.len()];
+        for r in &self.removed {
+            if let Some(slice) = removed_flags.get_mut(r.start..r.end.min(self.tokens.len())) {
+                slice.fill(true);
+            }
+        }
+        let sampler_ty: FxHashMap<&str, &str> = samplers
             .iter()
             .map(|s| (s.name.as_str(), s.ty.as_str()))
             .collect();
@@ -129,7 +136,7 @@ impl Stage<'_> {
         // Per open bracket: the function called, and the closing text to add.
         let mut calls: Vec<(&str, &str, usize)> = Vec::new();
         // Sampler parameters of the function being written: name → type.
-        let mut params: HashMap<String, String> = HashMap::new();
+        let mut params: FxHashMap<&str, &str> = FxHashMap::default();
         // Names of samplers, bool uniforms and lowered arrays a local or parameter hides.
         // Each with where its scope starts and the block depth it ends with.
         let mut hidden: Vec<(&str, usize, i32)> = Vec::new();
@@ -151,7 +158,7 @@ impl Stage<'_> {
         // calls on it go to our filtering helpers, the sampler followed by its flag: its
         // `hz_depth_linear` component, or for a parameter carrying one (`depth_scope`) its own.
         let depth_flag = |j: usize,
-                          params: &HashMap<String, String>,
+                          params: &FxHashMap<&str, &str>,
                           hidden: &[(&str, usize, i32)],
                           scope: &[&str]|
          -> Option<String> {
@@ -243,7 +250,7 @@ impl Stage<'_> {
                 out.push_str(text);
                 continue;
             }
-            if removed(i) {
+            if removed_flags[i] {
                 out.extend(t.chars().filter(|&c| c == '\n'));
                 if t.contains(' ') && !t.contains('\n') {
                     out.push(' ');
@@ -251,6 +258,9 @@ impl Stage<'_> {
                 continue;
             }
             let array_length = |j| {
+                if self.runtime_array_lengths.is_empty() {
+                    return None;
+                }
                 self.runtime_array_length(j).filter(|_| {
                     !hidden
                         .iter()
@@ -445,7 +455,7 @@ impl Stage<'_> {
                     write!(out, ", float hz_l_{name}").unwrap();
                     depth_scope.push(name);
                 }
-                params.insert(name.to_owned(), t.to_owned());
+                params.insert(name, t);
                 skip_until = n + 1;
                 continue;
             }
@@ -455,7 +465,7 @@ impl Stage<'_> {
                 || params.contains_key(t)
                 || uniforms.get(t).is_some_and(|ty| ty == "bool")
                 || self.core_matrix(t).is_some()
-                || ((depth > 0 || !calls.is_empty()) && self.runtime_array_lengths.contains_key(t))
+                || ((depth > 0 || !calls.is_empty()) && !self.runtime_array_lengths.is_empty() && self.runtime_array_lengths.contains_key(t))
             {
                 let before = prev(i).map(|j| self.tokens[j]);
                 if before == Some(".") {
@@ -490,7 +500,7 @@ impl Stage<'_> {
             // A sampler named like a function (`texture(texture, uv)`) is the function when called.
             let sampler = params
                 .get(t)
-                .map(String::as_str)
+                .copied()
                 .or_else(|| sampler_ty.get(t).copied())
                 .filter(|_| !called);
             if sampler.is_some()
@@ -570,7 +580,7 @@ impl Stage<'_> {
                 }
                 params
                     .get(name)
-                    .map(String::as_str)
+                    .copied()
                     .or_else(|| sampler_ty.get(name).copied())
                     .is_some_and(|ty| ty.strip_prefix(['i', 'u']).unwrap_or(ty) == expected)
             });
@@ -592,7 +602,7 @@ impl Stage<'_> {
                     .any(|&(h, from, _)| h == self.tokens[a] && a >= from)
                 && params
                     .get(self.tokens[a])
-                    .map(String::as_str)
+                    .copied()
                     .or_else(|| sampler_ty.get(self.tokens[a]).copied())
                     .and_then(integer_sampler)
                     .is_some()
@@ -600,39 +610,39 @@ impl Stage<'_> {
                 out.push_str(helper);
                 continue;
             }
-            let replaced: Option<String> = match t {
-                "main" if depth == 0 && called => Some("hz_main".into()),
+            let replaced: Option<Cow<'static, str>> = match t {
+                "main" if depth == 0 && called => Some(Cow::Borrowed("hz_main")),
                 // GLSL's `modf`, which naga's frontend lacks.
-                "modf" if called => Some("hz_modf".into()),
+                "modf" if called => Some(Cow::Borrowed("hz_modf")),
                 // `sqrt` of a negative is undefined in GLSL; GL drivers' rounding keeps packs'
                 // `sqrt(1.0 - y * y)` at y = 1 from going below zero, SPIR-V's fused arithmetic
                 // may not, and the NaN spreads (SEUS PTGI HRR: speckled water reflections).
                 // Global initializers keep theirs: they are evaluated when compiling.
-                "sqrt" if called && depth > 0 => Some("hz_sqrt".into()),
-                "textureGatherOffsets" if called => Some("hz_textureGatherOffsets".into()),
-                "textureQueryLod" if called => Some("hz_textureQueryLod".into()),
+                "sqrt" if called && depth > 0 => Some(Cow::Borrowed("hz_sqrt")),
+                "textureGatherOffsets" if called => Some(Cow::Borrowed("hz_textureGatherOffsets")),
+                "textureQueryLod" if called => Some(Cow::Borrowed("hz_textureQueryLod")),
                 // Matrix inverse, which naga writes for neither Metal nor WGSL.
-                "inverse" if called && self.inverse => Some("hz_inverse".into()),
+                "inverse" if called && self.inverse => Some(Cow::Borrowed("hz_inverse")),
                 "texture2D" | "texture1D" | "texture3D" | "textureCube" if called => {
-                    Some("texture".into())
+                    Some(Cow::Borrowed("texture"))
                 }
                 "texture2DLod" | "texture3DLod" | "texture2DLodARB" | "textureCubeLod"
                     if called =>
                 {
-                    Some("textureLod".into())
+                    Some(Cow::Borrowed("textureLod"))
                 }
                 // GL_EXT_gpu_shader4's names (Bliss).
                 "texelFetch1D" | "texelFetch2D" | "texelFetch3D" if called => {
-                    Some("texelFetch".into())
+                    Some(Cow::Borrowed("texelFetch"))
                 }
                 "textureSize1D" | "textureSize2D" | "textureSize3D" if legacy_size_call => {
-                    Some("textureSize".into())
+                    Some(Cow::Borrowed("textureSize"))
                 }
-                "texture2DProj" if called => Some("textureProj".into()),
-                "texture2DGrad" | "texture2DGradARB" if called => Some("textureGrad".into()),
-                "shadow2D" if called => Some("vec4(texture".into()),
-                "shadow2DLod" if called => Some("vec4(textureLod".into()),
-                "shadow2DProj" if called => Some("vec4(textureProj".into()),
+                "texture2DProj" if called => Some(Cow::Borrowed("textureProj")),
+                "texture2DGrad" | "texture2DGradARB" if called => Some(Cow::Borrowed("textureGrad")),
+                "shadow2D" if called => Some(Cow::Borrowed("vec4(texture")),
+                "shadow2DLod" if called => Some(Cow::Borrowed("vec4(textureLod")),
+                "shadow2DProj" if called => Some(Cow::Borrowed("vec4(textureProj")),
                 "ftransform" if called => {
                     // `ftransform()` → the transform it stands for; its `()` stays as a no-op call... so skip it.
                     // The vertex goes through the model-view matrix first, then the projection:
@@ -642,36 +652,43 @@ impl Stage<'_> {
                     // `hz_ModelViewProjectionMatrix` rounds differently in the last bits (#8464).
                     let close = next(i).and_then(next);
                     skip_until = close.map_or(i + 1, |c| c + 1);
-                    Some("(hz_ProjectionMatrix * (hz_ModelViewMatrix * hz_Vertex))".into())
+                    Some(Cow::Borrowed(
+                        "(hz_ProjectionMatrix * (hz_ModelViewMatrix * hz_Vertex))",
+                    ))
                 }
-                "gl_FragColor" => Some("hz_out0".into()),
+                "gl_FragColor" => Some(Cow::Borrowed("hz_out0")),
                 "gl_FragData" | "gl_TexCoord" => match self.index_after(i) {
                     Some((n, close)) => {
                         skip_until = close + 1;
-                        Some(match t {
+                        Some(Cow::Owned(match t {
                             "gl_FragData" => format!("hz_out{n}"),
                             _ => format!("hz_TexCoord{n}"),
-                        })
+                        }))
                     }
                     None => None,
                 },
-                "gl_Color" if fragment => Some("hz_FrontColor".into()),
+                "gl_Color" if fragment => Some(Cow::Borrowed("hz_FrontColor")),
                 "gl_FragCoord" if !fragment => None,
-                "gl_FragCoord" => Some("hz_FragCoord".into()),
-                "gl_FrontColor" => Some("hz_FrontColor".into()),
-                "gl_FogFragCoord" => Some("hz_FogFragCoord".into()),
-                "gl_Fog" => Some("hz_Fog".into()),
+                "gl_FragCoord" => Some(Cow::Borrowed("hz_FragCoord")),
+                "gl_FrontColor" => Some(Cow::Borrowed("hz_FrontColor")),
+                "gl_FogFragCoord" => Some(Cow::Borrowed("hz_FogFragCoord")),
+                "gl_Fog" => Some(Cow::Borrowed("hz_Fog")),
                 // Before the compatibility inputs, of which `gl_Vertex` is a prefix.
-                "gl_VertexID" => Some("gl_VertexIndex".into()),
-                "gl_InstanceID" => Some("gl_InstanceIndex".into()),
+                "gl_VertexID" => Some(Cow::Borrowed("gl_VertexIndex")),
+                "gl_InstanceID" => Some(Cow::Borrowed("gl_InstanceIndex")),
                 "gl_VertexIndex" | "gl_InstanceIndex" => None,
-                _ if UNIFORM_STATE.iter().any(|b| t.starts_with(b)) => {
-                    Some(format!("hz_{}", &t[3..]))
+                _ if t.starts_with("gl_") && UNIFORM_STATE.iter().any(|b| t.starts_with(b)) => {
+                    Some(Cow::Owned(format!("hz_{}", &t[3..])))
                 }
-                _ if !fragment && VERTEX_INPUTS.iter().any(|b| t.starts_with(b)) => {
-                    Some(format!("hz_{}", &t[3..]))
+                _ if !fragment
+                    && t.starts_with("gl_")
+                    && VERTEX_INPUTS.iter().any(|b| t.starts_with(b)) =>
+                {
+                    Some(Cow::Owned(format!("hz_{}", &t[3..])))
                 }
-                _ if old && LATER_KEYWORDS.contains(&t) => Some(format!("hz_kw_{t}")),
+                _ if old && LATER_KEYWORDS.contains(&t) => {
+                    Some(Cow::Owned(format!("hz_kw_{t}")))
+                }
                 _ => None,
             };
             out.push_str(replaced.as_deref().unwrap_or(t));

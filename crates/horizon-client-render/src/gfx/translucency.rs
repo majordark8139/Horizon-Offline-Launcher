@@ -8,23 +8,43 @@ pub fn quad_center(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 #[derive(Default)]
 pub struct Sorter {
-    order: Vec<(u32, f32)>,
+    order: Vec<u64>,
     indices: Vec<u32>,
 }
 
 impl Sorter {
     pub fn sort(&mut self, centers: &[[f32; 3]], camera: [f32; 3]) -> &[u32] {
-        self.order.clear();
-        self.order.extend(centers.iter().enumerate().map(|(i, c)| {
-            let [x, y, z] = std::array::from_fn(|j| camera[j] - c[j]);
-            (i as u32, x * x + y * y + z * z)
-        }));
-        // VertexSorting uses a stable merge sort, preserving mesh order for ties.
-        self.order.sort_by(|a, b| b.1.total_cmp(&a.1));
         self.indices.clear();
-        for &(quad, _) in &self.order {
-            let v = quad * 4;
-            self.indices.extend([v, v + 1, v + 2, v + 2, v + 3, v]);
+        let len = centers.len();
+        if len == 0 {
+            return &self.indices;
+        }
+        if len == 1 {
+            self.indices.extend_from_slice(&[0, 1, 2, 2, 3, 0]);
+            return &self.indices;
+        }
+        self.order.clear();
+        self.order.reserve(len);
+        let [cx, cy, cz] = camera;
+        for (i, &[x, y, z]) in centers.iter().enumerate() {
+            let dx = cx - x;
+            let dy = cy - y;
+            let dz = cz - z;
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            // Squared distance is non-negative, so raw IEEE-754 u32 bits match
+            // numerical order (including +inf/+NaN). Bitwise inverting orders
+            // farthest first; packing the original index in the low 32 bits
+            // preserves mesh order on ties while sorting in-place without
+            // merge-sort scratch allocations.
+            self.order
+                .push((u64::from(!dist_sq.to_bits()) << 32) | (i as u64));
+        }
+        self.order.sort_unstable();
+        self.indices.reserve(len * 6);
+        for &packed in &self.order {
+            let v = (packed as u32) * 4;
+            self.indices
+                .extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 3, v]);
         }
         &self.indices
     }

@@ -38,6 +38,7 @@ pub(super) struct CloudSettings {
     pub(super) duration_scale: f32,
 }
 impl CloudSettings {
+    #[inline]
     fn lingering() -> Self {
         Self {
             wait_time: LINGERING_WAIT,
@@ -90,6 +91,7 @@ fn thrown_player_at<'a>(
     })
 }
 /// `ProjectileUtil.computeMargin`: how far the pick box is grown at `age`.
+#[inline]
 fn thrown_margin(age: u32) -> f64 {
     ((f64::from(age) - 2.0) / 20.0).clamp(0.0, 0.3)
 }
@@ -97,6 +99,7 @@ fn thrown_margin(age: u32) -> f64 {
 /// boxes of the thrower's vehicle tree (`owner.getRootVehicle().getSelfAndPassengers()`,
 /// here `ridden`) is within a block of the potion's (0.25 wide) grown by its
 /// motion; true too when there is no thrower (`ridden` empty).
+#[inline]
 fn thrown_left_owner(ridden: &[Aabb], position: Vec3, velocity: Vec3) -> bool {
     let h = 0.125;
     let reach = Aabb::new(
@@ -168,6 +171,7 @@ pub(super) struct PotionOwner {
 }
 impl PotionOwner {
     /// The owner as a damage source's causing entity.
+    #[inline]
     fn who(&self) -> Option<Who> {
         match self.attacker {
             Some(id) => Some(Who::Mob(id)),
@@ -176,6 +180,7 @@ impl PotionOwner {
     }
 }
 /// A mob's effect ids carry the `minecraft:` namespace; a mod's has its own.
+#[inline]
 pub(super) fn mob_effect_id(id: &str) -> Option<&'static str> {
     brewing::effect(id).map(|e| brewing::namespaced(e.id))
 }
@@ -191,8 +196,8 @@ pub(super) fn mob_can_be_affected(
     kind: &str,
     effect: &str,
 ) -> bool {
-    let effect = effect.trim_start_matches("minecraft:");
-    let kind = kind.trim_start_matches("minecraft:");
+    let effect = effect.strip_prefix("minecraft:").unwrap_or(effect);
+    let kind = kind.strip_prefix("minecraft:").unwrap_or(kind);
     let overridden = match kind {
         "wither" | "wither_skeleton" => effect == "wither",
         "spider" | "cave_spider" | "nautilus" | "zombie_nautilus" => effect == "poison",
@@ -202,10 +207,27 @@ pub(super) fn mob_can_be_affected(
     if overridden {
         return false;
     }
-    let in_tag = |tag: &str| {
-        tags.get(tag)
-            .is_some_and(|t| t.contains(&format!("minecraft:{kind}")))
+    if tags.is_empty() {
+        return true;
+    }
+    const PREFIX: &[u8] = b"minecraft:";
+    let mut buf = [0u8; 64];
+    let key_owned;
+    let key: &str = if PREFIX.len() + kind.len() <= buf.len() {
+        let n = PREFIX.len() + kind.len();
+        buf[..PREFIX.len()].copy_from_slice(PREFIX);
+        buf[PREFIX.len()..n].copy_from_slice(kind.as_bytes());
+        if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+            s
+        } else {
+            key_owned = format!("minecraft:{kind}");
+            &key_owned
+        }
+    } else {
+        key_owned = format!("minecraft:{kind}");
+        &key_owned
     };
+    let in_tag = |tag: &str| tags.get(tag).is_some_and(|t| t.contains(key));
     if in_tag("minecraft:immune_to_infested") {
         effect != "infested"
     } else if in_tag("minecraft:immune_to_oozing") {
@@ -245,7 +267,7 @@ fn splash_distance_sqr(at: Vec3, age: u32, bounds: Aabb) -> Option<f64> {
     if !potion.inflate(Vec3::new(4.0, 2.0, 4.0)).intersects(bounds) {
         return None;
     }
-    let margin = ((f64::from(age) - 2.0) / 20.0).clamp(0.0, 0.3);
+    let margin = thrown_margin(age);
     let d2 = potion.distance_squared_to_box(bounds.inflate(Vec3::new(margin, margin, margin)));
     (d2 < 16.0).then_some(d2)
 }
@@ -271,16 +293,18 @@ impl Game<'_> {
             let mut count = 2;
             if limit >= 1 {
                 let near = bounds.inflate(Vec3::new(2.0, 2.0, 2.0));
-                let nearby = self
-                    .mobs
-                    .iter()
-                    .filter(|m| {
-                        m.species() == horizon_client::mobs::Species::Slime
-                            && Some(m.id) != bearer
-                            && m.bounds().intersects(near)
-                    })
-                    .count()
-                    .min(limit as usize) as i32;
+                let mut nearby = 0i32;
+                for m in &self.mobs {
+                    if m.species() == horizon_client::mobs::Species::Slime
+                        && Some(m.id) != bearer
+                        && m.bounds().intersects(near)
+                    {
+                        nearby += 1;
+                        if nearby >= limit {
+                            break;
+                        }
+                    }
+                }
                 count = (limit - nearby).clamp(0, count);
             }
             for _ in 0..count {
@@ -320,7 +344,9 @@ impl Game<'_> {
     fn spawn_cobwebs_around(&mut self, pos: [i32; 3], mut random: Option<&mut LegacyRandom>) {
         let r = random.as_deref_mut().unwrap_or(&mut self.world.random);
         let wanted = 2 + r.next_int_bound(2).unwrap_or(0) as usize;
-        let mut chosen: Vec<[i32; 3]> = Vec::new();
+        let mut chosen = [[0i32; 3]; 3];
+        let mut chosen_len = 0usize;
+        let facts = self.res.facts();
         for _ in 0..15 {
             let r = random.as_deref_mut().unwrap_or(&mut self.world.random);
             let at = [
@@ -328,20 +354,20 @@ impl Game<'_> {
                 pos[1] - 1 + r.next_int_bound(3).unwrap_or(0),
                 pos[2] - 1 + r.next_int_bound(3).unwrap_or(0),
             ];
-            let facts = self.res.facts();
             let here = facts.get(self.world.block(at[0], at[1], at[2]));
             let below = facts.get(self.world.block(at[0], at[1] - 1, at[2]));
-            if !chosen.contains(&at)
+            if !chosen[..chosen_len].contains(&at)
                 && here.replaceable
                 && below.sturdy_full & (1 << Direction::Up as u8) != 0
             {
-                chosen.push(at);
-                if chosen.len() >= wanted {
+                chosen[chosen_len] = at;
+                chosen_len += 1;
+                if chosen_len >= wanted {
                     break;
                 }
             }
         }
-        for at in chosen {
+        for &at in &chosen[..chosen_len] {
             if self.set_state_named(at, "minecraft:cobweb", &[]).is_ok() {
                 self.level_event_at(3018, at, 0);
             }
@@ -463,6 +489,7 @@ impl PotionState {
             .map(|t| (thrown_kind(&t.stack), t.position, t.velocity))
             .collect()
     }
+    #[inline]
     pub(super) fn clear_thrown(&mut self) {
         self.thrown.clear();
     }
@@ -534,12 +561,14 @@ impl PotionState {
     pub(super) fn remove_remote_thrown(&mut self, id: u32) {
         self.thrown.retain(|t| t.id != id);
     }
+    #[inline]
     pub(super) fn has_thrown(&self, id: u32) -> bool {
         self.thrown.iter().any(|t| t.id == id)
     }
 }
 
 /// The entity type of a thrown potion or bottle.
+#[inline]
 fn thrown_kind(stack: &ItemStack) -> &'static str {
     match &*stack.item {
         "minecraft:lingering_potion" => "minecraft:lingering_potion",
@@ -604,12 +633,8 @@ impl Game<'_> {
                     -(self.pitch - 20.0).to_radians().sin(),
                     yaw.cos() * pitch.cos(),
                 ];
-                let l = dir
-                    .iter()
-                    .map(|c| f64::from(*c).powi(2))
-                    .sum::<f64>()
-                    .sqrt()
-                    .max(1e-9);
+                let (d0, d1, d2) = (f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2]));
+                let l = (d0 * d0 + d1 * d1 + d2 * d2).sqrt().max(1e-9);
                 // getMovementToShoot: normalize, add triangle(0, 0.0172275 * uncertainty), scale.
                 let r = &mut self.world.random;
                 let mut jitter = || r.triangle(0.0, 0.0172275);
@@ -875,13 +900,16 @@ impl Game<'_> {
                 let Some(i) = self.mobs.iter().position(|m| m.id == id && m.alive()) else {
                     return;
                 };
-                let inverted = self
-                    .res
-                    .stations()
-                    .enchantments
-                    .entity_tags
-                    .get("minecraft:inverted_healing_and_harm")
-                    .is_some_and(|t| t.contains(&self.mobs[i].kind.id));
+                let inverted = effects
+                    .iter()
+                    .any(|(e, ..)| matches!(*e, "instant_damage" | "instant_health"))
+                    && self
+                        .res
+                        .stations()
+                        .enchantments
+                        .entity_tags
+                        .get("minecraft:inverted_healing_and_harm")
+                        .is_some_and(|t| t.contains(&self.mobs[i].kind.id));
                 for (effect, duration, amp) in effects {
                     let tags = &self.res.stations().enchantments.entity_tags;
                     // A mod's `onEffectAdded` may have changed the mobs.
@@ -1156,15 +1184,16 @@ impl Game<'_> {
             let _ = p.set_health(0.0, true);
         }
         // EnchantmentHelper.getDamageProtection per damage type, recomputed on armor change.
-        let armor: Vec<Option<ItemStack>> = self.armor.to_vec();
-        if !self
+        let stale = !self
             .potions
             .protection_for
             .as_ref()
             .is_some_and(|(generation, cached)| {
-                *generation == self.damage_tag_generation && cached == &armor
-            })
-        {
+                *generation == self.damage_tag_generation
+                    && cached.as_slice() == &self.armor[..]
+            });
+        if stale {
+            let armor: Vec<Option<ItemStack>> = self.armor.to_vec();
             let mut table = Vec::new();
             let e = &self.stations().enchantments;
             let mut random = horizon_core::random::LegacyRandom::new(0);
@@ -1278,11 +1307,14 @@ impl Game<'_> {
             t.age += 1;
             // Projectile.tick: whether it has left its thrower's vehicle tree,
             // before it moves.
-            let owner = self.shooter_who(t.thrower, t.guest);
-            let (ridden, vehicle, boxes) = self.thrown_ridden(owner, &players);
-            if !t.left_owner {
+            let (ridden, vehicle) = if t.left_owner {
+                (Vec::new(), None)
+            } else {
+                let owner = self.shooter_who(t.thrower, t.guest);
+                let (ridden, vehicle, boxes) = self.thrown_ridden(owner, &players);
                 t.left_owner = thrown_left_owner(&boxes, t.position, t.velocity);
-            }
+                (ridden, vehicle)
+            };
             let skip: &[Who] = if t.left_owner { &[] } else { &ridden };
             t.previous = t.position;
             self.thrown_potion_motion(t);
@@ -1295,6 +1327,7 @@ impl Game<'_> {
             // of the world.
             let margin = thrown_margin(t.age);
             let steps = 4;
+            let facts = self.res.facts();
             let mut hit = None;
             let mut deflect_stop = false;
             for i in 1..=steps {
@@ -1318,7 +1351,7 @@ impl Game<'_> {
                 // A player (`canHitEntity`: not the thrower before it has left
                 // them), the box grown by the 0.3 pick margin.
                 let player = thrown_player_at(&players, skip, p, margin);
-                if self.res.facts().get(state).full_collision || mob.is_some() || player.is_some() {
+                if facts.get(state).full_collision || mob.is_some() || player.is_some() {
                     // Projectile.hitTargetOrDeflectSelf: a breeze's deflection
                     // (`Breeze.deflection`) turns the potion back at half
                     // speed instead of `onHit`, and it flies on.
@@ -1404,7 +1437,6 @@ impl Game<'_> {
             };
             let thrower = owner.is_some().then_some(Who::Player);
             self.projectile_event("minecraft:projectile_land", thrower, heard);
-            let item = stack.item.to_string();
             // A potion a dispenser threw has nobody to name.
             let owner = PotionOwner {
                 player: owner.is_some(),
@@ -1413,8 +1445,8 @@ impl Game<'_> {
                 guest,
             };
             self.splash(&stack, at, mob, block, age, &owner, motion);
-            if item != "minecraft:experience_bottle" {
-                self.native_potion_splash(&item, [at.x, at.y, at.z]);
+            if &*stack.item != "minecraft:experience_bottle" {
+                self.native_potion_splash(&*stack.item, [at.x, at.y, at.z]);
             }
         }
     }
@@ -1497,11 +1529,21 @@ impl Game<'_> {
         if self.breath_clouds.iter().all(|c| c.potion.is_none()) {
             return;
         }
-        let players: Vec<FightPlayer> = self
-            .fight_players()
-            .into_iter()
-            .filter(|p| p.alive)
-            .collect();
+        let need_players = self.breath_clouds.iter().any(|c| {
+            let Some(p) = c.potion.as_ref() else {
+                return false;
+            };
+            let next_age = c.age.wrapping_add(1);
+            next_age >= p.settings.wait_time && next_age % 5 == 0
+        });
+        let players: Vec<FightPlayer> = if need_players {
+            self.fight_players()
+                .into_iter()
+                .filter(|p| p.alive)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut clouds = std::mem::take(&mut self.breath_clouds);
         clouds.retain_mut(|c| c.potion.is_none() || self.tick_potion_cloud(c, &players));
         self.breath_clouds.append(&mut clouds);
@@ -1548,11 +1590,23 @@ impl Game<'_> {
             Vec3::new(c.at[0] - r, c.at[1], c.at[2] - r),
             Vec3::new(c.at[0] + r, c.at[1] + 0.5, c.at[2] + r),
         );
+        let r2 = f64::from(c.radius * c.radius);
+        let shrinking = potion.settings.radius_on_use <= 0.0;
         let mut inside = Vec::new();
-        for p in players.iter().filter(|p| p.bounds.intersects(area)) {
+        for p in players.iter().filter(|p| {
+            p.bounds.intersects(area)
+                && (!shrinking || {
+                    let (dx, dz) = (p.position.x - c.at[0], p.position.z - c.at[2]);
+                    dx * dx + dz * dz <= r2
+                })
+                && !potion
+                    .victims
+                    .iter()
+                    .any(|(v, _)| *v == Victim::Player(p.who))
+        }) {
             inside.push((Victim::Player(p.who), p.position.x, p.position.z));
         }
-        let effects = potion.effects.clone();
+        let effects = &potion.effects;
         let tags = &self.stations().enchantments.entity_tags;
         // Only mobs that at least one of the cloud's effects can affect are
         // taken (`allEffects.stream().anyMatch(entity::canBeAffected)`), so
@@ -1560,6 +1614,11 @@ impl Game<'_> {
         for m in self.mobs.iter().filter(|m| {
             m.alive()
                 && m.bounds().intersects(area)
+                && (!shrinking || {
+                    let (dx, dz) = (m.position.x - c.at[0], m.position.z - c.at[2]);
+                    dx * dx + dz * dz <= r2
+                })
+                && !potion.victims.iter().any(|(v, _)| *v == Victim::Mob(m.id))
                 && effects
                     .iter()
                     .any(|(id, ..)| mob_can_be_affected(tags, &m.kind.id, id))
@@ -1579,7 +1638,7 @@ impl Game<'_> {
             ));
             self.cloud_affect(
                 victim,
-                &effects,
+                effects,
                 (
                     &potion.hidden,
                     &potion.ambient,
@@ -1651,18 +1710,19 @@ impl Game<'_> {
         source: &Text,
         (owner, guest): (Option<Who>, Option<u32>),
     ) {
-        // `indirectMagic(cloud, owner)` names the cloud in the death message
-        // (it gives no kill credit).
-        let cloud_owner = PotionOwner {
-            name: Some(source.clone()),
-            ..Default::default()
-        };
         // MobEffectInstance.withScaledDuration: floor(duration * scale), at least 1; an infinite
         // effect stays infinite.
         let scaled = |duration| horizon_client::effects::scaled_duration(duration, duration_scale);
         match victim {
-            Victim::Player(who) => self.as_fight_player(who, |g| {
-                for (id, duration, amp) in effects {
+            Victim::Player(who) => {
+                // `indirectMagic(cloud, owner)` names the cloud in the death message
+                // (it gives no kill credit).
+                let cloud_owner = PotionOwner {
+                    name: Some(source.clone()),
+                    ..Default::default()
+                };
+                self.as_fight_player(who, |g| {
+                    for (id, duration, amp) in effects {
                     let Some(e) = brewing::effect(id) else {
                         continue;
                     };
@@ -1677,16 +1737,20 @@ impl Game<'_> {
                         g.add_player_effect(instance);
                     }
                 }
-            }),
+                });
+            }
             Victim::Mob(mob) => {
                 let Some(i) = self.mobs.iter().position(|m| m.id == mob) else {
                     return;
                 };
                 // Undead invert healing and harming.
                 let tags = &world_stations!(self).enchantments.entity_tags;
-                let inverted = tags
-                    .get("minecraft:inverted_healing_and_harm")
-                    .is_some_and(|t| t.contains(&self.mobs[i].kind.id));
+                let inverted = effects
+                    .iter()
+                    .any(|(id, ..)| matches!(*id, "instant_damage" | "instant_health"))
+                    && tags
+                        .get("minecraft:inverted_healing_and_harm")
+                        .is_some_and(|t| t.contains(&self.mobs[i].kind.id));
                 for (id, duration, amp) in effects {
                     let tags = &world_stations!(self).enchantments.entity_tags;
                     // A mod's `onEffectAdded` may have changed the mobs.
@@ -1954,19 +2018,20 @@ impl Game<'_> {
         let lingering = &*stack.item == "minecraft:lingering_potion";
         // AbstractThrownPotion.onHit: level event 2007 and sound 1054 for a
         // potion with instant effects, 2002 and 1053 otherwise.
-        let potion = stack.potion().and_then(brewing::potion);
+        let potion_id = stack.potion();
+        let potion = potion_id.and_then(brewing::potion);
         let instant = potion.is_some_and(|d| {
             d.effects
                 .iter()
                 .any(|(id, ..)| brewing::effect(id).is_some_and(|e| e.instant))
         });
-        let color = brewing::potion_color(stack.potion());
+        let color = brewing::potion_color(potion_id);
         self.level_event_at(if instant { 2007 } else { 2002 }, block, color as i32);
         self.level_event_at(if instant { 1054 } else { 1053 }, block, 0);
         // AbstractThrownPotion.affectEntitiesAround: a water potion (the only
         // #rehydrates_axolotls) refills the air of the axolotls in the
         // projectile's box inflated by 4, 2 and 4 (Axolotl.rehydrate, 1800).
-        if stack.potion() == Some("minecraft:water") {
+        if potion_id == Some("minecraft:water") {
             let (lo, hi) = (
                 [at.x - 0.125 - 4.0, at.y - 2.0, at.z - 0.125 - 4.0],
                 [at.x + 0.125 + 4.0, at.y + 0.25 + 2.0, at.z + 0.125 + 4.0],
@@ -2026,19 +2091,31 @@ impl Game<'_> {
             }
             return;
         }
+        if def.effects.is_empty() {
+            return;
+        }
         // Every player in range (`ThrownSplashPotion.applySplash` over
         // `LivingEntity`s, the players among them).
         self.for_each_player(|g| g.splash_on_player(def.effects, at, age, owner));
         // Mobs take the instant effects (undead invert healing and harming).
-        let undead = &self.stations().enchantments.entity_tags;
+        let inverted_tag = if def
+            .effects
+            .iter()
+            .any(|(id, ..)| matches!(*id, "instant_damage" | "instant_health"))
+        {
+            self.stations()
+                .enchantments
+                .entity_tags
+                .get("minecraft:inverted_healing_and_harm")
+        } else {
+            None
+        };
         let mut hits = Vec::new();
         for (i, m) in self.mobs.iter().enumerate() {
             if m.alive()
                 && let Some(d2) = splash_distance_sqr(at, age, m.bounds())
             {
-                let inverted = undead
-                    .get("minecraft:inverted_healing_and_harm")
-                    .is_some_and(|t| t.contains(&m.kind.id));
+                let inverted = inverted_tag.is_some_and(|t| t.contains(&m.kind.id));
                 hits.push((i, 1.0 - d2.sqrt() / 4.0, inverted));
             }
         }

@@ -8,7 +8,7 @@ use super::{
     processor::ProcessorList,
 };
 use horizon_core::{geometry::Direction, random::RandomSource};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 const CORRIDOR_FLAG: i32 = 8_388_608;
 const STAIRS_FLAG: i32 = 4_194_304;
@@ -28,6 +28,7 @@ struct Grid {
     outside: i32,
 }
 impl Grid {
+    #[inline]
     fn new(width: i32, height: i32, outside: i32) -> Self {
         Self {
             cells: vec![0; (width * height) as usize],
@@ -36,6 +37,7 @@ impl Grid {
             outside,
         }
     }
+    #[inline]
     fn set(&mut self, x: i32, y: i32, value: i32) {
         if x >= 0 && x < self.width && y >= 0 && y < self.height {
             self.cells[(x * self.height + y) as usize] = value;
@@ -48,6 +50,7 @@ impl Grid {
             }
         }
     }
+    #[inline]
     fn get(&self, x: i32, y: i32) -> i32 {
         if x >= 0 && x < self.width && y >= 0 && y < self.height {
             self.cells[(x * self.height + y) as usize]
@@ -55,11 +58,13 @@ impl Grid {
             self.outside
         }
     }
+    #[inline]
     fn set_if(&mut self, x: i32, y: i32, if_value: i32, value: i32) {
         if self.get(x, y) == if_value {
             self.set(x, y, value);
         }
     }
+    #[inline]
     fn edges_to(&self, x: i32, y: i32, value: i32) -> bool {
         self.get(x - 1, y) == value
             || self.get(x + 1, y) == value
@@ -67,20 +72,23 @@ impl Grid {
             || self.get(x, y - 1) == value
     }
 }
+#[inline]
 fn is_house(grid: &Grid, x: i32, y: i32) -> bool {
     matches!(grid.get(x, y), 1..=4)
 }
+#[inline]
 fn step(d: Direction) -> (i32, i32) {
     let n = d.normal();
     (n[0], n[2])
 }
+#[inline]
 fn from_2d(value: i32) -> Direction {
-    [
-        Direction::South,
-        Direction::West,
-        Direction::North,
-        Direction::East,
-    ][value as usize & 3]
+    match value & 3 {
+        0 => Direction::South,
+        1 => Direction::West,
+        2 => Direction::North,
+        _ => Direction::East,
+    }
 }
 fn shuffle<T>(list: &mut [T], random: &mut impl RandomSource) {
     for i in (2..=list.len()).rev() {
@@ -180,18 +188,20 @@ impl MansionGrid {
                 }
             }
         }
-        let corridors: Vec<Direction> = HORIZONTAL
-            .into_iter()
-            .filter(|&d| {
-                let (dx, dz) = step(d);
-                self.third.get(ex + dx, ey + dz) == 0
-            })
-            .collect();
-        if corridors.is_empty() {
+        let mut corridors = [Direction::North; 4];
+        let mut corridor_count = 0usize;
+        for d in HORIZONTAL {
+            let (dx, dz) = step(d);
+            if self.third.get(ex + dx, ey + dz) == 0 {
+                corridors[corridor_count] = d;
+                corridor_count += 1;
+            }
+        }
+        if corridor_count == 0 {
             self.third.fill(0, 0, w, h, 5);
             self.rooms[1].set(rx, ry, data);
         } else {
-            let d = corridors[r.next_int_bound(corridors.len() as i32).unwrap_or(0) as usize];
+            let d = corridors[r.next_int_bound(corridor_count as i32).unwrap_or(0) as usize];
             let (dx, dz) = step(d);
             corridor(&mut self.third, r, ex + dx, ey + dz, d, 4);
             while clean_edges(&mut self.third) {}
@@ -338,7 +348,7 @@ fn identify_rooms(from: &Grid, rooms: &mut Grid, r: &mut impl RandomSource) {
 }
 
 struct Piece {
-    name: String,
+    name: Cow<'static, str>,
     position: [i32; 3],
     rotation: Rotation,
     mirror: Mirror,
@@ -348,36 +358,43 @@ struct Placement {
     rotation: Rotation,
     wall: &'static str,
 }
+#[inline]
 fn up(p: [i32; 3], n: i32) -> [i32; 3] {
     [p[0], p[1] + n, p[2]]
 }
+#[inline]
 fn rel(p: [i32; 3], rotation: Rotation, d: Direction, n: i32) -> [i32; 3] {
     offset(p, rotation.rotate_direction(d), n)
 }
 /// One floor's room-template choices (First/Second/ThirdFloorRoomCollection).
-fn room_name(floor: usize, kind: &str, r: &mut impl RandomSource, stairs: bool) -> String {
+fn room_name(
+    floor: usize,
+    kind: &str,
+    r: &mut impl RandomSource,
+    stairs: bool,
+) -> Cow<'static, str> {
     let mut n = |b: i32| r.next_int_bound(b).unwrap_or(0) + 1;
     if floor == 0 {
         match kind {
-            "1x1" => format!("1x1_a{}", n(5)),
-            "1x1s" => format!("1x1_as{}", n(4)),
-            "side" => format!("1x2_a{}", n(9)),
-            "front" => format!("1x2_b{}", n(5)),
-            "1x2s" => format!("1x2_s{}", n(2)),
-            "2x2" => format!("2x2_a{}", n(4)),
-            _ => "2x2_s1".into(),
+            "1x1" => Cow::Owned(format!("1x1_a{}", n(5))),
+            "1x1s" => Cow::Owned(format!("1x1_as{}", n(4))),
+            "side" => Cow::Owned(format!("1x2_a{}", n(9))),
+            "front" => Cow::Owned(format!("1x2_b{}", n(5))),
+            "1x2s" => Cow::Owned(format!("1x2_s{}", n(2))),
+            "2x2" => Cow::Owned(format!("2x2_a{}", n(4))),
+            _ => Cow::Borrowed("2x2_s1"),
         }
     } else {
         match kind {
-            "1x1" => format!("1x1_b{}", n(5)),
-            "1x1s" => format!("1x1_as{}", n(4)),
-            "side" if stairs => "1x2_c_stairs".into(),
-            "side" => format!("1x2_c{}", n(4)),
-            "front" if stairs => "1x2_d_stairs".into(),
-            "front" => format!("1x2_d{}", n(5)),
-            "1x2s" => format!("1x2_se{}", n(1)),
-            "2x2" => format!("2x2_b{}", n(5)),
-            _ => "2x2_s1".into(),
+            "1x1" => Cow::Owned(format!("1x1_b{}", n(5))),
+            "1x1s" => Cow::Owned(format!("1x1_as{}", n(4))),
+            "side" if stairs => Cow::Borrowed("1x2_c_stairs"),
+            "side" => Cow::Owned(format!("1x2_c{}", n(4))),
+            "front" if stairs => Cow::Borrowed("1x2_d_stairs"),
+            "front" => Cow::Owned(format!("1x2_d{}", n(5))),
+            "1x2s" => Cow::Owned(format!("1x2_se{}", n(1))),
+            "2x2" => Cow::Owned(format!("2x2_b{}", n(5))),
+            _ => Cow::Borrowed("2x2_s1"),
         }
     }
 }
@@ -388,9 +405,10 @@ struct Placer<'a, R: RandomSource> {
     start_y: i32,
 }
 impl<R: RandomSource> Placer<'_, R> {
+    #[inline]
     fn add(
         &mut self,
-        name: impl Into<String>,
+        name: impl Into<Cow<'static, str>>,
         position: [i32; 3],
         rotation: Rotation,
         mirror: Mirror,
@@ -525,18 +543,20 @@ impl<R: RandomSource> Placer<'_, R> {
                     let kind = data & TYPE_MASK;
                     let id = data & ID_MASK;
                     third_start = third_start && data & CORRIDOR_FLAG == CORRIDOR_FLAG;
-                    let mut doors = Vec::new();
+                    let mut doors = [Direction::North; 4];
+                    let mut door_count = 0usize;
                     if data & DOOR_FLAG == DOOR_FLAG {
                         for d in HORIZONTAL {
                             let (dx, dz) = step(d);
                             if grid.get(x + dx, y + dz) == 1 {
-                                doors.push(d);
+                                doors[door_count] = d;
+                                door_count += 1;
                             }
                         }
                     }
-                    let door_dir = if !doors.is_empty() {
+                    let door_dir = if door_count > 0 {
                         Some(
-                            doors[self.random.next_int_bound(doors.len() as i32).unwrap_or(0)
+                            doors[self.random.next_int_bound(door_count as i32).unwrap_or(0)
                                 as usize],
                         )
                     } else if data & ORIGIN_FLAG == ORIGIN_FLAG {

@@ -16,12 +16,14 @@ use crate::spear::{Kinetic, REACH, hits_in_reach};
 use horizon_core::geometry::{Aabb, Vec3, trig::Mth};
 
 /// The kinetic weapon in the main hand (`getMainHandItem().get(KINETIC_WEAPON)`).
+#[inline]
 pub fn main_hand_kinetic(m: &Mob) -> Option<Kinetic> {
     m.extra.main_hand.as_deref().and_then(Kinetic::of)
 }
 
 /// `LivingEntity.isUsingItem`. A piglin admiring what it holds in its off
 /// hand counts `using_item` down as well; vanilla keeps that in a memory.
+#[inline]
 pub fn is_using_item(m: &Mob) -> bool {
     m.extra.using_item > 0 && !(m.species() == Species::Piglin && m.extra.off_hand.is_some())
 }
@@ -102,6 +104,7 @@ fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
 }
 
 /// `Entity.getHeadLookAngle`: `calculateViewVector(xRot, yHeadRot)`.
+#[inline]
 fn head_look_angle(m: &Mob) -> Vec3 {
     let to_rad = std::f32::consts::PI / 180.0;
     let x = m.head_pitch * to_rad;
@@ -116,6 +119,7 @@ fn head_look_angle(m: &Mob) -> Vec3 {
 
 /// `KineticWeapon.getMotion`: the known speed per second of the attacker, or
 /// of the mount it rides.
+#[inline]
 fn motion(m: &Mob, w: &MobWorld, known_speed: Vec3) -> Vec3 {
     m.extra
         .mount
@@ -293,12 +297,12 @@ fn cause_extra_knockback(
     if power <= 0.0 {
         return;
     }
-    let to_rad = std::f32::consts::PI / 180.0;
+    let yaw = m.yaw * (std::f32::consts::PI / 180.0);
     events.push(MobEvent::Knockback {
         target,
         power: f64::from(power),
-        x: f64::from((m.yaw * to_rad).msin()),
-        z: f64::from(-(m.yaw * to_rad).mcos()),
+        x: f64::from(yaw.msin()),
+        z: f64::from(-yaw.mcos()),
         source,
     });
     m.velocity = Vec3::new(m.velocity.x * 0.6, m.velocity.y, m.velocity.z * 0.6);
@@ -306,6 +310,7 @@ fn cause_extra_knockback(
 
 /// `Mob.chargeSpeedModifier` of the mount: a zombie horse runs 1.4 times as
 /// fast with a charging rider, a camel husk 4 times.
+#[inline]
 fn charge_speed_modifier(m: &Mob, w: &MobWorld) -> f32 {
     match m.extra.mount.and_then(|id| w.seen(id)).map(|s| s.species) {
         Some(Species::ZombieHorse) => 1.4,
@@ -315,12 +320,14 @@ fn charge_speed_modifier(m: &Mob, w: &MobWorld) -> f32 {
 }
 
 /// `Entity.isPassenger` as the 2 blocks it adds to the charge distances.
+#[inline]
 fn passenger_distance(m: &Mob) -> i32 {
     if m.extra.mount.is_some() { 2 } else { 0 }
 }
 
 /// `ableToAttack` of `SpearUseGoal` and the spear behaviours: a target and a
 /// kinetic weapon in the main hand.
+#[inline]
 fn able_to_attack(m: &Mob, w: &MobWorld) -> bool {
     m.target_info(w).is_some() && main_hand_kinetic(m).is_some()
 }
@@ -335,6 +342,7 @@ struct SpearUseState {
 }
 impl SpearUseState {
     /// `SpearUseState.<init>`: not engaged and not fleeing yet.
+    #[inline]
     fn new() -> Self {
         Self {
             engage_time: -1,
@@ -344,10 +352,12 @@ impl SpearUseState {
         }
     }
     /// `SpearUseState.notEngagedYet`.
+    #[inline]
     fn not_engaged_yet(&self) -> bool {
         self.engage_time < 0
     }
     /// `SpearUseState.startEngagement`: the spear stays down for `spear_down_time` goal ticks.
+    #[inline]
     fn start_engagement(&mut self, spear_down_time: i32) {
         self.engage_time = spear_down_time;
     }
@@ -489,7 +499,7 @@ impl Goal for SpearUse {
     }
     /// `SpearUseGoal.canUse`: able to attack and not using an item.
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        able_to_attack(m, cx.w) && !is_using_item(m)
+        !is_using_item(m) && able_to_attack(m, cx.w)
     }
     /// `SpearUseGoal.canContinueToUse`.
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
@@ -549,7 +559,7 @@ fn look_at_target(m: &mut Mob, eye: [f64; 3]) {
 /// `SpearApproach.checkExtraStartConditions`: able to attack and not using an
 /// item. The behaviour also needs `SPEAR_STATUS` to be absent.
 fn approach_check_extra_start_conditions(m: &Mob, w: &MobWorld) -> bool {
-    able_to_attack(m, w) && !is_using_item(m)
+    !is_using_item(m) && able_to_attack(m, w)
 }
 
 /// `SpearApproach.start`: aggressive, and the status is APPROACH.
@@ -561,11 +571,13 @@ fn approach_start(m: &mut Mob) {
 /// `SpearApproach.canStillUse`: able to attack and still farther from the
 /// target than the approach distance (`farEnough`).
 fn approach_can_still_use(m: &Mob, w: &MobWorld) -> bool {
+    if main_hand_kinetic(m).is_none() {
+        return false;
+    }
     let Some(t) = m.target_info(w) else {
         return false;
     };
-    able_to_attack(m, w)
-        && m.distance_sqr(t.position) > f64::from(PiglinSpear::APPROACH_DISTANCE_SQ)
+    m.distance_sqr(t.position) > f64::from(PiglinSpear::APPROACH_DISTANCE_SQ)
 }
 
 /// `SpearApproach.tick`: look at the target and walk up to it.
@@ -669,10 +681,10 @@ fn attack_stop(m: &mut Mob) {
 /// item, the status RETREAT and a spot 9 to 11 blocks from the target to back
 /// off to (2 more on a mount), which becomes `SPEAR_FLEEING_POSITION`.
 fn retreat_check_extra_start_conditions(m: &mut Mob, cx: &mut Cx) -> bool {
-    if !able_to_attack(m, cx.w) || is_using_item(m) {
-        return false;
-    }
-    if m.extra.piglin.spear.status.unwrap_or(SpearStatus::Approach) != SpearStatus::Retreat {
+    if m.extra.piglin.spear.status.unwrap_or(SpearStatus::Approach) != SpearStatus::Retreat
+        || is_using_item(m)
+        || main_hand_kinetic(m).is_none()
+    {
         return false;
     }
     let Some(t) = m.target_info(cx.w) else {
@@ -767,6 +779,7 @@ impl PiglinSpear {
     }
 
     /// Whether the piglin is fighting (it has a target) with a kinetic weapon.
+    #[inline]
     fn fighting_with_spear(m: &Mob) -> bool {
         m.ai.target.is_some() && main_hand_kinetic(m).is_some()
     }

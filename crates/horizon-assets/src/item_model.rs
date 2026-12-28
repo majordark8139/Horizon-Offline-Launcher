@@ -181,6 +181,7 @@ impl DisplayContext {
         Self::Fixed,
         Self::OnShelf,
     ];
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -195,10 +196,24 @@ impl DisplayContext {
             Self::OnShelf => "on_shelf",
         }
     }
+    #[inline]
     pub fn by_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|c| c.name() == name)
+        match name {
+            "none" => Some(Self::None),
+            "thirdperson_lefthand" => Some(Self::ThirdPersonLeftHand),
+            "thirdperson_righthand" => Some(Self::ThirdPersonRightHand),
+            "firstperson_lefthand" => Some(Self::FirstPersonLeftHand),
+            "firstperson_righthand" => Some(Self::FirstPersonRightHand),
+            "head" => Some(Self::Head),
+            "gui" => Some(Self::Gui),
+            "ground" => Some(Self::Ground),
+            "fixed" => Some(Self::Fixed),
+            "on_shelf" => Some(Self::OnShelf),
+            _ => None,
+        }
     }
     /// `ItemDisplayContext.leftHand`.
+    #[inline]
     pub fn left_hand(self) -> bool {
         matches!(self, Self::ThirdPersonLeftHand | Self::FirstPersonLeftHand)
     }
@@ -262,7 +277,7 @@ pub fn identifier(name: &str) -> Result<String> {
         Some((n, p)) => (if n.is_empty() { "minecraft" } else { n }, p),
         None => ("minecraft", name),
     };
-    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c);
+    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-');
     if path.contains(':')
         || !namespace.bytes().all(valid)
         || !path.bytes().all(|c| valid(c) || c == b'/')
@@ -276,7 +291,7 @@ fn ident(v: &Value) -> Result<String> {
 }
 fn component_type(v: &Value) -> Result<String> {
     let id = ident(v)?;
-    if DATA_COMPONENT_TYPES.contains(&id.as_str()) {
+    if DATA_COMPONENT_TYPES.binary_search(&id.as_str()).is_ok() {
         Ok(id)
     } else {
         Err(err("unknown data component type"))
@@ -1105,6 +1120,14 @@ impl ItemModels {
         out
     }
     /// `ItemModelResolver.appendItemLayers`.
+    #[inline]
+    fn definition_for(&self, model_id: &str) -> Option<&ClientItem> {
+        if is_normalized_ident(model_id) {
+            return self.definitions.get(model_id);
+        }
+        let id = identifier(model_id).unwrap_or_else(|_| model_id.to_owned());
+        self.definitions.get(&id)
+    }
     pub fn append_layers(
         &self,
         out: &mut ResolvedItem,
@@ -1116,8 +1139,7 @@ impl ItemModels {
         let Some(Value::String(model_id)) = components.get("minecraft:item_model") else {
             return;
         };
-        let id = identifier(model_id).unwrap_or_else(|_| model_id.clone());
-        let definition = self.definitions.get(&id);
+        let definition = self.definition_for(model_id);
         out.oversized_in_gui = definition.is_some_and(|d| d.oversized_in_gui);
         let mut state = Resolve {
             models: self,
@@ -1141,9 +1163,11 @@ impl ItemModels {
     }
     fn properties(&self, stack: &StackView) -> (bool, bool, f32) {
         match self.components(stack).get("minecraft:item_model") {
-            Some(Value::String(id)) => identifier(id)
-                .ok()
-                .and_then(|id| self.definitions.get(&id))
+            Some(Value::String(id)) => (if is_normalized_ident(id) {
+                self.definitions.get(id)
+            } else {
+                identifier(id).ok().and_then(|id| self.definitions.get(&id))
+            })
                 .map_or(ClientItem::DEFAULT_PROPERTIES, |d| {
                     (
                         d.hand_animation_on_swap,
@@ -1164,14 +1188,30 @@ struct Resolve<'a> {
     env: &'a dyn ItemEnv,
 }
 
+#[inline]
+fn is_normalized_ident(name: &str) -> bool {
+    let Some((ns, path)) = name.split_once(':') else {
+        return false;
+    };
+    if ns.is_empty() || path.contains(':') {
+        return false;
+    }
+    let valid =
+        |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-');
+    ns.bytes().all(valid) && path.bytes().all(|c| valid(c) || c == b'/')
+}
+
+#[inline]
 fn compose(parent: &Mat4, own: &Option<Mat4>) -> Mat4 {
     own.as_ref().map_or(*parent, |t| parent.mul(t))
 }
 
 impl Resolve<'_> {
+    #[inline]
     fn component(&self, key: &str) -> Option<&Value> {
         self.components.get(key)
     }
+    #[inline]
     fn has_foil(&self) -> bool {
         if let Some(v) = self.component("minecraft:enchantment_glint_override") {
             return v.as_bool().unwrap_or(false);
@@ -1183,16 +1223,19 @@ impl Resolve<'_> {
             || (self.stack.item == "minecraft:compass"
                 && self.component("minecraft:lodestone_tracker").is_some())
     }
+    #[inline]
     fn damageable(&self) -> bool {
         self.component("minecraft:max_damage").is_some()
             && self.component("minecraft:unbreakable").is_none()
             && self.component("minecraft:damage").is_some()
     }
+    #[inline]
     fn max_damage(&self) -> i32 {
         self.component("minecraft:max_damage")
             .and_then(|v| int(v).ok())
             .unwrap_or(0)
     }
+    #[inline]
     fn damage_value(&self) -> i32 {
         let d = self
             .component("minecraft:damage")
@@ -1201,6 +1244,7 @@ impl Resolve<'_> {
         // `Mth.clamp(int, 0, max)`
         if d < 0 { 0 } else { d.min(self.max_damage()) }
     }
+    #[inline]
     fn max_stack_size(&self) -> i32 {
         self.component("minecraft:max_stack_size")
             .and_then(|v| int(v).ok())
@@ -1332,6 +1376,7 @@ impl Resolve<'_> {
             }
         }
     }
+    #[inline]
     fn item_in_compass_tag(&self) -> bool {
         // `ItemTags.COMPASSES`: the compass and the recovery compass.
         matches!(

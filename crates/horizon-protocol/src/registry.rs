@@ -7,7 +7,7 @@ use crate::{
     Error, Result,
     packets::configuration::{RegistryData, UpdateTags},
 };
-use horizon_world::nbt::{JavaString, Tag};
+use horizon_world::nbt::Tag;
 use std::{collections::HashMap, path::Path};
 
 /// One registry: names by network id and the reverse lookup.
@@ -25,12 +25,14 @@ impl Ids {
             .collect();
         Self { names, ids }
     }
+    #[inline]
     pub fn name(&self, id: i32) -> Option<&str> {
         usize::try_from(id)
             .ok()
             .and_then(|i| self.names.get(i))
             .map(String::as_str)
     }
+    #[inline]
     pub fn id(&self, name: &str) -> Option<i32> {
         self.ids.get(name).copied()
     }
@@ -94,6 +96,7 @@ impl Builtin {
         }
         Ok(Self { registries })
     }
+    #[inline]
     pub fn get(&self, registry: &str) -> Option<&Ids> {
         self.registries.get(registry)
     }
@@ -137,6 +140,7 @@ impl Dynamic {
         let entries = packet.entries.into_iter().map(|e| (e.id, e.data)).collect();
         self.registries.insert(packet.registry, entries);
     }
+    #[inline]
     pub fn name(&self, registry: &str, id: i32) -> Option<&str> {
         let i = usize::try_from(id).ok()?;
         self.registries
@@ -150,13 +154,16 @@ impl Dynamic {
         let list = self.registries.get(registry)?;
         list.iter().position(|(n, _)| n == name).map(|i| i as i32)
     }
+    #[inline]
     pub fn data(&self, registry: &str, id: i32) -> Option<&Tag> {
         let i = usize::try_from(id).ok()?;
         self.registries.get(registry)?.get(i)?.1.as_ref()
     }
+    #[inline]
     pub fn len(&self, registry: &str) -> usize {
         self.registries.get(registry).map_or(0, Vec::len)
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.registries.is_empty()
     }
@@ -167,8 +174,10 @@ impl Dynamic {
             .name("minecraft:dimension_type", id)
             .unwrap_or("minecraft:overworld");
         let mut d = DimensionType::vanilla(name);
-        if let Some(Tag::Compound(map)) = self.data("minecraft:dimension_type", id) {
-            let int = |k: &str| match map.get(&JavaString::from(k)) {
+        if let Some(dim_tag) = self.data("minecraft:dimension_type", id)
+            && matches!(dim_tag, Tag::Compound(_))
+        {
+            let int = |k: &str| match dim_tag.get(k) {
                 Some(Tag::Int(v)) => Some(*v),
                 _ => None,
             };
@@ -188,15 +197,15 @@ impl Dynamic {
                 d.min_y = vanilla.min_y;
                 d.height = vanilla.height;
             }
-            if let Some(Tag::Byte(v)) = map.get(&JavaString::from("has_skylight")) {
+            if let Some(Tag::Byte(v)) = dim_tag.get("has_skylight") {
                 d.has_skylight = *v != 0;
             }
-            if let Some(Tag::Byte(v)) = map.get(&JavaString::from("has_ceiling")) {
+            if let Some(Tag::Byte(v)) = dim_tag.get("has_ceiling") {
                 d.has_ceiling = *v != 0;
             }
             // Any number, as vanilla's codec reads it (Horizon's own server sends a
             // world pack's JSON numbers as doubles).
-            d.ambient_light = match map.get(&JavaString::from("ambient_light")) {
+            d.ambient_light = match dim_tag.get("ambient_light") {
                 Some(Tag::Float(v)) => f32::from_bits(*v),
                 Some(Tag::Double(v)) => f64::from_bits(*v) as f32,
                 Some(Tag::Int(v)) => *v as f32,
@@ -205,9 +214,9 @@ impl Dynamic {
             };
             // DimensionType.defaultClock: the world clock this level's day
             // time follows (absent in the Nether).
-            d.default_clock = match map.get(&JavaString::from("default_clock")) {
+            d.default_clock = match dim_tag.get("default_clock") {
                 Some(Tag::String(s)) => Some(s.to_string_lossy()),
-                Some(Tag::Compound(c)) => match c.get(&JavaString::from("id")) {
+                Some(c @ Tag::Compound(_)) => match c.get("id") {
                     Some(Tag::String(s)) => Some(s.to_string_lossy()),
                     _ => d.default_clock,
                 },
@@ -236,6 +245,7 @@ pub struct DimensionType {
 impl DimensionType {
     /// `DimensionType.MIN_Y`, `MAX_Y` and `MIN_HEIGHT`: a type's `min_y` and
     /// `height` are multiples of 16, at least 16 high, inside -2032..=2031.
+    #[inline]
     pub fn valid_shape(min_y: i32, height: i32) -> bool {
         min_y % 16 == 0
             && height % 16 == 0
@@ -267,12 +277,14 @@ impl DimensionType {
             default_clock: default_clock.map(str::to_owned),
         }
     }
+    #[inline]
     pub fn sections(&self) -> usize {
         (self.height / 16) as usize
     }
 }
 
 /// Mth.ceillog2(n): bits for a global palette over `n` values.
+#[inline]
 pub fn ceil_log2(n: usize) -> u8 {
     if n <= 1 {
         0

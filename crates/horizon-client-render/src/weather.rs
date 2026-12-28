@@ -34,6 +34,7 @@ pub struct ColumnVertex {
 }
 
 /// The random seed of a column (`extractRenderState`).
+#[inline]
 pub fn column_seed(x: i32, z: i32) -> i32 {
     (x.wrapping_mul(x)
         .wrapping_mul(3121)
@@ -44,6 +45,7 @@ pub fn column_seed(x: i32, z: i32) -> i32 {
 }
 
 /// The column's random source, seeded as `random.setSeed(seed)`.
+#[inline]
 pub fn column_random(x: i32, z: i32) -> LegacyRandom {
     LegacyRandom::new(i64::from(column_seed(x, z)))
 }
@@ -59,21 +61,24 @@ pub struct Parameters {
 }
 impl Parameters {
     pub fn new(x: i32, z: i32) -> Self {
-        let rain_speed = 3.0 + column_random(x, z).next_float();
-        let mut random = column_random(x, z);
+        let hx = x
+            .wrapping_mul(x)
+            .wrapping_mul(3121)
+            .wrapping_add(x.wrapping_mul(45_238_971));
+        let hz = z
+            .wrapping_mul(z)
+            .wrapping_mul(418_711)
+            .wrapping_add(z.wrapping_mul(13761));
+        let seed = i64::from(hx ^ hz);
+        let rain_speed = 3.0 + LegacyRandom::new(seed).next_float();
+        let mut random = LegacyRandom::new(seed);
         let u = random.next_double();
         let du = random.next_gaussian() as f32;
         let v = random.next_double();
         let dv = random.next_gaussian() as f32;
         Self {
             rain_speed,
-            rain_tick_offset: (x
-                .wrapping_mul(x)
-                .wrapping_mul(3121)
-                .wrapping_add(x.wrapping_mul(45_238_971))
-                .wrapping_add(z.wrapping_mul(z).wrapping_mul(418_711))
-                .wrapping_add(z.wrapping_mul(13761))
-                & 255) as f32,
+            rain_tick_offset: (hx.wrapping_add(hz) & 255) as f32,
             snow_base: [u, v],
             snow_drift: [du, dv],
         }
@@ -136,6 +141,7 @@ impl Default for ParameterCache {
     }
 }
 impl ParameterCache {
+    #[inline]
     pub fn get(&mut self, x: i32, z: i32) -> Parameters {
         let index = ((z as u32 & 31) * 32 + (x as u32 & 31)) as usize;
         let entry = &mut self.entries[index];
@@ -173,6 +179,7 @@ pub struct Time {
     pub values: [f32; 4],
 }
 impl Time {
+    #[inline]
     pub fn new(ticks: i64, partial: f32) -> Self {
         Self {
             values: [(ticks & 131_071) as f32, (ticks & 511) as f32, partial, 0.0],
@@ -182,6 +189,7 @@ impl Time {
 
 /// Emit a single quad, retaining column_quad's position, fade, UV rounding and
 /// light semantics. The zero phase leaves the shader to animate both UV axes.
+#[inline]
 pub fn vertices(
     column: &Column,
     parameters: Parameters,
@@ -284,6 +292,7 @@ pub fn snow_column(
 
 /// The constructor's 32x32 table of horizontal column half-widths, indexed
 /// relative to the camera block. The camera's own column divides 0 by 0.
+#[inline]
 fn column_size(index: usize) -> (f32, f32) {
     static SIZES: std::sync::LazyLock<[(f32, f32); 32 * 32]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|index| {
@@ -297,6 +306,7 @@ fn column_size(index: usize) -> (f32, f32) {
 }
 
 /// `prepareInstances` for one column: rain uses `max_alpha` 1, snow 0.8.
+#[inline]
 pub fn column_quad(
     column: &Column,
     camera: [f64; 3],
@@ -346,7 +356,11 @@ pub fn tile(quad: &[ColumnVertex; 4], mut emit: impl FnMut([[f32; 3]; 4], [[f32;
     let (top_left, top_right) = (quad[0].pos, quad[1].pos);
     let (bottom_right, bottom_left) = (quad[2].pos, quad[3].pos);
     let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
-        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
     };
     // Position at fraction s across (u) and t down (v) the quad.
     let at = |s: f32, t: f32| {
@@ -359,13 +373,15 @@ pub fn tile(quad: &[ColumnVertex; 4], mut emit: impl FnMut([[f32; 3]; 4], [[f32;
     if !(u1 > u0 && v1 > v0) {
         return;
     }
+    let du = u1 - u0;
+    let dv = v1 - v0;
     for (va, vb) in pieces(v0, v1) {
         let repeat_v = va.floor();
-        let (ta, tb) = ((va - v0) / (v1 - v0), (vb - v0) / (v1 - v0));
+        let (ta, tb) = ((va - v0) / dv, (vb - v0) / dv);
         let (la, lb) = (va - repeat_v, vb - repeat_v);
         for (ua, ub) in pieces(u0, u1) {
             let repeat_u = ua.floor();
-            let (sa, sb) = ((ua - u0) / (u1 - u0), (ub - u0) / (u1 - u0));
+            let (sa, sb) = ((ua - u0) / du, (ub - u0) / du);
             let (ka, kb) = (ua - repeat_u, ub - repeat_u);
             emit(
                 [at(sa, ta), at(sb, ta), at(sb, tb), at(sa, tb)],

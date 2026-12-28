@@ -260,10 +260,12 @@ impl LootStack {
             components: Vec::new(),
         }
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.count <= 0 || self.item == "minecraft:air"
     }
     /// `ItemStack.getCount`: 0 for an empty stack.
+    #[inline]
     pub fn get_count(&self) -> i32 {
         if self.is_empty() { 0 } else { self.count }
     }
@@ -291,9 +293,11 @@ struct Enchantment {
     effects: Value,
 }
 impl Enchantment {
+    #[inline]
     fn min_cost(&self, level: i32) -> i32 {
         self.min_cost.0 + self.min_cost.1 * (level - 1)
     }
+    #[inline]
     fn max_cost(&self, level: i32) -> i32 {
         self.max_cost.0 + self.max_cost.1 * (level - 1)
     }
@@ -307,8 +311,8 @@ pub struct LootData {
     items: HashMap<String, ItemFacts>,
     /// Enchantments in registry (identifier) order.
     enchantments: Vec<Enchantment>,
-    /// Raw tag files by (registry, tag id).
-    tags: HashMap<(String, String), Vec<Value>>,
+    /// Raw tag files by registry, then tag id.
+    tags: HashMap<String, HashMap<String, Vec<Value>>>,
     /// Smelting recipes in recipe id order: (ingredient, result, result count).
     smelting: Vec<(Value, String, i32)>,
 }
@@ -350,6 +354,7 @@ impl LootEntity {
             ..Self::default()
         }
     }
+    #[inline]
     pub fn item(&self, slot: &str) -> Option<&LootStack> {
         self.equipment
             .iter()
@@ -382,6 +387,7 @@ pub const EQUIPMENT_SLOTS: [&str; 8] = [
     "mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle",
 ];
 /// `EquipmentSlotGroup.test`.
+#[inline]
 fn slot_in_group(slot: &str, group: &str) -> bool {
     match group {
         "any" => true,
@@ -395,6 +401,7 @@ fn slot_in_group(slot: &str, group: &str) -> bool {
 /// (`Item.CODEC`): `"result": {"id": "mod:item"}` and `"result": "mod:item"` are the same item.
 /// None for a stack without an `id` and for anything else, such as the `item` key of older
 /// versions.
+#[inline]
 pub fn recipe_result_id(result: &Value) -> Option<&str> {
     match result {
         Value::String(id) => Some(id),
@@ -437,6 +444,7 @@ pub fn level_value(v: &Value, level: i32) -> f32 {
     }
 }
 /// `MinMaxBounds.Ints.matches` (a number or `{min, max}`).
+#[inline]
 fn int_bounds(v: &Value, value: i32) -> bool {
     match v {
         Value::Null => true,
@@ -455,6 +463,7 @@ fn int_bounds(v: &Value, value: i32) -> bool {
 
 /// A JSON number read by an int codec (`Number.intValue`): `3.0`, which
 /// 1.21.1 mods write for rolls and counts, is 3.
+#[inline]
 fn int_value(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
 }
@@ -482,15 +491,19 @@ fn overlay_map(overlay: &PackOverlay, kind: &str, out: &mut HashMap<String, Valu
 pub struct LootTables(HashMap<String, LazyJson>);
 impl LootTables {
     /// The table `id`.
+    #[inline]
     pub fn get(&self, id: &str) -> Option<&Value> {
         self.0.get(id).map(LazyJson::get)
     }
+    #[inline]
     pub fn contains_key(&self, id: &str) -> bool {
         self.0.contains_key(id)
     }
+    #[inline]
     pub fn len(&self) -> usize {
         self.0.len()
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -718,7 +731,7 @@ impl LootData {
                 }
             })
             .collect();
-        let mut tags = HashMap::new();
+        let mut tags: HashMap<String, HashMap<String, Vec<Value>>> = HashMap::new();
         for registry in [
             "item",
             "enchantment",
@@ -730,17 +743,16 @@ impl LootData {
         ] {
             let mut raw = HashMap::new();
             load_kind(&all, &format!("tags/{registry}"), &mut raw)?;
+            let reg_tags = tags.entry(registry.to_owned()).or_default();
             for (name, value) in raw {
                 let values = value["values"].as_array().cloned().unwrap_or_default();
-                tags.insert((registry.to_owned(), name), values);
+                reg_tags.insert(name, values);
             }
             // The packs' entries join the game's own, in pack order; a
             // `replace` file drops what the lower sources put in
             // (`TagLoader.load` walks the resource stack the same way).
             for (id, files) in overlay.tag_kind(registry) {
-                let slot = tags
-                    .entry((registry.to_owned(), id.to_owned()))
-                    .or_default();
+                let slot = reg_tags.entry(id).or_default();
                 for bytes in files {
                     let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
                         continue;
@@ -777,22 +789,52 @@ impl LootData {
             smelting,
         })
     }
+    #[inline]
     pub fn has_table(&self, table: &str) -> bool {
         self.tables.contains_key(table)
     }
     /// The table's `random_sequence` (where `getRandomItems` draws from).
+    #[inline]
     pub fn random_sequence(&self, table: &str) -> Option<&str> {
         self.tables.get(table)?["random_sequence"].as_str()
     }
+    #[inline]
     pub fn max_stack(&self, item: &str) -> i32 {
         self.facts(item).max_stack
     }
+    #[inline]
     pub fn max_damage(&self, item: &str) -> i32 {
         self.facts(item).max_damage
     }
     /// Whether a registry tag (`entity_type`, `damage_type`, `item`...) holds `id`.
+    #[inline]
     pub fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
-        self.tag(registry, tag).iter().any(|m| m == id)
+        self.tag_contains(registry, tag, id, 0)
+    }
+    fn tag_contains(&self, registry: &str, name: &str, target: &str, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Some(values) = self.tags.get(registry).and_then(|r| r.get(name)) else {
+            return false;
+        };
+        for v in values {
+            let id = match v {
+                Value::String(s) => s.as_str(),
+                Value::Object(o) => o.get("id").and_then(Value::as_str).unwrap_or(""),
+                _ => continue,
+            };
+            match id.strip_prefix('#') {
+                Some(tag) => {
+                    if self.tag_contains(registry, tag, target, depth + 1) {
+                        return true;
+                    }
+                }
+                None if id == target => return true,
+                None => {}
+            }
+        }
+        false
     }
     /// `EnchantmentHelper.getEnchantmentLevel(enchantment, entity)`: the best
     /// level on the items in the enchantment's slots.
@@ -857,7 +899,7 @@ impl LootData {
             if depth > 16 {
                 return;
             }
-            let Some(values) = data.tags.get(&(registry.to_owned(), name.to_owned())) else {
+            let Some(values) = data.tags.get(registry).and_then(|r| r.get(name)) else {
                 return;
             };
             for v in values {
@@ -892,9 +934,22 @@ impl LootData {
             _ => Vec::new(),
         }
     }
-    fn item_in(&self, item: &str, set: &Value) -> bool {
-        self.holder_set("item", set).iter().any(|i| i == item)
+    #[inline]
+    fn holder_set_contains(&self, registry: &str, v: &Value, target: &str) -> bool {
+        match v {
+            Value::String(s) => match s.strip_prefix('#') {
+                Some(tag) => self.tag_contains(registry, tag, target, 0),
+                None => s == target,
+            },
+            Value::Array(a) => a.iter().any(|x| x.as_str() == Some(target)),
+            _ => false,
+        }
     }
+    #[inline]
+    fn item_in(&self, item: &str, set: &Value) -> bool {
+        self.holder_set_contains("item", set, item)
+    }
+    #[inline]
     fn facts(&self, item: &str) -> ItemFacts {
         self.items.get(item).copied().unwrap_or(ItemFacts {
             max_stack: 64,
@@ -981,18 +1036,20 @@ impl LootData {
         items
     }
     /// LootTable.createStackSplitter (every item is enabled).
-    fn split(&self, stack: LootStack, items: &mut Vec<LootStack>) {
+    fn split(&self, mut stack: LootStack, items: &mut Vec<LootStack>) {
         let max = self.facts(&stack.item).max_stack.max(1);
-        if stack.count < max {
+        if stack.count <= max {
             items.push(stack);
         } else {
             let mut count = stack.count;
-            while count > 0 {
+            while count > max {
                 let mut copy = stack.clone();
-                copy.count = max.min(count);
-                count -= copy.count;
+                copy.count = max;
+                count -= max;
                 items.push(copy);
             }
+            stack.count = count;
+            items.push(stack);
         }
     }
     /// LootTable.fill into an empty container of `slots` slots with
@@ -1044,6 +1101,7 @@ impl LootData {
 }
 
 /// `MobEffect.isInstantaneous`.
+#[inline]
 fn is_instantaneous(effect: &str) -> bool {
     matches!(
         effect,
@@ -1051,6 +1109,7 @@ fn is_instantaneous(effect: &str) -> bool {
     )
 }
 /// The level of one enchantment on a stack (its `enchantments` component).
+#[inline]
 fn item_level(stack: &LootStack, enchantment: &str) -> i32 {
     stack
         .enchantments
@@ -1066,6 +1125,7 @@ fn shuffle<T>(list: &mut [T], random: &mut impl RandomSource) {
     }
 }
 /// Mth.nextInt.
+#[inline]
 fn next_int(random: &mut impl RandomSource, min: i32, max: i32) -> i32 {
     if min >= max {
         min
@@ -1076,16 +1136,17 @@ fn next_int(random: &mut impl RandomSource, min: i32, max: i32) -> i32 {
 /// LootTable.shuffleAndSplitItems.
 fn shuffle_and_split(result: &mut Vec<LootStack>, slots: usize, random: &mut impl RandomSource) {
     let mut splittable = Vec::new();
-    result.retain(|s| {
+    let mut kept = Vec::with_capacity(result.len());
+    for s in result.drain(..) {
         if s.is_empty() {
-            false
+            continue;
         } else if s.count > 1 {
-            splittable.push(s.clone());
-            false
+            splittable.push(s);
         } else {
-            true
+            kept.push(s);
         }
-    });
+    }
+    *result = kept;
     while slots as i64 - result.len() as i64 - splittable.len() as i64 > 0 && !splittable.is_empty()
     {
         let index = next_int(random, 0, splittable.len() as i32 - 1) as usize;
@@ -1125,6 +1186,7 @@ type Sink<'s, R> = dyn FnMut(&mut Context<'_, R>, LootStack) + 's;
 
 impl<R: RandomSource> Context<'_, R> {
     /// A `LootContext.EntityTarget` parameter.
+    #[inline]
     fn target(&self, name: &str) -> Option<&LootEntity> {
         let p = self.entity?;
         match name {
@@ -1136,6 +1198,7 @@ impl<R: RandomSource> Context<'_, R> {
         }
     }
     /// The `ATTACKING_ENTITY` parameter when it is a living entity.
+    #[inline]
     fn living_attacker(&self) -> Option<&LootEntity> {
         self.target("attacker").filter(|a| a.living)
     }
@@ -1375,10 +1438,7 @@ impl<R: RandomSource> Context<'_, R> {
                     // a list of ids.
                     match &c["predicate"]["biomes"] {
                         Value::Null => true,
-                        set => data
-                            .holder_set("worldgen/biome", set)
-                            .iter()
-                            .any(|b| b == biome),
+                        set => data.holder_set_contains("worldgen/biome", set, biome),
                     }
                 }
                 // A mod's own kind: the hook answers; a bare type name is
@@ -1476,15 +1536,16 @@ impl<R: RandomSource> Context<'_, R> {
                         .holder_set("enchantment", o)
                         .iter()
                         .filter_map(|n| data.enchantments.iter().position(|e| &e.name == n))
+                        .filter(|&i| {
+                            !check || data.item_in(&stack.item, &data.enchantments[i].supported)
+                        })
                         .collect(),
-                    None => (0..data.enchantments.len()).collect(),
+                    None => (0..data.enchantments.len())
+                        .filter(|&i| {
+                            !check || data.item_in(&stack.item, &data.enchantments[i].supported)
+                        })
+                        .collect(),
                 };
-                let options: Vec<usize> = options
-                    .into_iter()
-                    .filter(|&i| {
-                        !check || data.item_in(&stack.item, &data.enchantments[i].supported)
-                    })
-                    .collect();
                 if !options.is_empty() {
                     let pick = self
                         .random
@@ -1529,8 +1590,10 @@ impl<R: RandomSource> Context<'_, R> {
             }
             "minecraft:set_potion" => stack.potion = f["id"].as_str().map(str::to_owned),
             "minecraft:set_stew_effect" => {
-                let effects = f["effects"].as_array().cloned().unwrap_or_default();
-                if stack.item == "minecraft:suspicious_stew" && !effects.is_empty() {
+                if stack.item == "minecraft:suspicious_stew"
+                    && let Some(effects) = f["effects"].as_array()
+                    && !effects.is_empty()
+                {
                     let pick = self
                         .random
                         .next_int_bound(effects.len() as i32)
@@ -1666,9 +1729,11 @@ impl<R: RandomSource> Context<'_, R> {
                         .enchantments
                         .iter()
                         .any(|(_, l)| int_bounds(levels, *l)),
-                    set => data.holder_set("enchantment", set).iter().any(|name| {
+                    set => stack.enchantments.iter().any(|(name, _)| {
                         let level = item_level(stack, name);
-                        level != 0 && int_bounds(levels, level)
+                        level != 0
+                            && int_bounds(levels, level)
+                            && data.holder_set_contains("enchantment", set, name)
                     }),
                 }
             });
@@ -1746,12 +1811,8 @@ impl<R: RandomSource> Context<'_, R> {
         let data = self.data;
         let (ea, eb) = (&data.enchantments[a], &data.enchantments[b]);
         a != b
-            && !data
-                .holder_set("enchantment", &ea.exclusive)
-                .contains(&eb.name)
-            && !data
-                .holder_set("enchantment", &eb.exclusive)
-                .contains(&ea.name)
+            && !data.holder_set_contains("enchantment", &ea.exclusive, &eb.name)
+            && !data.holder_set_contains("enchantment", &eb.exclusive, &ea.name)
     }
     /// LootTable.getRandomItemsRaw.
     fn table_raw(&mut self, name: &str, table: &Value, sink: &mut Sink<'_, R>) {
@@ -1842,23 +1903,20 @@ impl<R: RandomSource> Context<'_, R> {
             }
             // TagEntry: one choice per item when expanded, else one for all.
             "minecraft:tag" => {
-                if entry["expand"].as_bool().unwrap_or(false) {
-                    let items = self.data.holder_set("item", &entry["items"]);
-                    for item in items {
-                        if int_value(&entry["weight"]).unwrap_or(1) > 0 {
+                let positive = int_value(&entry["weight"]).unwrap_or(1) > 0;
+                if positive {
+                    if entry["expand"].as_bool().unwrap_or(false) {
+                        for item in self.data.holder_set("item", &entry["items"]) {
                             out.push(Choice {
                                 entry,
                                 item: Some(item),
                             });
                         }
-                    }
-                    true
-                } else {
-                    if int_value(&entry["weight"]).unwrap_or(1) > 0 {
+                    } else {
                         out.push(Choice { entry, item: None });
                     }
-                    true
                 }
+                true
             }
             _ => false,
         }

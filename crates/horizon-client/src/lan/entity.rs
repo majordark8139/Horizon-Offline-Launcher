@@ -177,6 +177,7 @@ impl Extend<EntityState> for States {
 }
 
 /// `AbstractArrow`: every update sends its position and rotation.
+#[inline]
 fn is_arrow(kind: &str) -> bool {
     matches!(
         kind,
@@ -186,6 +187,7 @@ fn is_arrow(kind: &str) -> bool {
 
 /// `AbstractHurtingProjectile.accelerationPower` (0.1, none for wind
 /// charges), sent with each velocity update.
+#[inline]
 fn acceleration_power(kind: &str) -> Option<f64> {
     match kind {
         "minecraft:fireball"
@@ -285,11 +287,13 @@ struct ServerEntity {
 }
 
 /// SectionPos.of(entity).
+#[inline]
 fn section_of(position: [f64; 3]) -> [i32; 3] {
     position.map(|v| (v.floor() as i32) >> 4)
 }
 
 /// VecDeltaCodec.encode.
+#[inline]
 fn encode(v: f64) -> i64 {
     horizon_core::jmath::round(v * 4096.0)
 }
@@ -1120,12 +1124,24 @@ impl Entities {
                 continue;
             };
             let (index, mut range) = (own.index, own.range);
-            let mut pending = passengers.clone();
+            let mut pending = Vec::new();
+            for &id in passengers {
+                if let Some(s) = self.states.get(&id).filter(|s| s.seen == now) {
+                    range = range.max(s.range);
+                }
+                let nested = riding.passengers(id);
+                if !nested.is_empty() {
+                    pending.extend_from_slice(nested);
+                }
+            }
             while let Some(id) = pending.pop() {
                 if let Some(s) = self.states.get(&id).filter(|s| s.seen == now) {
                     range = range.max(s.range);
                 }
-                pending.extend_from_slice(riding.passengers(id));
+                let nested = riding.passengers(id);
+                if !nested.is_empty() {
+                    pending.extend_from_slice(nested);
+                }
             }
             self.probes[index].range = self
                 .range_percent

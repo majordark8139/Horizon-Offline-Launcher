@@ -24,11 +24,14 @@ use horizon_world::loot::PackOverlay;
 use serde_json::Value;
 use std::path::Path;
 
-/// The keys under which a recipe lists what it makes.
-const OUTPUT_KEYS: [&str; 4] = ["result", "results", "output", "outputs"];
-/// Keys whose strings are never items: a type, a group, a category, the load
-/// conditions.
-const NOT_ITEMS: [&str; 4] = ["type", "group", "category", "neoforge:conditions"];
+#[inline]
+fn is_output_key(key: &str) -> bool {
+    matches!(key, "result" | "results" | "output" | "outputs")
+}
+#[inline]
+fn is_not_item(key: &str) -> bool {
+    matches!(key, "type" | "group" | "category" | "neoforge:conditions")
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
@@ -112,7 +115,12 @@ fn read_dir(dir: &Path, prefix: &str, out: &mut std::collections::BTreeMap<Strin
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        let is_dir = match entry.file_type() {
+            Ok(t) if t.is_symlink() => path.is_dir(),
+            Ok(t) => t.is_dir(),
+            Err(_) => path.is_dir(),
+        };
+        if is_dir {
             read_dir(&path, &format!("{prefix}{name}/"), out);
         } else if let Some(stem) = name.strip_suffix(".json")
             && let Ok(bytes) = std::fs::read(&path)
@@ -196,11 +204,10 @@ fn glob(pattern: &str, s: &str) -> bool {
     let Some(mut rest) = s.strip_prefix(first) else {
         return false;
     };
-    let parts: Vec<&str> = parts.collect();
-    let Some((last, middle)) = parts.split_last() else {
+    let Some(last) = parts.next_back() else {
         return rest.is_empty();
     };
-    for part in middle {
+    for part in parts {
         match rest.find(part) {
             Some(at) => rest = &rest[at + part.len()..],
             None => return false,
@@ -211,11 +218,12 @@ fn glob(pattern: &str, s: &str) -> bool {
 
 /// The item a string at `key` names: a `tag` key's value is a tag without
 /// its `#` (`{"tag": "c:ingots"}`).
-fn named(key: Option<&str>, s: &str) -> String {
+#[inline]
+fn matches_named(key: Option<&str>, s: &str, target: &str) -> bool {
     if key == Some("tag") {
-        format!("#{s}")
+        target.strip_prefix('#') == Some(s)
     } else {
-        s.to_owned()
+        s == target
     }
 }
 
@@ -224,15 +232,15 @@ fn named(key: Option<&str>, s: &str) -> String {
 fn contains(v: &Value, item: &str, inside: bool, outputs: bool) -> bool {
     fn walk(v: &Value, key: Option<&str>, item: &str, inside: bool, outputs: bool) -> bool {
         match v {
-            Value::String(s) => inside == outputs && named(key, s) == item,
+            Value::String(s) => inside == outputs && matches_named(key, s, item),
             Value::Array(a) => a.iter().any(|v| walk(v, key, item, inside, outputs)),
             Value::Object(o) => o.iter().any(|(k, v)| {
-                !NOT_ITEMS.contains(&k.as_str())
+                !is_not_item(k)
                     && walk(
                         v,
                         Some(k),
                         item,
-                        inside || OUTPUT_KEYS.contains(&k.as_str()),
+                        inside || is_output_key(k),
                         outputs,
                     )
             }),
@@ -247,7 +255,7 @@ fn replace(v: &mut Value, from: &str, to: &str, inside: bool, outputs: bool) {
     fn walk(v: &mut Value, key: Option<&str>, from: &str, to: &str, inside: bool, outputs: bool) {
         match v {
             Value::String(s) => {
-                if inside == outputs && named(key, s) == from {
+                if inside == outputs && matches_named(key, s, from) {
                     // A `tag` key holds the tag without its `#`.
                     *s = match key {
                         Some("tag") => to.trim_start_matches('#').to_owned(),
@@ -260,8 +268,8 @@ fn replace(v: &mut Value, from: &str, to: &str, inside: bool, outputs: bool) {
                 .for_each(|v| walk(v, key, from, to, inside, outputs)),
             Value::Object(o) => {
                 for (k, v) in o.iter_mut() {
-                    if !NOT_ITEMS.contains(&k.as_str()) {
-                        let inside = inside || OUTPUT_KEYS.contains(&k.as_str());
+                    if !is_not_item(k) {
+                        let inside = inside || is_output_key(k);
                         walk(v, Some(k), from, to, inside, outputs);
                     }
                 }

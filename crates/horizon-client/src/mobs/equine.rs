@@ -66,6 +66,7 @@ pub struct Rider {
     pub client: bool,
 }
 
+#[inline]
 pub fn is_equine(s: Species) -> bool {
     matches!(
         s,
@@ -82,10 +83,12 @@ pub fn is_equine(s: Species) -> bool {
 }
 /// `Entity.canSprint`: false everywhere but the camel (`Camel.canSprint`). A
 /// rider's `LocalPlayer.isSprintingPossible` asks its vehicle.
+#[inline]
 pub fn can_sprint(s: Species) -> bool {
     matches!(s, Species::Camel | Species::CamelHusk)
 }
 /// `AbstractHorse.getMaxTemper`: 100, 30 for llamas.
+#[inline]
 pub fn max_temper(s: Species) -> i32 {
     if super::llama::is_llama(s) {
         super::llama::MAX_TEMPER
@@ -94,6 +97,7 @@ pub fn max_temper(s: Species) -> i32 {
     }
 }
 /// `canPerformRearing`: every `AbstractHorse` but llamas (and camels).
+#[inline]
 fn can_rear(s: Species) -> bool {
     matches!(
         s,
@@ -507,6 +511,7 @@ impl Goal for RandomStand {
 }
 /// Horses that step with `AbstractHorse.playStepSound` (llamas and camels
 /// have their own).
+#[inline]
 pub fn hoof_steps(s: Species) -> bool {
     matches!(
         s,
@@ -519,6 +524,7 @@ pub fn hoof_steps(s: Species) -> bool {
 }
 /// `Entity.isVehicle`: someone on its back, the player steering it
 /// (`rider`) or a mob that boarded it (`extra.rider`).
+#[inline]
 pub fn is_vehicle(m: &Mob) -> bool {
     m.rider.is_some() || m.extra.rider.is_some()
 }
@@ -568,17 +574,19 @@ pub fn play_step(
     state: horizon_world::registry::BlockStateId,
     events: &mut Vec<MobEvent>,
 ) {
+    let state_facts = w.facts.get(state);
     if matches!(
-        &*w.facts.get(state).name,
+        &*state_facts.name,
         "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
     ) {
         return;
     }
     let above = w.world.block(pos[0], pos[1] + 1, pos[2]);
-    let sound_type = if &*w.facts.get(above).name == "minecraft:snow" {
-        &w.facts.get(above).sounds
+    let above_facts = w.facts.get(above);
+    let sound_type = if &*above_facts.name == "minecraft:snow" {
+        &above_facts.sounds
     } else {
-        &w.facts.get(state).sounds
+        &state_facts.sounds
     };
     let (volume, pitch) = (sound_type.volume, sound_type.pitch);
     let at = [m.position.x, m.position.y, m.position.z];
@@ -752,7 +760,8 @@ pub fn ridden_step(m: &mut Mob) {
         let impulse = m.extra.vector[0] as f32 * r.jump;
         m.velocity.y = f64::from(impulse);
         if forward > 0.0 {
-            let (s, c) = (m.yaw.to_radians().msin(), m.yaw.to_radians().mcos());
+            let rad = m.yaw.to_radians();
+            let (s, c) = (rad.msin(), rad.mcos());
             m.velocity.x += f64::from(-0.4 * s * r.jump);
             m.velocity.z += f64::from(0.4 * c * r.jump);
         }
@@ -793,16 +802,17 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         m.heal(1.0);
     }
     // Grazing (canEatGrass: horses and donkeys alike).
-    if m.alive() && m.rider.is_none() {
+    if m.alive()
+        && m.rider.is_none()
+        && !m.extra.flag
+        && m.random.next_int_bound(300).unwrap_or(1) == 0
+    {
         let below = w.facts.get(w.world.block(
             m.position.x.floor() as i32,
             (m.position.y - 0.5).floor() as i32,
             m.position.z.floor() as i32,
         ));
-        if !m.extra.flag
-            && m.random.next_int_bound(300).unwrap_or(1) == 0
-            && &*below.name == "minecraft:grass_block"
-        {
+        if &*below.name == "minecraft:grass_block" {
             m.extra.flag = true;
             m.extra.counter2 = 0;
         }
@@ -833,20 +843,16 @@ pub fn follow_mommy(m: &mut Mob, w: &MobWorld) {
     // `MOMMY_TARGETING`'s range is 16 from the foal's position, and the search
     // box is its own bounding box inflated by the same 16.
     let area = m.bounds().inflate(Vec3::new(16.0, 16.0, 16.0));
-    let mommy = w
-        .others_near(area)
-        .filter(|o| {
-            o.alive
-                && o.bred
-                && is_equine(o.species)
-                && area.intersects(o.bounds)
-                && at.distance_squared(o.position) <= 256.0
-        })
-        .min_by(|a, b| {
-            at.distance_squared(a.position)
-                .total_cmp(&at.distance_squared(b.position))
-        })
-        .map(|o| o.position);
+    let mut best: Option<(f64, Vec3)> = None;
+    for o in w.others_near(area) {
+        if o.alive && o.bred && is_equine(o.species) && area.intersects(o.bounds) {
+            let d2 = at.distance_squared(o.position);
+            if d2 <= 256.0 && best.is_none_or(|(bd2, _)| d2.total_cmp(&bd2).is_lt()) {
+                best = Some((d2, o.position));
+            }
+        }
+    }
+    let mommy = best.map(|(_, pos)| pos);
     let Some(mommy) = mommy else {
         return;
     };
@@ -909,6 +915,7 @@ pub fn set_flags(m: &mut Mob, flags: u8) {
 }
 /// Whether `ai_step` above runs this species' grazing and rearing, so that
 /// the server's flags 16 and 32 mean eating and standing.
+#[inline]
 pub fn grazes(s: Species) -> bool {
     is_equine(s) && !super::camel::is_camel(s) && !super::llama::is_llama(s)
 }
@@ -986,18 +993,24 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     let in_water = if m.fluids.in_water { 0.2 } else { 1.0 };
     let leg1 = (in_water * pos * 0.6662 + PI).mcos();
     let leg_x = leg1 * 0.8 * speed;
-    let base = (1.0 - standing.max(eating)) * (PI / 6.0 + head_x + feeding * s.age.msin() * 0.05);
-    p.xrot(
-        "head_parts",
-        standing * (PI / 12.0 + head_x) + eating * (2.181_661_6 + s.age.msin() * 0.05) + base,
-    );
-    p.yrot(
-        "head_parts",
-        standing * clamped.to_radians() + (1.0 - standing.max(eating)) * clamped.to_radians(),
-    );
+    let stand_or_eat = 1.0 - standing.max(eating);
+    let age_sin = s.age.msin() * 0.05;
+    let head_y = clamped.to_radians();
+    let head_rx = if baby && donkey {
+        // BabyDonkeyModel overrides the state's pitch with -30 degrees.
+        let head_x = -30.0f32 * horizon_core::geometry::trig::DEG_TO_RAD;
+        let base = stand_or_eat * (PI / 6.0 + head_x + feeding * age_sin);
+        standing * (PI / 12.0 + head_x) + eating * (PI / 2.0 + age_sin) + base
+    } else {
+        let base = stand_or_eat * (PI / 6.0 + head_x + feeding * age_sin);
+        standing * (PI / 12.0 + head_x) + eating * (2.181_661_6 + age_sin) + base
+    };
+    let head_ry = standing * head_y + stand_or_eat * head_y;
     // animateHeadPartsPlacement
     {
         let hp = p.get("head_parts");
+        hp[3] = head_rx;
+        hp[4] = head_ry;
         let lerp = |t: f32, a: f32, b: f32| a + (b - a) * t;
         if baby && donkey {
             hp[1] = lerp(eating, hp[1], -1.2);
@@ -1010,58 +1023,53 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
             hp[2] = lerp(standing, hp[2], -4.0);
         }
     }
-    let body_x = p.get("body")[3];
-    p.xrot("body", standing * (-PI / 4.0) + istand * body_x);
     {
-        let lf = p.get("left_front_leg");
-        lf[1] -= stand_y * standing;
-        lf[2] += stand_z * standing;
-        let (y, z) = (lf[1], lf[2]);
-        let rf = p.get("right_front_leg");
-        rf[1] = y;
-        rf[2] = z;
+        let body = p.get("body");
+        body[3] = standing * (-PI / 4.0) + istand * body[3];
     }
     let stand = stand_angle * standing;
     let bob = (s.age * 0.6 + PI).mcos();
     let rleg = (stand_x_off + bob) * standing + leg_x * istand;
     let lleg = (stand_x_off - bob) * standing - leg_x * istand;
-    p.xrot("left_hind_leg", stand - leg1 * 0.5 * speed * istand);
-    p.xrot("right_hind_leg", stand + leg1 * 0.5 * speed * istand);
-    p.xrot("left_front_leg", rleg);
-    p.xrot("right_front_leg", lleg);
+    {
+        let lf = p.get("left_front_leg");
+        lf[1] -= stand_y * standing;
+        lf[2] += stand_z * standing;
+        lf[3] = rleg;
+        let (y, z) = (lf[1], lf[2]);
+        let rf = p.get("right_front_leg");
+        rf[1] = y;
+        rf[2] = z;
+        rf[3] = lleg;
+    }
+    let hind_swing = leg1 * 0.5 * speed * istand;
     if baby && donkey {
         let lerp = |t: f32, a: f32, b: f32| a + (b - a) * t;
         // BabyDonkeyModel lerps the right leg from the left leg's new height.
-        let y = lerp(standing, p.get("left_hind_leg")[1], -0.3);
-        p.get("left_hind_leg")[1] = y;
-        p.get("right_hind_leg")[1] = lerp(standing, y, -0.3);
+        let lh = p.get("left_hind_leg");
+        lh[3] = stand - hind_swing;
+        let y = lerp(standing, lh[1], -0.3);
+        lh[1] = y;
+        let rh = p.get("right_hind_leg");
+        rh[3] = stand + hind_swing;
+        rh[1] = lerp(standing, y, -0.3);
+    } else {
+        p.xrot("left_hind_leg", stand - hind_swing);
+        p.xrot("right_hind_leg", stand + hind_swing);
     }
     let age = if baby { 0.5 } else { 1.0 };
-    p.xrot("tail", tail_off + PI / 6.0 + speed * 0.75);
+    // animateTail: the tail swings while the counter runs.
+    let tail_y = if m.anim.v[TAIL] > 0.0 {
+        (s.age * 0.7).mcos()
+    } else {
+        0.0
+    };
     {
         let t = p.get("tail");
         t[1] += speed * age;
         t[2] += speed * 2.0 * age;
-    }
-    // animateTail: the tail swings while the counter runs.
-    p.yrot(
-        "tail",
-        if m.anim.v[TAIL] > 0.0 {
-            (s.age * 0.7).mcos()
-        } else {
-            0.0
-        },
-    );
-    if baby && donkey {
-        // BabyDonkeyModel overrides the state's pitch with -30 degrees and
-        // sets the head parts again.
-        let head_x = -30.0f32 * horizon_core::geometry::trig::DEG_TO_RAD;
-        let base =
-            (1.0 - standing.max(eating)) * (PI / 6.0 + head_x + feeding * s.age.msin() * 0.05);
-        p.xrot(
-            "head_parts",
-            standing * (PI / 12.0 + head_x) + eating * (PI / 2.0 + s.age.msin() * 0.05) + base,
-        );
+        t[3] = tail_off + PI / 6.0 + speed * 0.75;
+        t[4] = tail_y;
     }
 }
 

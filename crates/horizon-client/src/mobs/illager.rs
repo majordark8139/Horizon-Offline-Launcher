@@ -123,6 +123,7 @@ enum Spell {
 }
 /// `IllagerSpell.spellColor` as `(float)` red, green and blue, by spell id
 /// (1 summon vex, 2 fangs, 3 wololo, 4 disappear, 5 blindness).
+#[inline]
 fn spell_color(id: u8) -> [f32; 3] {
     match id {
         1 => [0.7, 0.7, 0.8],
@@ -398,14 +399,10 @@ fn cast_fangs(m: &mut Mob, cx: &mut Cx) {
             );
         }
     } else {
+        let (cos_a, sin_a) = (f64::from(angle.mcos()), f64::from(angle.msin()));
         for i in 0..16 {
             let reach = 1.25 * f64::from(i + 1);
-            place(
-                x + f64::from(angle.mcos()) * reach,
-                z + f64::from(angle.msin()) * reach,
-                angle,
-                i,
-            );
+            place(x + cos_a * reach, z + sin_a * reach, angle, i);
         }
     }
 }
@@ -467,9 +464,11 @@ pub fn crossbow_goal(speed: f64, radius: f64) -> impl Goal {
     CrossbowAttack::new(speed, radius)
 }
 /// `CrossbowItem.getChargeDuration` (25 ticks, 5 fewer per level of Quick Charge).
+#[inline]
 pub fn charge_ticks(m: &Mob) -> i32 {
     25 - 5 * super::gear::level(m, super::gear::MAIN, "minecraft:quick_charge") as i32
 }
+#[inline]
 fn holding_crossbow(m: &Mob) -> bool {
     m.extra.main_hand.as_deref() == Some("minecraft:crossbow")
 }
@@ -480,21 +479,28 @@ fn holding_crossbow(m: &Mob) -> bool {
 /// components it was spawned or equipped with, so a pillager that loads its
 /// own crossbow has to set them itself.
 fn set_crossbow_charged(m: &mut Mob, charged: bool) {
-    let mut stack = m
-        .extra
-        .main_hand_stack()
-        .cloned()
-        .unwrap_or_else(|| ItemStack::new("minecraft:crossbow", 1));
-    if &*stack.item != "minecraft:crossbow" {
+    let Some(existing) = m.extra.main_hand_stack() else {
+        if !charged {
+            return;
+        }
+        let mut stack = ItemStack::new("minecraft:crossbow", 1);
+        stack.data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
+        m.extra.set_main_hand_stack(Some(stack));
+        return;
+    };
+    if &*existing.item != "minecraft:crossbow" {
         return;
     }
     if charged {
-        if stack.data().is_some_and(|d| !d.charged.is_empty()) {
+        if existing.data().is_some_and(|d| !d.charged.is_empty()) {
             return;
         }
-        stack.data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
-    } else if stack.data().is_none_or(|d| d.charged.is_empty()) {
+    } else if existing.data().is_none_or(|d| d.charged.is_empty()) {
         return;
+    }
+    let mut stack = existing.clone();
+    if charged {
+        stack.data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
     } else {
         stack.data_mut().charged.clear();
     }
@@ -513,11 +519,11 @@ impl Goal for CrossbowAttack {
                 .is_some_and(|t| t.alive && !(t.is_player && t.creative))
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let valid =
-            m.ai.target
+        holding_crossbow(m)
+            && m.ai
+                .target
                 .and_then(|t| cx.w.target_info(t))
-                .is_some_and(|t| t.alive && !(t.is_player && t.creative));
-        valid && holding_crossbow(m)
+                .is_some_and(|t| t.alive && !(t.is_player && t.creative))
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         m.ai.aggressive = false;
@@ -709,10 +715,12 @@ fn arm_pose(m: &Mob) -> ArmPose {
         }
     }
 }
+#[inline]
 fn celebrating(m: &Mob) -> bool {
     super::raider::state(m).is_some_and(|s| s.celebrating)
 }
 /// Whether the held item shows (vindicators only draw their axe when angry).
+#[inline]
 pub fn shows_item(m: &Mob) -> bool {
     match m.species() {
         Species::Vindicator => m.ai.aggressive,
@@ -720,6 +728,7 @@ pub fn shows_item(m: &Mob) -> bool {
         _ => true,
     }
 }
+#[inline]
 fn hide(p: &mut Poses, part: &str) {
     p.visible(part, false);
 }
@@ -734,102 +743,118 @@ pub fn anim_pose(m: &Mob, s: &State, p: &mut Poses, pose: ArmPose) {
         hide(p, "hat");
     }
     let (hy, hx) = (s.y_rot.to_radians(), s.x_rot.to_radians());
-    p.yrot("head", hy);
-    p.xrot("head", hx);
+    let head = p.get("head");
+    head[4] = hy;
+    head[3] = hx;
     let (pos, sp) = (s.pos, s.speed);
     if m.extra.passenger {
         for arm in ["right_arm", "left_arm"] {
-            p.xrot(arm, -PI / 5.0);
-            p.yrot(arm, 0.0);
-            p.zrot(arm, 0.0);
+            let v = p.get(arm);
+            v[3] = -PI / 5.0;
+            v[4] = 0.0;
+            v[5] = 0.0;
         }
-        p.xrot("right_leg", -1.413_716_7);
-        p.yrot("right_leg", PI / 10.0);
-        p.zrot("right_leg", 0.078_539_82);
-        p.xrot("left_leg", -1.413_716_7);
-        p.yrot("left_leg", -PI / 10.0);
-        p.zrot("left_leg", -0.078_539_82);
+        let rl = p.get("right_leg");
+        rl[3] = -1.413_716_7;
+        rl[4] = PI / 10.0;
+        rl[5] = 0.078_539_82;
+        let ll = p.get("left_leg");
+        ll[3] = -1.413_716_7;
+        ll[4] = -PI / 10.0;
+        ll[5] = -0.078_539_82;
     } else {
-        p.xrot("right_arm", (pos * 0.6662 + PI).mcos() * 2.0 * sp * 0.5);
-        p.yrot("right_arm", 0.0);
-        p.zrot("right_arm", 0.0);
-        p.xrot("left_arm", (pos * 0.6662).mcos() * 2.0 * sp * 0.5);
-        p.yrot("left_arm", 0.0);
-        p.zrot("left_arm", 0.0);
-        p.xrot("right_leg", (pos * 0.6662).mcos() * 1.4 * sp * 0.5);
-        p.yrot("right_leg", 0.0);
-        p.zrot("right_leg", 0.0);
-        p.xrot("left_leg", (pos * 0.6662 + PI).mcos() * 1.4 * sp * 0.5);
-        p.yrot("left_leg", 0.0);
-        p.zrot("left_leg", 0.0);
+        let phase = pos * 0.6662;
+        let cos0 = phase.mcos();
+        let cos_pi = (phase + PI).mcos();
+        let ra = p.get("right_arm");
+        ra[3] = cos_pi * 2.0 * sp * 0.5;
+        ra[4] = 0.0;
+        ra[5] = 0.0;
+        let la = p.get("left_arm");
+        la[3] = cos0 * 2.0 * sp * 0.5;
+        la[4] = 0.0;
+        la[5] = 0.0;
+        let rl = p.get("right_leg");
+        rl[3] = cos0 * 1.4 * sp * 0.5;
+        rl[4] = 0.0;
+        rl[5] = 0.0;
+        let ll = p.get("left_leg");
+        ll[3] = cos_pi * 1.4 * sp * 0.5;
+        ll[4] = 0.0;
+        ll[5] = 0.0;
     }
     match pose {
         ArmPose::Attacking => {
+            let c09 = (s.age * 0.09).mcos();
+            let bob_z = c09 * 0.05 + 0.05;
+            let bob_x = (s.age * 0.067).msin() * 0.05;
             if m.extra.main_hand.is_none() {
                 // animateZombieArms + bobArms
                 let swing = s.swing;
                 let a = (swing * PI).msin();
                 let b = ((1.0 - (1.0 - swing) * (1.0 - swing)) * PI).msin();
-                p.zrot("right_arm", 0.0);
-                p.zrot("left_arm", 0.0);
-                p.yrot("right_arm", -(0.1 - a * 0.6));
-                p.yrot("left_arm", 0.1 - a * 0.6);
-                let x = -PI / 1.5;
-                p.xrot("right_arm", x + a * 1.2 - b * 0.4);
-                p.xrot("left_arm", x + a * 1.2 - b * 0.4);
+                let x = -PI / 1.5 + a * 1.2 - b * 0.4;
+                let y = 0.1 - a * 0.6;
+                let ra = p.get("right_arm");
+                ra[3] = x + bob_x;
+                ra[4] = -y;
+                ra[5] = bob_z;
+                let la = p.get("left_arm");
+                la[3] = x - bob_x;
+                la[4] = y;
+                la[5] = -bob_z;
             } else {
                 // swingWeaponDown: the main arm swings down.
-                let (main, off) = if m.main_arm_left() {
-                    ("left_arm", "right_arm")
-                } else {
-                    ("right_arm", "left_arm")
-                };
+                let left_main = m.main_arm_left();
                 let swing = s.swing;
                 let a2 = (swing * PI).msin();
                 let a = ((1.0 - (1.0 - swing) * (1.0 - swing)) * PI).msin();
-                p.zrot("right_arm", 0.0);
-                p.zrot("left_arm", 0.0);
-                p.yrot("right_arm", PI / 20.0);
-                p.yrot("left_arm", -PI / 20.0);
-                p.xrot(
-                    main,
-                    -1.884_955_8 + (s.age * 0.09).mcos() * 0.15 + (a2 * 2.2 - a * 0.4),
-                );
-                p.xrot(
-                    off,
-                    -0.0 + (s.age * 0.19).mcos() * 0.5 + (a2 * 1.2 - a * 0.4),
-                );
+                let main_x = -1.884_955_8 + c09 * 0.15 + (a2 * 2.2 - a * 0.4);
+                let off_x = -0.0 + (s.age * 0.19).mcos() * 0.5 + (a2 * 1.2 - a * 0.4);
+                let (rx, lx) = if left_main {
+                    (off_x, main_x)
+                } else {
+                    (main_x, off_x)
+                };
+                let ra = p.get("right_arm");
+                ra[3] = rx + bob_x;
+                ra[4] = PI / 20.0;
+                ra[5] = bob_z;
+                let la = p.get("left_arm");
+                la[3] = lx - bob_x;
+                la[4] = -PI / 20.0;
+                la[5] = -bob_z;
             }
-            let bob = |p: &mut Poses, part: &str, sign: f32| {
-                let v = p.get(part);
-                v[5] += sign * ((s.age * 0.09).mcos() * 0.05 + 0.05);
-                v[3] += sign * (s.age * 0.067).msin() * 0.05;
-            };
-            bob(p, "right_arm", 1.0);
-            bob(p, "left_arm", -1.0);
         }
-        ArmPose::Bow => {
-            p.yrot("right_arm", -0.1 + hy);
-            p.xrot("right_arm", -PI / 2.0 + hx);
-            p.xrot("left_arm", -0.942_477_9 + hx);
-            p.yrot("left_arm", hy - 0.4);
-            p.zrot("left_arm", PI / 2.0);
+        ArmPose::Bow | ArmPose::BowAndArrow => {
+            let ra = p.get("right_arm");
+            ra[3] = -PI / 2.0 + hx;
+            ra[4] = -0.1 + hy;
+            let la = p.get("left_arm");
+            la[3] = -0.942_477_9 + hx;
+            la[4] = hy - 0.4;
+            la[5] = PI / 2.0;
         }
         ArmPose::CrossbowHold => {
-            p.yrot("right_arm", -0.3 + hy);
-            p.yrot("left_arm", 0.6 + hy);
-            p.xrot("right_arm", -PI / 2.0 + hx + 0.1);
-            p.xrot("left_arm", -1.5 + hx);
+            let ra = p.get("right_arm");
+            ra[3] = -PI / 2.0 + hx + 0.1;
+            ra[4] = -0.3 + hy;
+            let la = p.get("left_arm");
+            la[3] = -1.5 + hx;
+            la[4] = 0.6 + hy;
         }
         ArmPose::CrossbowCharge => {
-            p.yrot("right_arm", -0.8);
-            p.xrot("right_arm", -0.970_796_35);
+            let ra = p.get("right_arm");
+            ra[3] = -0.970_796_35;
+            ra[4] = -0.8;
             let charge = charge_ticks(m) as f32;
             let a = (m.extra.using_item as f32 + s.partial).clamp(0.0, charge) / charge;
-            p.yrot("left_arm", 0.4 + (0.85 - 0.4) * a);
-            p.xrot("left_arm", -0.970_796_35 + (-PI / 2.0 + 0.970_796_35) * a);
+            let la = p.get("left_arm");
+            la[3] = -0.970_796_35 + (-PI / 2.0 + 0.970_796_35) * a;
+            la[4] = 0.4 + (0.85 - 0.4) * a;
         }
         ArmPose::Spellcasting => {
+            let rx = (s.age * 0.6662).mcos() * 0.25;
             for (arm, x, z_rot) in [
                 ("right_arm", -5.0, PI * 0.75),
                 ("left_arm", 5.0, -PI * 0.75),
@@ -837,12 +862,13 @@ pub fn anim_pose(m: &Mob, s: &State, p: &mut Poses, pose: ArmPose) {
                 let v = p.get(arm);
                 v[2] = 0.0;
                 v[0] = x;
-                v[3] = (s.age * 0.6662).mcos() * 0.25;
+                v[3] = rx;
                 v[4] = 0.0;
                 v[5] = z_rot;
             }
         }
         ArmPose::Celebrating => {
+            let rx = (s.age * 0.6662).mcos() * 0.05;
             for (arm, x, z_rot) in [
                 ("right_arm", -5.0, 2.670_354),
                 ("left_arm", 5.0, -PI * 0.75),
@@ -850,17 +876,10 @@ pub fn anim_pose(m: &Mob, s: &State, p: &mut Poses, pose: ArmPose) {
                 let v = p.get(arm);
                 v[2] = 0.0;
                 v[0] = x;
-                v[3] = (s.age * 0.6662).mcos() * 0.05;
+                v[3] = rx;
                 v[4] = 0.0;
                 v[5] = z_rot;
             }
-        }
-        ArmPose::BowAndArrow => {
-            p.yrot("right_arm", -0.1 + hy);
-            p.xrot("right_arm", -PI / 2.0 + hx);
-            p.xrot("left_arm", -0.942_477_9 + hx);
-            p.yrot("left_arm", hy - 0.4);
-            p.zrot("left_arm", PI / 2.0);
         }
         ArmPose::Crossed | ArmPose::Neutral => {}
     }

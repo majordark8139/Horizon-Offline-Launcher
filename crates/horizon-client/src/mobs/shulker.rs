@@ -33,6 +33,7 @@ const DOWN: u8 = 0;
 /// back to `DOWN`, so it rides lid up whatever block face it was stuck to.
 /// The client half clears the teleport slide (`clientOldAttachPosition` and
 /// `clientSideTeleportInterpolation`).
+#[inline]
 pub fn on_start_riding(m: &mut Mob) {
     if m.species() == Species::Shulker {
         m.extra.variant3 = DOWN;
@@ -44,6 +45,7 @@ pub fn on_start_riding(m: &mut Mob) {
 /// (attach face `DOWN`, its lid opening upward) grows `1 + currentPeekAmount`
 /// tall as the lid opens. Width is
 /// untouched, and so is every other attach face.
+#[inline]
 pub fn peek_height_scale(m: &Mob) -> Option<f32> {
     let peek = m.anim.v[PEEK];
     (m.extra.variant3 == DOWN && peek > 0.0).then_some(1.0 + peek)
@@ -85,13 +87,16 @@ pub fn register(m: &mut Mob) {
         }),
     );
 }
+#[inline]
 fn face_step(face: u8) -> [i32; 3] {
     STEPS[face.min(5) as usize]
 }
 /// `Direction.getOpposite` for a 3D data value.
+#[inline]
 fn opposite(face: u8) -> u8 {
     face.min(5) ^ 1
 }
+#[inline]
 fn block_pos(m: &Mob) -> [i32; 3] {
     [
         m.position.x.floor() as i32,
@@ -179,11 +184,12 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
     fn can_stay_at(&self, m: &Mob, p: [i32; 3], face: u8) -> bool {
         // isPositionBlocked: anything but air blocks, except a moving piston
         // being driven through the shulker's own cell.
-        if !self.facts.is_air(self.world.block(p[0], p[1], p[2]))
+        let here = self.world.block(p[0], p[1], p[2]);
+        if !self.facts.is_air(here)
             && (p != block_pos(m)
                 || self
                     .registry
-                    .state(self.world.block(p[0], p[1], p[2]))
+                    .state(here)
                     .map_or("", |s| s.name.as_str())
                     != "minecraft:moving_piston")
         {
@@ -391,6 +397,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     }
 }
 /// `Shulker.getPhysicalPeek`: the lid's lift for a peek amount.
+#[inline]
 fn physical_peek(amount: f32) -> f64 {
     f64::from(0.5 - ((0.5 + amount) * PI).msin() * 0.5)
 }
@@ -520,6 +527,7 @@ pub fn render_offset(m: &Mob, alpha: f32) -> glam::DVec3 {
     )
 }
 /// `Shulker.hurtServer` before the damage: arrows bounce off a closed shell.
+#[inline]
 pub fn accepts(m: &Mob, source: &Damage) -> bool {
     !(m.extra.counter == 0 && source.kind == DamageKind::Arrow)
 }
@@ -615,6 +623,7 @@ impl ProjectileWorld for Probe<'_, '_> {
 }
 /// `level().getDifficulty() != Difficulty.PEACEFUL`, which the shulker's
 /// attack goal and target goal check.
+#[inline]
 fn peaceful_off(_m: &Mob, w: &MobWorld) -> bool {
     w.difficulty.effective != 0.0
 }
@@ -714,28 +723,29 @@ impl Goal for Peek {
 }
 /// The shell's texture: plain or dyed.
 pub fn texture(m: &Mob) -> String {
-    const COLORS: [&str; 16] = [
-        "white",
-        "orange",
-        "magenta",
-        "light_blue",
-        "yellow",
-        "lime",
-        "pink",
-        "gray",
-        "light_gray",
-        "cyan",
-        "purple",
-        "blue",
-        "brown",
-        "green",
-        "red",
-        "black",
+    const TEXTURES: [&str; 16] = [
+        "entity/shulker/shulker_white",
+        "entity/shulker/shulker_orange",
+        "entity/shulker/shulker_magenta",
+        "entity/shulker/shulker_light_blue",
+        "entity/shulker/shulker_yellow",
+        "entity/shulker/shulker_lime",
+        "entity/shulker/shulker_pink",
+        "entity/shulker/shulker_gray",
+        "entity/shulker/shulker_light_gray",
+        "entity/shulker/shulker_cyan",
+        "entity/shulker/shulker_purple",
+        "entity/shulker/shulker_blue",
+        "entity/shulker/shulker_brown",
+        "entity/shulker/shulker_green",
+        "entity/shulker/shulker_red",
+        "entity/shulker/shulker_black",
     ];
-    match COLORS.get(m.extra.color as usize) {
-        Some(c) => format!("entity/shulker/shulker_{c}"),
-        None => "entity/shulker/shulker".into(),
-    }
+    TEXTURES
+        .get(m.extra.color as usize)
+        .copied()
+        .unwrap_or("entity/shulker/shulker")
+        .into()
 }
 /// `attachFace.getOpposite().getRotation()` by attach face: the open
 /// direction's rotation (`Direction.getRotation` of `face ^ 1`).
@@ -764,21 +774,23 @@ pub fn rotations(m: &Mob) -> glam::Mat4 {
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     let peek = m.anim.lerp(PEEK, s.partial);
     let bs = (0.5 + peek) * PI;
-    let q = -1.0 + bs.msin();
+    let bs_sin = bs.msin();
+    let q = -1.0 + bs_sin;
     let extra = if bs > PI {
         (s.age * 0.1).msin() * 0.7
     } else {
         0.0
     };
     let lid = p.get("lid");
-    lid[1] = 16.0 + bs.msin() * 8.0 + extra;
+    lid[1] = 16.0 + bs_sin * 8.0 + extra;
     lid[4] = if peek > 0.3 {
         q * q * q * q * PI * 0.125
     } else {
         0.0
     };
-    p.xrot("head", s.x_rot.to_radians());
-    p.yrot("head", (s.y_rot - 180.0).to_radians());
+    let head = p.get("head");
+    head[3] = s.x_rot.to_radians();
+    head[4] = (s.y_rot - 180.0).to_radians();
 }
 
 #[cfg(test)]

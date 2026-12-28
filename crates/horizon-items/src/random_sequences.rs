@@ -36,10 +36,12 @@ fn create(id: &str, world_seed: i64, salt: i32, world: bool, with_id: bool) -> X
 }
 impl RandomSequences {
     pub fn get(&mut self, id: &str, world_seed: i64) -> &mut XoroshiroRandom {
-        let (salt, w, i) = (self.salt, self.include_world_seed, self.include_sequence_id);
-        self.sequences
-            .entry(id.to_owned())
-            .or_insert_with(|| create(id, world_seed, salt, w, i))
+        if !self.sequences.contains_key(id) {
+            let (salt, w, i) = (self.salt, self.include_world_seed, self.include_sequence_id);
+            self.sequences
+                .insert(id.to_owned(), create(id, world_seed, salt, w, i));
+        }
+        self.sequences.get_mut(id).expect("inserted")
     }
     /// Lends sequence `id` out (created if missing); `give_back` returns it.
     pub fn lend(&mut self, id: &str, world_seed: i64) -> XoroshiroRandom {
@@ -110,11 +112,13 @@ impl RandomSequences {
     pub fn ids(&self) -> Vec<String> {
         self.sequences.keys().cloned().collect()
     }
+    #[inline]
     pub fn clear(&mut self) -> usize {
         let n = self.sequences.len();
         self.sequences.clear();
         n
     }
+    #[inline]
     pub fn set_defaults(&mut self, salt: i32, include_world_seed: bool, include_sequence_id: bool) {
         self.salt = salt;
         self.include_world_seed = include_world_seed;

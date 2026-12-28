@@ -665,12 +665,13 @@ impl ControllerUi {
         shell::scroller(batch, atlas, &cols, content, self.scroll.amount);
         self.draw_dock(batch, atlas, s, &cols, described, current);
 
-        let mut foot = vec![(cols.button(0), "Done", Target::Done, Declared::Done)];
+        let foot = [
+            (cols.button(0), "Done", Target::Done, Declared::Done),
+            (cols.button(1), "Undo", Target::Undo, Declared::Apply),
+        ];
         // Undo only while there is something to undo.
-        if self.pending(s) {
-            foot.push((cols.button(1), "Undo", Target::Undo, Declared::Apply));
-        }
-        for (rect, label, target, declared) in foot {
+        let foot_len = if self.pending(s) { 2 } else { 1 };
+        for (rect, label, target, declared) in foot.into_iter().take(foot_len) {
             let label = Text::literal(lang::get(label));
             let focused = self.focus == Some(target);
             let primary = target == Target::Done;

@@ -117,6 +117,7 @@ impl CurrentTarget for Pushed<'_> {
         Ok(())
     }
 }
+#[inline]
 pub fn wrap(a: f32) -> f32 {
     let mut a = a % 360.0;
     if a >= 180.0 {
@@ -129,6 +130,7 @@ pub fn wrap(a: f32) -> f32 {
 }
 impl MobWorld<'_> {
     /// FluidState.getHeight: a full block under the same fluid, else amount / 9.
+    #[inline]
     pub fn fluid_height(&self, x: i32, y: i32, z: i32) -> (Fluid, f64) {
         let f = self.facts.get(self.world.block(x, y, z));
         if f.fluid == Fluid::None {
@@ -148,21 +150,23 @@ impl MobWorld<'_> {
         // The eye column below, in the box but for a box thinner than the
         // deflation.
         let (ex, ez) = (
-            ((lo.x + hi.x) / 2.0).floor() as i32,
-            ((lo.z + hi.z) / 2.0).floor() as i32,
+            ((lo.x + hi.x) * 0.5).floor() as i32,
+            ((lo.z + hi.z) * 0.5).floor() as i32,
+        );
+        let (x0, y0, z0) = (
+            lo.x.floor() as i32,
+            lo.y.floor() as i32,
+            lo.z.floor() as i32,
+        );
+        let (x1, y1, z1) = (
+            hi.x.ceil() as i32 - 1,
+            hi.y.ceil() as i32 - 1,
+            hi.z.ceil() as i32 - 1,
         );
         // Most boxes are in sections without a fluid: no cell to read.
         let cells = (
-            [
-                (lo.x.floor() as i32).min(ex),
-                lo.y.floor() as i32,
-                (lo.z.floor() as i32).min(ez),
-            ],
-            [
-                (hi.x.ceil() as i32 - 1).max(ex),
-                hi.y.ceil() as i32 - 1,
-                (hi.z.ceil() as i32 - 1).max(ez),
-            ],
+            [x0.min(ex), y0, z0.min(ez)],
+            [x1.max(ex), y1, z1.max(ez)],
         );
         if !self
             .world
@@ -170,20 +174,59 @@ impl MobWorld<'_> {
         {
             return out;
         }
-        for x in lo.x.floor() as i32..=(hi.x.ceil() as i32 - 1) {
-            for y in lo.y.floor() as i32..=(hi.y.ceil() as i32 - 1) {
-                for z in lo.z.floor() as i32..=(hi.z.ceil() as i32 - 1) {
-                    let (fluid, h) = self.fluid_height(x, y, z);
-                    if fluid == Fluid::None {
+        let eye_in_box = x0 <= ex && ex <= x1 && z0 <= ez && ez <= z1;
+        let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
+        for x in x0..=x1 {
+            let cx = x >> 4;
+            for z in z0..=z1 {
+                let key = (cx, z >> 4);
+                let chunk = match cached_chunk {
+                    Some((k, c)) if k == key => c,
+                    _ => {
+                        let c = self.world.chunks.get(&key).map(|c| &**c);
+                        cached_chunk = Some((key, c));
+                        c
+                    }
+                };
+                let Some(chunk) = chunk else {
+                    continue;
+                };
+                let is_eye_col = eye_in_box && x == ex && z == ez;
+                for y in y0..=y1 {
+                    let state = chunk.block(x, y, z);
+                    let f = self.facts.get(state);
+                    if f.fluid == Fluid::None {
                         continue;
                     }
+                    let above = self.facts.get(chunk.block(x, y + 1, z));
+                    let h = if above.fluid == f.fluid {
+                        1.0
+                    } else {
+                        f64::from(f.fluid_level) / 9.0
+                    };
                     let top = f64::from(y) + h;
                     if top >= lo.y {
                         let depth = top - lo.y;
-                        match fluid {
+                        match f.fluid {
                             Fluid::Water => {
                                 out.water = out.water.max(depth);
                                 out.in_water = true;
+                                if is_eye_col && !out.eye_in_water && eye_y >= f64::from(y) {
+                                    if eye_y <= top {
+                                        out.eye_in_water = true;
+                                    } else if eye_y <= f64::from(y) + 1.0
+                                        && above.sturdy_full & 1 != 0
+                                    {
+                                        let source = self
+                                            .registry
+                                            .state(state)
+                                            .and_then(|s| s.properties.get("level"))
+                                            .is_none_or(|l| l == "0");
+                                        if source {
+                                            out.eye_in_water = true;
+                                        }
+                                    }
+                                }
                             }
                             Fluid::Lava => {
                                 out.lava = out.lava.max(depth);
@@ -195,28 +238,45 @@ impl MobWorld<'_> {
                 }
             }
         }
-        // EntityFluidInteraction.update: the eyes are in a fluid block of
-        // the box in the entity's column, between its bottom and its height
-        // for the camera.
-        for y in lo.y.floor() as i32..=(hi.y.ceil() as i32 - 1) {
-            let (fluid, h) = self.fluid_height(ex, y, ez);
-            if fluid != Fluid::Water || f64::from(y) + h < lo.y || eye_y < f64::from(y) {
-                continue;
-            }
-            let state = self.world.block(ex, y, ez);
-            let source = self
-                .registry
-                .state(state)
-                .and_then(|s| s.properties.get("level"))
-                .is_none_or(|l| l == "0");
-            let above = self.facts.get(self.world.block(ex, y + 1, ez));
-            let camera = if source && above.sturdy_full & 1 != 0 {
-                1.0
-            } else {
-                h
-            };
-            if eye_y <= f64::from(y) + camera {
-                out.eye_in_water = true;
+        // Fallback when the box was thinner than the deflation so (ex, ez) was
+        // outside x0..=x1 or z0..=z1.
+        if !eye_in_box
+            && let Some(chunk) = self.world.chunks.get(&(ex >> 4, ez >> 4))
+        {
+            for y in y0..=y1 {
+                if eye_y < f64::from(y) {
+                    break;
+                }
+                let state = chunk.block(ex, y, ez);
+                let f = self.facts.get(state);
+                if f.fluid != Fluid::Water {
+                    continue;
+                }
+                let above = self.facts.get(chunk.block(ex, y + 1, ez));
+                let h = if above.fluid == Fluid::Water {
+                    1.0
+                } else {
+                    f64::from(f.fluid_level) / 9.0
+                };
+                let top = f64::from(y) + h;
+                if top < lo.y {
+                    continue;
+                }
+                if eye_y <= top {
+                    out.eye_in_water = true;
+                    break;
+                }
+                if eye_y <= f64::from(y) + 1.0 && above.sturdy_full & 1 != 0 {
+                    let source = self
+                        .registry
+                        .state(state)
+                        .and_then(|s| s.properties.get("level"))
+                        .is_none_or(|l| l == "0");
+                    if source {
+                        out.eye_in_water = true;
+                        break;
+                    }
+                }
             }
         }
         out
@@ -228,23 +288,42 @@ impl MobWorld<'_> {
         let base_y = bounds.min_position().y;
         let b = bounds.deflate(Vec3::new(0.001, 0.001, 0.001));
         let (lo, hi) = (b.min_position(), b.max_position());
+        let (x0, y0, z0) = (
+            lo.x.floor() as i32,
+            lo.y.floor() as i32,
+            lo.z.floor() as i32,
+        );
+        let (x1, y1, z1) = (
+            hi.x.ceil() as i32 - 1,
+            hi.y.ceil() as i32 - 1,
+            hi.z.ceil() as i32 - 1,
+        );
         let mut scene = FlowScene(self);
         let (mut water, mut lava) = (CurrentAccumulator::default(), CurrentAccumulator::default());
-        for x in lo.x.floor() as i32..=(hi.x.ceil() as i32 - 1) {
-            for y in lo.y.floor() as i32..=(hi.y.ceil() as i32 - 1) {
-                for z in lo.z.floor() as i32..=(hi.z.ceil() as i32 - 1) {
-                    let p = BlockPos::new(x, y, z);
-                    let state = self.fluid_tables.fluid(self.world.block(x, y, z));
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    let block = self.world.block(x, y, z);
+                    let state = self.fluid_tables.fluid(block);
                     let current = match state.kind() {
                         FluidKind::Empty => continue,
                         FluidKind::Water | FluidKind::FlowingWater => &mut water,
                         FluidKind::Lava | FluidKind::FlowingLava => &mut lava,
                     };
-                    let surface = f64::from(y) + self.fluid_height(x, y, z).1;
+                    let f = self.facts.get(block);
+                    let h = if f.fluid == Fluid::None {
+                        0.0
+                    } else if self.facts.get(self.world.block(x, y + 1, z)).fluid == f.fluid {
+                        1.0
+                    } else {
+                        f64::from(f.fluid_level) / 9.0
+                    };
+                    let surface = f64::from(y) + h;
                     if surface < lo.y {
                         continue;
                     }
                     current.height = current.height.max(surface - base_y);
+                    let p = BlockPos::new(x, y, z);
                     let mut flow = flow_at(&mut scene, state, p).unwrap_or(Vec3::ZERO);
                     if current.height < 0.4 {
                         flow = flow.scale(current.height);
@@ -299,55 +378,96 @@ impl MobWorld<'_> {
             [*rx.end(), *ry.end(), *rz.end()],
             |s| self.collision.reaches_out(s),
         );
+        let mut scene = SceneCollisions {
+            world: self.world,
+            binding: self.collision,
+            subject: None,
+        };
+        let context = horizon_world::collision_context::CollisionContext::empty(false);
+        let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
         let mut best: Option<(f64, [i32; 3])> = None;
         for x in rx {
+            let meets_x = meets(Axis::X, x);
+            if !outer && !meets_x {
+                continue;
+            }
+            let cx = x >> 4;
+            let lx = x & 15;
+            let dx = f64::from(x) + 0.5 - from.x;
+            let dx2 = dx * dx;
             for z in rz.clone() {
-                let column = meets(Axis::X, x) && meets(Axis::Z, z);
+                let column = meets_x && meets(Axis::Z, z);
                 if !outer && !column {
                     continue;
                 }
-                let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4)) else {
+                let key = (cx, z >> 4);
+                let chunk = match cached_chunk {
+                    Some((k, c)) if k == key => c,
+                    _ => {
+                        let c = self.world.chunks.get(&key).map(|c| &**c);
+                        cached_chunk = Some((key, c));
+                        c
+                    }
+                };
+                let Some(chunk) = chunk else {
                     continue;
                 };
+                let lz = z & 15;
+                let dz = f64::from(z) + 0.5 - from.z;
+                let dxz2 = dx2 + dz * dz;
                 for y in ry.clone() {
-                    if !outer && !meets(Axis::Y, y) {
+                    let meets_y = meets(Axis::Y, y);
+                    if !outer && !meets_y {
                         continue;
                     }
-                    let state = chunk.block(x & 15, y, z & 15);
+                    let state = chunk.block(lx, y, lz);
+                    if self.facts.is_air(state) {
+                        continue;
+                    }
                     let Ok(block) = self.collision.collision_block(state) else {
                         continue;
                     };
-                    if !(block.large_collision_shape
-                        || block.moving_piston
-                        || (column && meets(Axis::Y, y)))
+                    if !(block.large_collision_shape || block.moving_piston || (column && meets_y))
                     {
                         continue;
                     }
-                    if !self
-                        .block_collision_boxes(x, y, z)
-                        .iter()
-                        .any(|b| b.intersects(area))
+                    let dy = f64::from(y) + 0.5 - from.y;
+                    let d = dxz2 + dy * dy;
+                    if let Some((bd, b)) = best
+                        && !(d < bd || (d == bd && (y, z, x) > (b[1], b[2], b[0])))
                     {
                         continue;
                     }
-                    let d = (f64::from(x) + 0.5 - from.x).powi(2)
-                        + (f64::from(y) + 0.5 - from.y).powi(2)
-                        + (f64::from(z) + 0.5 - from.z).powi(2);
-                    let greater = |b: [i32; 3]| (y, z, x) > (b[1], b[2], b[0]);
-                    if best.is_none_or(|(bd, b)| d < bd || d == bd && greater(b)) {
-                        best = Some((d, [x, y, z]));
+                    let at = BlockPos::new(x, y, z);
+                    let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+                    let hit = self
+                        .collision
+                        .collision_shape_with_context(&mut scene, state, at, &context)
+                        .is_ok_and(|shape| {
+                            shape
+                                .boxes()
+                                .iter()
+                                .any(|b| b.move_by(offset).intersects(area))
+                        });
+                    if !hit {
+                        continue;
                     }
+                    best = Some((d, [x, y, z]));
                 }
             }
         }
         best.map(|(_, p)| p)
     }
+    #[inline]
     pub fn no_collision(&self, b: Aabb) -> bool {
         let mut scene = SceneCollisions {
             world: self.world,
             binding: self.collision,
             subject: None,
         };
+        if scene.cells_without_collision(b) {
+            return true;
+        }
         scene.unobstructed(b).unwrap_or(false)
     }
     /// `LevelReader.containsAnyLiquid`: the blocks from the box's minimum
@@ -401,9 +521,11 @@ impl Mob {
             self.position = Vec3::new(p.x, p.y - old_h / 2.0 + 1.0e-6, p.z);
         }
     }
+    #[inline]
     fn no_physics(&self) -> bool {
         false
     }
+    #[inline]
     pub fn eye_y(&self) -> f64 {
         self.position.y + self.eye_height()
     }
@@ -423,6 +545,9 @@ impl Mob {
             self.position.z.floor() as i32,
         );
         let state = w.world.block(x, y, z);
+        if w.facts.is_air(state) {
+            return false;
+        }
         let facts = w.facts.get(state);
         if self.extra.fall_flying && w.has_tag("minecraft:can_glide_through", &facts.name) {
             return false;
@@ -439,6 +564,7 @@ impl Mob {
     /// living entity (`extra.model_scale`, 0 when none came), through the
     /// species' `sanitizeScale` override. Every box, eye height, seat and
     /// shadow radius takes it.
+    #[inline]
     pub fn model_scale(&self) -> f32 {
         let scale = if self.extra.model_scale > 0.0 {
             self.extra.model_scale
@@ -456,6 +582,7 @@ impl Mob {
     /// Entity dimensions: the type's, a class's BABY_DIMENSIONS, or the
     /// slime size scaling.
     /// `EntityDimensions` (float width, height and eye height) widened to double.
+    #[inline]
     pub fn dims(&self) -> (f64, f64, f64) {
         // LivingEntity.SLEEPING_DIMENSIONS.
         if super::villager::sleeping(self) {
@@ -466,11 +593,13 @@ impl Mob {
     /// `dims` without the sleeping box: a sleeping villager's
     /// `getDimensions(Pose.STANDING)`, whose eye height lays it in the bed
     /// (`LivingEntityRenderer.submit`).
+    #[inline]
     pub fn awake_dims(&self) -> (f64, f64, f64) {
         self.awake_dims_in(self.extra.pose == super::sync::LONG_JUMPING)
     }
     /// `Entity.getDimensions(Pose)` of the standing pose, or of
     /// `Pose.LONG_JUMPING` (what `LongJumpUtil` checks an arc with).
+    #[inline]
     pub fn awake_dims_in(&self, long_jumping: bool) -> (f64, f64, f64) {
         let k = &self.kind;
         // `LivingEntity.getDimensions` is `getDefaultDimensions(pose).scale(
@@ -503,49 +632,85 @@ impl Mob {
                 super::species::Baby::None => {}
             }
         }
-        // Goat.getDefaultDimensions: a long jump scales the box by 0.7.
-        if long_jumping && k.species == super::Species::Goat {
-            (w, h, e) = (w * 0.7_f32, h * 0.7_f32, e * 0.7_f32);
-        }
-        // Camel.getDefaultDimensions: a sitting camel is lower.
-        if super::camel::is_camel(k.species) && super::camel::sitting(self) {
-            (w, h, e) = super::camel::sitting_dims(self.is_baby());
-        }
-        // Warden.getDefaultDimensions: a metre tall while digging or emerging.
-        if self.kind.species == super::Species::Warden && super::warden::digging_or_emerging(self) {
-            h = 1.0;
-            e = 0.85;
-        }
-        if self.kind.species == super::Species::Pufferfish {
-            let s = super::aquatic::puff_scale(self.extra.size) as f32;
-            (w, h, e) = (w * s, h * s, e * s);
-        } else if self.kind.species == super::Species::Phantom {
+        match k.species {
+            // Goat.getDefaultDimensions: a long jump scales the box by 0.7.
+            super::Species::Goat => {
+                if long_jumping {
+                    (w, h, e) = (w * 0.7_f32, h * 0.7_f32, e * 0.7_f32);
+                }
+                if self.extra.size > 0 {
+                    let s = self.extra.size as f32;
+                    (w, h, e) = (w * s, h * s, e * s);
+                }
+            }
+            // Camel.getDefaultDimensions: a sitting camel is lower.
+            s if super::camel::is_camel(s) => {
+                if super::camel::sitting(self) {
+                    (w, h, e) = super::camel::sitting_dims(self.is_baby());
+                }
+                if self.extra.size > 0 {
+                    let s = self.extra.size as f32;
+                    (w, h, e) = (w * s, h * s, e * s);
+                }
+            }
+            // Warden.getDefaultDimensions: a metre tall while digging or emerging.
+            super::Species::Warden => {
+                if super::warden::digging_or_emerging(self) {
+                    h = 1.0;
+                    e = 0.85;
+                }
+                if self.extra.size > 0 {
+                    let s = self.extra.size as f32;
+                    (w, h, e) = (w * s, h * s, e * s);
+                }
+            }
+            super::Species::Pufferfish => {
+                let s = super::aquatic::puff_scale(self.extra.size) as f32;
+                (w, h, e) = (w * s, h * s, e * s);
+            }
             // Phantom.getDefaultDimensions: 1 + 0.15 per size.
-            let s = 1.0 + 0.15 * self.extra.size as f32;
-            (w, h, e) = (w * s, h * s, e * s);
-        } else if self.extra.size > 0 {
-            let s = self.extra.size as f32;
-            (w, h, e) = (w * s, h * s, e * s);
-        }
-        // Shulker.getDefaultDimensions: the last scale, over everything
-        // above, is the lid opening upward on a shell attached to the floor.
-        if k.species == super::Species::Shulker
-            && let Some(s) = super::shulker::peek_height_scale(self)
-        {
-            (h, e) = (h * s, e * s);
-        }
-        // Salmon.getDefaultDimensions: the variant's bounding box scale (small
-        // 0.5, medium 1.0, large 1.5) over the whole fish box.
-        if k.species == super::Species::Salmon {
-            let s = super::aquatic::salmon_scale(self.extra.variant);
-            (w, h, e) = (w * s, h * s, e * s);
-        }
-        // PolarBear.getDefaultDimensions: the rear-up animation scales the box
-        // by (1, 1 + clientSideStandAnimation / 6), so a bear at full height is
-        // twice as tall, with its eyes twice as high and the same width.
-        if k.species == super::Species::PolarBear {
-            let f = super::polar_bear::stand_box_scale(self);
-            (h, e) = (h * f, e * f);
+            super::Species::Phantom => {
+                let s = 1.0 + 0.15 * self.extra.size as f32;
+                (w, h, e) = (w * s, h * s, e * s);
+            }
+            // Shulker.getDefaultDimensions: the last scale, over everything
+            // above, is the lid opening upward on a shell attached to the floor.
+            super::Species::Shulker => {
+                if self.extra.size > 0 {
+                    let s = self.extra.size as f32;
+                    (w, h, e) = (w * s, h * s, e * s);
+                }
+                if let Some(s) = super::shulker::peek_height_scale(self) {
+                    (h, e) = (h * s, e * s);
+                }
+            }
+            // Salmon.getDefaultDimensions: the variant's bounding box scale (small
+            // 0.5, medium 1.0, large 1.5) over the whole fish box.
+            super::Species::Salmon => {
+                if self.extra.size > 0 {
+                    let s = self.extra.size as f32;
+                    (w, h, e) = (w * s, h * s, e * s);
+                }
+                let s = super::aquatic::salmon_scale(self.extra.variant);
+                (w, h, e) = (w * s, h * s, e * s);
+            }
+            // PolarBear.getDefaultDimensions: the rear-up animation scales the box
+            // by (1, 1 + clientSideStandAnimation / 6), so a bear at full height is
+            // twice as tall, with its eyes twice as high and the same width.
+            super::Species::PolarBear => {
+                if self.extra.size > 0 {
+                    let s = self.extra.size as f32;
+                    (w, h, e) = (w * s, h * s, e * s);
+                }
+                let f = super::polar_bear::stand_box_scale(self);
+                (h, e) = (h * f, e * f);
+            }
+            _ => {
+                if self.extra.size > 0 {
+                    let s = self.extra.size as f32;
+                    (w, h, e) = (w * s, h * s, e * s);
+                }
+            }
         }
         // `EntityDimensions.scale(getScale())`: width and height by the scale,
         // the eye height by its height factor (the same one).
@@ -555,6 +720,7 @@ impl Mob {
             f64::from(e * scale),
         )
     }
+    #[inline]
     pub fn eye_height(&self) -> f64 {
         self.dims().2
     }
@@ -564,12 +730,15 @@ impl Mob {
     /// `getPosition(partialTick)`, the position the frame draws, not this
     /// tick's. A mob walking across a cell boundary is drawn lit by the cell it
     /// is drawn in.
+    #[inline]
     pub fn light_probe(&self, partial: f64) -> [i32; 3] {
         eye_probe_cell(self.previous, self.position, self.eye_height(), partial)
     }
+    #[inline]
     pub fn width(&self) -> f32 {
         self.dims().0 as f32
     }
+    #[inline]
     pub fn height(&self) -> f32 {
         self.dims().1 as f32
     }
@@ -578,9 +747,11 @@ impl Mob {
     /// a magma cube, a piglin brute, a tadpole, or anything that is not an
     /// `AgeableMob` at all is an adult whatever `Age` says, so its box, voice,
     /// breeding, growth, drops and goals stay an adult's.
+    #[inline]
     pub fn is_baby(&self) -> bool {
         self.extra.age < 0 && super::species::can_be_a_baby(self.kind.species)
     }
+    #[inline]
     pub fn fluid_jump_threshold(&self) -> f64 {
         // Breeze.getFluidJumpThreshold: its eye height.
         if self.species() == super::Species::Breeze {
@@ -588,6 +759,7 @@ impl Mob {
         }
         if self.eye_height() < 0.4 { 0.0 } else { 0.4 }
     }
+    #[inline]
     pub fn is_in_liquid(&self) -> bool {
         self.fluids.in_water || self.fluids.in_lava
     }
@@ -657,10 +829,26 @@ impl Mob {
     /// the boxes of the mobs whose `canBeCollidedWith(this)` holds (a living
     /// shulker, a happy ghast held still), but not this mob's vehicle or a
     /// fellow passenger (`Entity.canCollideWith`).
+    #[allow(dead_code)]
     fn entity_collisions(&self, w: &MobWorld, movement: Vec3) -> Vec<Aabb> {
-        let area = self.bounds().expand_towards(movement);
+        let mut out = Vec::new();
+        self.entity_collisions_into(w, self.bounds(), movement, &mut out);
+        out
+    }
+    fn entity_collisions_into(
+        &self,
+        w: &MobWorld,
+        bounds: Aabb,
+        movement: Vec3,
+        out: &mut Vec<Aabb>,
+    ) {
+        out.clear();
+        if w.others.is_empty() || w.others_solid.is_some_and(|s| s.is_empty()) {
+            return;
+        }
+        let area = bounds.expand_towards(movement);
         if area.average_size() < 1.0e-7 {
-            return Vec::new();
+            return;
         }
         let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
         let mover = self.species();
@@ -671,17 +859,19 @@ impl Mob {
                 && !self.passenger_of_same_vehicle(s.id, s.vehicle)
         };
         match w.others_solid {
-            Some(slots) => slots
-                .iter()
-                .map(|&i| &w.others[i as usize])
-                .filter(blocks)
-                .map(|s| s.bounds)
-                .collect(),
-            None => w.others.iter().filter(blocks).map(|s| s.bounds).collect(),
+            Some(slots) => out.extend(
+                slots
+                    .iter()
+                    .map(|&i| &w.others[i as usize])
+                    .filter(blocks)
+                    .map(|s| s.bounds),
+            ),
+            None => out.extend(w.others.iter().filter(blocks).map(|s| s.bounds)),
         }
     }
     /// `Entity.isPassengerOfSameVehicle` toward the entity `id` riding
     /// `vehicle`: one rides the other, or both ride the same one.
+    #[inline]
     fn passenger_of_same_vehicle(&self, id: u32, vehicle: Option<u32>) -> bool {
         self.extra.mount == Some(id)
             || vehicle == Some(self.id)
@@ -697,10 +887,13 @@ impl Mob {
             self.velocity = Vec3::ZERO;
         }
         let step = self.kind.step_height as f32;
+        let bounds = self.bounds();
+        let swept = bounds.expand_towards(wanted);
+        let lava_walker = self.kind.flags.lava_walker;
         let scene = SceneCollisions {
             world: w.world,
             binding: w.collision,
-            subject: self.kind.flags.lava_walker.then(|| PowderSnowSubject {
+            subject: lava_walker.then(|| PowderSnowSubject {
                 fall_distance: self.fall_distance,
                 lava_walker: true,
                 ..Default::default()
@@ -709,17 +902,56 @@ impl Mob {
         // Entity.collide: the world border's walls stop the mob too, and so
         // do the entities it may not pass through.
         let border = w.border.map(|b| (b, [self.position.x, self.position.z]));
-        let entities = self.entity_collisions(w, wanted);
-        let moved = scene
-            .resolve_in_border_with(
-                self.bounds(),
-                wanted,
-                step,
-                self.on_ground,
-                border,
-                &entities,
-            )
-            .unwrap_or(Vec3::ZERO);
+        let has_solid_others = !w.others.is_empty() && w.others_solid.is_none_or(|s| !s.is_empty());
+        let moved = if !has_solid_others {
+            if !lava_walker
+                && border
+                    .is_none_or(|(b, [x, z])| !b.is_inside_close_to_border(x, z, swept))
+                && scene.cells_without_collision(swept)
+            {
+                wanted
+            } else {
+                scene
+                    .resolve_in_border_with(bounds, wanted, step, self.on_ground, border, &[])
+                    .unwrap_or(Vec3::ZERO)
+            }
+        } else {
+            thread_local! {
+                static ENTITY_COLLISIONS_SCRATCH: std::cell::RefCell<Vec<Aabb>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let mut entities = ENTITY_COLLISIONS_SCRATCH.with_borrow_mut(std::mem::take);
+            self.entity_collisions_into(w, bounds, wanted, &mut entities);
+            let moved = if entities.is_empty()
+                && !lava_walker
+                && border
+                    .is_none_or(|(b, [x, z])| !b.is_inside_close_to_border(x, z, swept))
+                && scene.cells_without_collision(swept)
+            {
+                wanted
+            } else {
+                scene
+                    .resolve_in_border_with(
+                        bounds,
+                        wanted,
+                        step,
+                        self.on_ground,
+                        border,
+                        &entities,
+                    )
+                    .unwrap_or(Vec3::ZERO)
+            };
+            entities.clear();
+            if entities.capacity() > 64 {
+                entities.shrink_to(64);
+            }
+            ENTITY_COLLISIONS_SCRATCH.with_borrow_mut(|slot| {
+                if entities.capacity() >= slot.capacity() {
+                    *slot = entities;
+                }
+            });
+            moved
+        };
         let length = moved.x * moved.x + moved.y * moved.y + moved.z * moved.z;
         let wanted_length = wanted.x * wanted.x + wanted.y * wanted.y + wanted.z * wanted.z;
         if length > 1.0e-7 || wanted_length - length < 1.0e-7 {
@@ -742,7 +974,7 @@ impl Mob {
         self.on_ground = self.vertical_collision_below;
         // Strider.checkFallDamage: lava breaks any fall, and the fluid state
         // waits for the next baseTick; Bat and Bee.checkFallDamage do nothing.
-        if self.kind.flags.lava_walker && self.fluids.in_lava {
+        if lava_walker && self.fluids.in_lava {
             self.fall_distance = 0.0;
         } else if !matches!(self.kind.species, super::Species::Bat | super::Species::Bee) {
             self.check_fall_damage(w, moved, events);
@@ -787,6 +1019,7 @@ impl Mob {
         self.velocity = horizon_world::entity_move::scale_by_block_speed(self.velocity, factor);
     }
     /// `Entity.getBlockSpeedFactor` at the mob's feet.
+    #[inline]
     fn block_speed_factor(&self, w: &MobWorld) -> f32 {
         crate::motion::block_speed_factor_at(
             w.world,
@@ -801,7 +1034,6 @@ impl Mob {
     /// by that tick's drag, and the server shows the surface of one it is at the
     /// top of.
     pub fn apply_effects_from_blocks(&mut self, w: &MobWorld, events: &mut Vec<MobEvent>) {
-        let mut tops = Vec::new();
         if crate::motion::bubble_column_push_over(
             w.world,
             w.registry,
@@ -809,14 +1041,13 @@ impl Mob {
             w.collision,
             self.bounds(),
             &mut self.velocity,
-            |pos| tops.push(pos),
+            |pos| {
+                events.push(MobEvent::BubbleColumnParticles {
+                    pos: [pos.x, pos.y, pos.z],
+                });
+            },
         ) {
             self.fall_distance = 0.0;
-        }
-        for pos in tops {
-            events.push(MobEvent::BubbleColumnParticles {
-                pos: [pos.x, pos.y, pos.z],
-            });
         }
     }
     /// LivingEntity.checkFallDamage: the fluid state refreshed out of water
@@ -839,12 +1070,12 @@ impl Mob {
     /// The block particles `LivingEntity.checkFallDamage` sends up from the
     /// block a mob lands on, by the power of the fall.
     fn landing_dust(&self, w: &MobWorld, events: &mut Vec<MobEvent>) {
-        let pos = self.block_on_legacy(w);
-        let state = w.world.block(pos[0], pos[1], pos[2]);
         let Some(count) = landing_dust_count(self.fall_distance, self.kind.safe_fall_distance)
         else {
             return;
         };
+        let pos = self.block_on_legacy(w);
+        let state = w.world.block(pos[0], pos[1], pos[2]);
         if w.facts.is_air(state) {
             return;
         }
@@ -861,10 +1092,11 @@ impl Mob {
     /// resets the fall and entering it (after the first tick) splashes.
     pub(super) fn update_fluids(&mut self, w: &MobWorld, events: &mut Vec<MobEvent>) {
         let was_touching_water = self.fluids.in_water;
-        self.fluids = w.fluids(self.bounds(), self.eye_y());
+        let bounds = self.bounds();
+        self.fluids = w.fluids(bounds, self.eye_y());
         // EntityFluidInteraction.applyCurrentTo: the flow pushes the mob.
         if (self.fluids.in_water || self.fluids.in_lava) && self.pushed_by_fluid() {
-            let (water, lava) = w.fluid_currents(self.bounds());
+            let (water, lava) = w.fluid_currents(bounds);
             let lava_scale = if w.nether {
                 0.007
             } else {
@@ -896,20 +1128,41 @@ impl Mob {
         if !super::ai::emits_movement(self) || self.extra.mount.is_some() {
             return;
         }
-        let full = (moved.length() * f64::from(0.6_f32)) as f32;
-        let horizontal =
-            ((moved.x * moved.x + moved.z * moved.z).sqrt() * f64::from(0.6_f32)) as f32;
+        let h_sq = moved.x * moved.x + moved.z * moved.z;
+        let horizontal = if h_sq == 0.0 {
+            0.0
+        } else {
+            (h_sq.sqrt() * f64::from(0.6_f32)) as f32
+        };
+        let full = if moved.y == 0.0 {
+            horizontal
+        } else {
+            ((h_sq + moved.y * moved.y).sqrt() * f64::from(0.6_f32)) as f32
+        };
         let supporting = self.supporting;
         let on = self.supported_on_pos(w, supporting, 1.0e-5);
         let state = w.world.block(on[0], on[1], on[2]);
-        let climbable = w.facts.get(state).name.as_ref() == "minecraft:powder_snow"
-            || w.has_tag("minecraft:climbable", &w.facts.get(state).name);
+        let is_air = w.facts.is_air(state);
+        let climbable = if is_air {
+            false
+        } else if full != horizontal
+            || self.ai.steps.move_dist + horizontal > self.ai.steps.next_step
+        {
+            let name = w.facts.get(state).name.as_ref();
+            name == "minecraft:powder_snow" || w.has_tag("minecraft:climbable", name)
+        } else {
+            false
+        };
         let steps = &mut self.ai.steps;
         steps.move_dist += if climbable { full } else { horizontal };
         steps.fly_dist += full;
-        if steps.move_dist > steps.next_step && !w.facts.is_air(state) {
+        if steps.move_dist > steps.next_step && !is_air {
             let legacy = self.supported_on_pos(w, supporting, 0.2);
-            let legacy_state = w.world.block(legacy[0], legacy[1], legacy[2]);
+            let legacy_state = if legacy == on {
+                state
+            } else {
+                w.world.block(legacy[0], legacy[1], legacy[2])
+            };
             let produced = !w.facts.is_air(legacy_state)
                 && (self.on_ground || climbable)
                 && !self.fluids_swimming();
@@ -961,7 +1214,7 @@ impl Mob {
                     events.push(MobEvent::Sound(sound, at, volume, pitch));
                 }
             }
-        } else if w.facts.is_air(state)
+        } else if is_air
             && self.species() == super::Species::Bee
             && !self.on_ground
             && self.age.is_multiple_of(2)
@@ -974,7 +1227,7 @@ impl Mob {
                 source: self.id,
                 state: horizon_world::registry::BlockStateId(0),
             });
-        } else if w.facts.is_air(state) {
+        } else if is_air {
             // Entity.processFlappingMovement: onFlap runs before the game
             // event. Silent birds still emit it, independently of sound.
             let flapped = match self.species() {
@@ -1007,6 +1260,7 @@ impl Mob {
         }
     }
     /// Entity.isSwimming (mobs never swim in the player sense).
+    #[inline]
     fn fluids_swimming(&self) -> bool {
         false
     }
@@ -1023,25 +1277,28 @@ impl Mob {
             Vec3::new(b.min(Axis::X), b.min(Axis::Y) - 1.0e-6, b.min(Axis::Z)),
             Vec3::new(b.max(Axis::X), b.min(Axis::Y), b.max(Axis::Z)),
         );
-        w.supporting_block(area, self.position).or_else(|| {
-            let back = Vec3::new(-moved.x, 0.0, -moved.z);
-            let shifted = Aabb::new(
-                Vec3::new(
-                    area.min(Axis::X) + back.x,
-                    area.min(Axis::Y),
-                    area.min(Axis::Z) + back.z,
-                ),
-                Vec3::new(
-                    area.max(Axis::X) + back.x,
-                    area.max(Axis::Y),
-                    area.max(Axis::Z) + back.z,
-                ),
-            );
-            w.supporting_block(shifted, self.position)
-        })
+        let found = w.supporting_block(area, self.position);
+        if found.is_some() || (moved.x == 0.0 && moved.z == 0.0) {
+            return found;
+        }
+        let back = Vec3::new(-moved.x, 0.0, -moved.z);
+        let shifted = Aabb::new(
+            Vec3::new(
+                area.min(Axis::X) + back.x,
+                area.min(Axis::Y),
+                area.min(Axis::Z) + back.z,
+            ),
+            Vec3::new(
+                area.max(Axis::X) + back.x,
+                area.max(Axis::Y),
+                area.max(Axis::Z) + back.z,
+            ),
+        );
+        w.supporting_block(shifted, self.position)
     }
     /// `Entity.getBlockStateOnLegacy`'s position: 0.2 below the feet, or the
     /// supporting block.
+    #[inline]
     pub(super) fn block_on_legacy(&self, w: &MobWorld) -> [i32; 3] {
         self.supported_on_pos(w, self.supporting, 0.2)
     }
@@ -1059,23 +1316,23 @@ impl Mob {
         if offset <= 1.0e-5 {
             return p;
         }
-        let name = &w.facts.get(w.world.block(p[0], p[1], p[2])).name;
-        let tall = [
-            "minecraft:fences",
-            "minecraft:walls",
-            "minecraft:fence_gates",
-        ]
-        .iter()
-        .any(|t| w.has_tag(t, name));
-        if offset <= 0.5 && tall {
-            p
-        } else {
-            [
-                p[0],
-                (self.position.y - f64::from(offset)).floor() as i32,
-                p[2],
-            ]
+        if offset <= 0.5 {
+            let state = w.world.block(p[0], p[1], p[2]);
+            if !w.facts.is_air(state) {
+                let name = &w.facts.get(state).name;
+                if w.has_tag("minecraft:fences", name)
+                    || w.has_tag("minecraft:walls", name)
+                    || w.has_tag("minecraft:fence_gates", name)
+                {
+                    return p;
+                }
+            }
         }
+        [
+            p[0],
+            (self.position.y - f64::from(offset)).floor() as i32,
+            p[2],
+        ]
     }
     /// Entity.getOnPos(offset) without a supporting block record.
     pub fn on_pos(&self, offset: f32) -> [i32; 3] {
@@ -1456,11 +1713,12 @@ impl Mob {
         }
         let mut y = movement.y;
         // LivingEntity.travelInAir: levitation lifts by its amplifier.
-        if let Some(&(_, _, amp)) = self
-            .extra
-            .effects
-            .iter()
-            .find(|e| e.0 == "minecraft:levitation")
+        if !self.extra.effects.is_empty()
+            && let Some(&(_, _, amp)) = self
+                .extra
+                .effects
+                .iter()
+                .find(|e| e.0 == "minecraft:levitation")
         {
             y += (0.05 * f64::from(amp + 1) - movement.y) * 0.2;
         } else {
@@ -1544,24 +1802,25 @@ impl Mob {
         }
         // jumpOutOfFluid: Entity.isFree wants the box dry and clear of the
         // entities a mob collides with (canBeCollidedWith: living shulkers).
-        let m = self.velocity;
-        let ahead = self.bounds().move_by(Vec3::new(
-            m.x,
-            m.y + f64::from(0.6_f32) - self.position.y + old_y,
-            m.z,
-        ));
-        let wide = ahead.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-        if self.horizontal_collision
-            && w.no_collision(ahead)
-            && !w.contains_any_liquid(ahead)
-            && !w.others_near(wide).any(|s| {
-                s.id != self.id
-                    && s.alive
-                    && s.species == super::Species::Shulker
-                    && s.bounds.intersects(wide)
-            })
-        {
-            self.velocity.y = f64::from(0.3_f32);
+        if self.horizontal_collision {
+            let m = self.velocity;
+            let ahead = self.bounds().move_by(Vec3::new(
+                m.x,
+                m.y + f64::from(0.6_f32) - self.position.y + old_y,
+                m.z,
+            ));
+            let wide = ahead.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+            if w.no_collision(ahead)
+                && !w.contains_any_liquid(ahead)
+                && !w.others_near(wide).any(|s| {
+                    s.id != self.id
+                        && s.alive
+                        && s.species == super::Species::Shulker
+                        && s.bounds.intersects(wide)
+                })
+            {
+                self.velocity.y = f64::from(0.3_f32);
+            }
         }
         // `LivingEntity.travelInFluid` ends with
         // `floatInLiquidWhileRidden(FluidTags.ENTITY_FLOATABLE)`: a mount with
@@ -1671,7 +1930,11 @@ impl Mob {
             + self.jump_boost_power()
     }
     /// `LivingEntity.getJumpBoostPower`: amplifier + 1 times 0.1, or 0.0 without the effect.
+    #[inline]
     pub fn jump_boost_power(&self) -> f32 {
+        if self.extra.effects.is_empty() {
+            return 0.0;
+        }
         self.extra
             .effects
             .iter()
@@ -1687,17 +1950,20 @@ impl Mob {
             self.position.y.floor() as i32,
             self.position.z.floor() as i32,
         );
-        let below = self.on_pos(0.500_001);
-        let lower = w.world.block(below[0], below[1], below[2]);
         let current = properties
             .get(current)
             .map_or(1.0, |p| p.coefficients.jump_factor);
-        let lower = properties
+        if current != 1.0 {
+            return current;
+        }
+        let below = self.on_pos(0.500_001);
+        let lower = w.world.block(below[0], below[1], below[2]);
+        properties
             .get(lower)
-            .map_or(1.0, |p| p.coefficients.jump_factor);
-        if current == 1.0 { lower } else { current }
+            .map_or(1.0, |p| p.coefficients.jump_factor)
     }
     /// LivingEntity.updateWalkAnimation (client calculateEntityAnimation).
+    #[inline]
     pub fn update_walk_animation(&mut self) {
         let dy = if self.kind.flags.omnidirectional {
             self.position.y - self.previous.y
@@ -1706,7 +1972,12 @@ impl Mob {
         };
         let dx = self.position.x - self.previous.x;
         let dz = self.position.z - self.previous.z;
-        let distance = (dx * dx + dy * dy + dz * dz).sqrt() as f32;
+        let d_sq = dx * dx + dy * dy + dz * dz;
+        let distance = if d_sq == 0.0 {
+            0.0
+        } else {
+            d_sq.sqrt() as f32
+        };
         self.previous_limb_speed = self.limb_speed;
         if self.alive() {
             let (target, factor) = match self.species() {
@@ -1759,6 +2030,9 @@ fn free_position(
     for x in (lo.x - 1.0e-7).floor() as i32 - 1..=(hi.x + 1.0e-7).floor() as i32 + 1 {
         for y in (lo.y - 1.0e-7).floor() as i32 - 1..=(hi.y + 1.0e-7).floor() as i32 + 1 {
             for z in (lo.z - 1.0e-7).floor() as i32 - 1..=(hi.z + 1.0e-7).floor() as i32 + 1 {
+                if w.facts.is_air(w.world.block(x, y, z)) {
+                    continue;
+                }
                 let boxes = w.block_collision_boxes(x, y, z);
                 let touches = boxes.iter().any(|b| {
                     let (a, c) = (b.min_position(), b.max_position());
@@ -1886,19 +2160,21 @@ pub fn eye_probe_cell(previous: Vec3, position: Vec3, eye_height: f64, partial: 
 /// ignores `Entity.playSound` (`except` is null), and the SPLASH game event
 /// stays on the server, so only the bubble and splash particles are kept.
 pub fn client_water_splash(mob: &mut Mob, out: &mut Vec<MobEvent>) {
-    let mut events = Vec::new();
+    let start = out.len();
     let _ = horizon_world::water_splash::water_splash(
-        &mut Splash {
-            mob,
-            events: &mut events,
-        },
+        &mut Splash { mob, events: out },
         1_000_000,
     );
-    out.extend(
-        events
-            .into_iter()
-            .filter(|event| matches!(event, MobEvent::ParticleAt { .. })),
-    );
+    let mut kept = start;
+    for i in start..out.len() {
+        if matches!(out[i], MobEvent::ParticleAt { .. }) {
+            if kept != i {
+                out.swap(kept, i);
+            }
+            kept += 1;
+        }
+    }
+    out.truncate(kept);
 }
 
 /// `Entity.restituteMovementAfterCollisions`' native inputs, bound for a mob:

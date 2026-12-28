@@ -69,6 +69,7 @@ pub enum SpriteOrigin {
 }
 
 /// `Identifier.parse` default namespace.
+#[inline]
 pub fn qualified(id: &str) -> String {
     if id.contains(':') {
         id.to_owned()
@@ -76,9 +77,11 @@ pub fn qualified(id: &str) -> String {
         format!("minecraft:{id}")
     }
 }
+#[inline]
 fn string(v: &Value, key: &str) -> Option<String> {
     v.get(key)?.as_str().map(str::to_owned)
 }
+#[inline]
 fn number(v: &Value, key: &str, default: f64) -> Option<f64> {
     match v.get(key) {
         None => Some(default),
@@ -209,7 +212,13 @@ pub fn list_textures(root: &Path) -> Vec<String> {
                 } else if p.extension().is_some_and(|x| x == "png")
                     && let Ok(rel) = p.strip_prefix(&base)
                 {
-                    let rel = rel.with_extension("").to_string_lossy().replace('\\', "/");
+                    let rel = rel.with_extension("");
+                    let rel = rel.to_string_lossy();
+                    let rel = if rel.contains('\\') {
+                        std::borrow::Cow::Owned(rel.replace('\\', "/"))
+                    } else {
+                        rel
+                    };
                     out.push(format!("{namespace}:{rel}"));
                 }
             }
@@ -382,13 +391,11 @@ pub fn generate(
             let key = argb(&key);
             let target = argb(&target);
             apply_palette(&mut mapped, &key, &target)?;
-            let out: Vec<u8> = mapped
-                .iter()
-                .flat_map(|p| {
-                    let [a, r, g, b] = p.to_be_bytes();
-                    [r, g, b, a]
-                })
-                .collect();
+            let mut out = Vec::with_capacity(mapped.len() * 4);
+            for p in &mapped {
+                let [a, r, g, b] = p.to_be_bytes();
+                out.extend_from_slice(&[r, g, b, a]);
+            }
             drop(mapped);
             Some((w, h, out))
         }

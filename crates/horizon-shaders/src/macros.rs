@@ -260,11 +260,13 @@ impl Macros {
         self.0.remove(name);
     }
 
+    #[inline]
     pub fn is_defined(&self, name: &str) -> bool {
         self.0.contains_key(name)
     }
 
     /// The value of an object-like macro.
+    #[inline]
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0
             .get(name)
@@ -303,6 +305,9 @@ impl Macros {
         &'a self,
         mut tokens: Vec<ExpansionToken<'a>>,
     ) -> (Vec<ExpansionToken<'a>>, bool) {
+        if self.0.is_empty() {
+            return (tokens, false);
+        }
         let mut i = 0;
         let mut unfinished = false;
         while i < tokens.len() {
@@ -453,6 +458,7 @@ impl ExpansionToken<'_> {
         }
     }
 
+    #[inline]
     fn blank(&self) -> bool {
         !self.text.is_empty() && self.text.trim().is_empty()
     }
@@ -497,7 +503,7 @@ fn arguments<'a>(
 /// white space, `##`, and single characters. Concatenated they give back `text`.
 pub(crate) fn lex(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(bytes.len() / 4);
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i] as char;
@@ -532,10 +538,12 @@ pub(crate) fn lex(text: &str) -> Vec<&str> {
     out
 }
 
+#[inline]
 pub(crate) fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_'
 }
 
+#[inline]
 pub(crate) fn is_ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }

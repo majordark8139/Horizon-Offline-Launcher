@@ -153,6 +153,7 @@ impl FnState {
     /// `functionCompilationPermissions`): `function-permission-level` on a
     /// dedicated server, game master (2) otherwise. Whoever runs a function,
     /// its commands need no more than this.
+    #[inline]
     fn command_level(&self) -> u8 {
         self.permission.unwrap_or(2)
     }
@@ -196,13 +197,16 @@ impl Game<'_> {
     }
     fn rebuild_store(&mut self) {
         // The built-in pack first (lowest priority), unless disabled.
-        let stack = pack_stack(
-            &self.world_root,
-            &self.options.resources,
-            self.cmds.vanilla_disabled,
-            &self.level.enabled_features,
-        );
-        let packs: Vec<&DataPack> = stack.builtin.iter().chain(stack.enabled_packs()).collect();
+        let builtin = (!self.cmds.vanilla_disabled).then(|| DataPack::builtin(&self.options.resources));
+        let packs: Vec<&DataPack> = builtin
+            .iter()
+            .chain(
+                self.fns
+                    .enabled
+                    .iter()
+                    .filter_map(|id| self.fns.packs.iter().find(|p| &p.id == id)),
+            )
+            .collect();
         let store = DataStore::load(&packs);
         for (id, e) in &store.errors {
             log::warn!("Horizon: failed to load function {id}: {e}");
@@ -266,7 +270,7 @@ impl Game<'_> {
         ] {
             let entry = reg.by_registry.entry(registry.to_owned()).or_default();
             for (id, _) in overrides.entries(bundle) {
-                if !entry.ids.contains(&id.to_owned()) {
+                if !entry.ids.iter().any(|x| x == id) {
                     entry.ids.push(id.to_owned());
                 }
             }
@@ -277,7 +281,7 @@ impl Game<'_> {
             .entry("minecraft:worldgen/biome".to_owned())
             .or_default();
         for (id, _, _) in overrides.tags("biome_tags") {
-            if !entry.tags.contains(&id.to_owned()) {
+            if !entry.tags.iter().any(|x| x == id) {
                 entry.tags.push(id.to_owned());
             }
         }
@@ -287,7 +291,7 @@ impl Game<'_> {
             .entry("minecraft:worldgen/structure".to_owned())
             .or_default();
         for (id, _, _) in overrides.tags("structure_tags") {
-            if !entry.tags.contains(&id.to_owned()) {
+            if !entry.tags.iter().any(|x| x == id) {
                 entry.tags.push(id.to_owned());
             }
         }

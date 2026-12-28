@@ -35,6 +35,7 @@ pub const WHITE: u32 = 0xFFFFFF;
 pub const LIGHT_PURPLE: u32 = 0xFF55FF;
 pub const DARK_PURPLE: u32 = 0xAA00AA;
 
+#[inline]
 pub fn named_color(name: &str) -> Option<u32> {
     COLORS.iter().find(|c| c.1 == name).map(|c| c.2)
 }
@@ -78,6 +79,7 @@ pub enum InlineObject {
     },
 }
 impl InlineObject {
+    #[inline]
     pub fn fallback(&self) -> &str {
         match self {
             Self::Player { fallback, .. } | Self::Atlas { fallback, .. } => fallback,
@@ -116,6 +118,7 @@ pub fn font_id(v: &Value) -> Option<String> {
     crate::identifier::parse_identifier(v.as_str()?)
 }
 impl Style {
+    #[inline]
     pub fn color(c: u32) -> Self {
         Self {
             color: Some(c),
@@ -148,9 +151,11 @@ impl Style {
             self.font.clone_from(&base.font);
         }
     }
+    #[inline]
     pub fn is_bold(&self) -> bool {
         self.bold == Some(true)
     }
+    #[inline]
     pub fn is_italic(&self) -> bool {
         self.italic == Some(true)
     }
@@ -185,6 +190,7 @@ impl From<String> for Text {
     }
 }
 impl Text {
+    #[inline]
     pub fn empty() -> Self {
         Self::default()
     }
@@ -320,6 +326,7 @@ impl Text {
     /// The `Component` as vanilla's JSON (ComponentSerialization): the one
     /// built through the constructors, else the spans as literal siblings.
     /// The key of a `Component.translatable` built through [`Text::translate`].
+    #[inline]
     pub fn translation_key(&self) -> Option<&str> {
         self.source.as_deref()?.get("translate")?.as_str()
     }
@@ -347,9 +354,10 @@ impl Text {
             .as_object()
             .and_then(|o| o.get("text").filter(|_| o.len() == 1))
         {
-            Some(Value::String(s)) if s.parse::<i64>().is_ok_and(|n| n.to_string() == *s) => {
-                s.parse::<i64>().map_or(c.clone(), Value::from)
-            }
+            Some(Value::String(s)) => match s.parse::<i64>() {
+                Ok(n) if n.to_string() == *s => Value::from(n),
+                _ => c,
+            },
             _ => c,
         }
     }
@@ -394,14 +402,24 @@ impl Text {
     }
     /// Component.getString: the plain characters.
     pub fn plain(&self) -> String {
-        self.spans
+        let len: usize = self
+            .spans
             .iter()
             .map(|s| match &s.style.inline_object {
-                Some(object) if s.text == "\u{fffc}" => object.fallback(),
-                _ => s.text.as_str(),
+                Some(object) if s.text == "\u{fffc}" => object.fallback().len(),
+                _ => s.text.len(),
             })
-            .collect()
+            .sum();
+        let mut out = String::with_capacity(len);
+        for s in &self.spans {
+            match &s.style.inline_object {
+                Some(object) if s.text == "\u{fffc}" => out.push_str(object.fallback()),
+                _ => out.push_str(&s.text),
+            }
+        }
+        out
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.spans.iter().all(|s| s.text.is_empty())
     }

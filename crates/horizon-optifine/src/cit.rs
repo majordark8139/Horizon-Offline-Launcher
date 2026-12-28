@@ -38,6 +38,7 @@ pub struct Damage {
 }
 
 impl Damage {
+    #[inline]
     pub fn matches(&self, damage: u32, max_damage: u32) -> bool {
         let mut value = damage as i32;
         if let Some(mask) = self.mask {
@@ -81,21 +82,20 @@ impl Factor {
             None => s.parse().ok(),
         };
         let code = code.or_else(|| {
-            let names = [
-                "GL_ZERO",
-                "GL_ONE",
-                "GL_SRC_COLOR",
-                "GL_ONE_MINUS_SRC_COLOR",
-                "GL_SRC_ALPHA",
-                "GL_ONE_MINUS_SRC_ALPHA",
-                "GL_DST_ALPHA",
-                "GL_ONE_MINUS_DST_ALPHA",
-                "GL_DST_COLOR",
-                "GL_ONE_MINUS_DST_COLOR",
-                "GL_SRC_ALPHA_SATURATE",
-            ];
-            let i = names.iter().position(|n| *n == s)? as u32;
-            Some(if i < 2 { i } else { 0x300 + i - 2 })
+            Some(match s {
+                "GL_ZERO" => 0,
+                "GL_ONE" => 1,
+                "GL_SRC_COLOR" => 0x300,
+                "GL_ONE_MINUS_SRC_COLOR" => 0x301,
+                "GL_SRC_ALPHA" => 0x302,
+                "GL_ONE_MINUS_SRC_ALPHA" => 0x303,
+                "GL_DST_ALPHA" => 0x304,
+                "GL_ONE_MINUS_DST_ALPHA" => 0x305,
+                "GL_DST_COLOR" => 0x306,
+                "GL_ONE_MINUS_DST_COLOR" => 0x307,
+                "GL_SRC_ALPHA_SATURATE" => 0x308,
+                _ => return None,
+            })
         })?;
         use Factor::*;
         Some(match code {
@@ -310,9 +310,10 @@ impl ValueTest {
             ValueTest::Range(RangeList::parse(v)?)
         } else if let Some(v) = value.strip_prefix("raw:") {
             ValueTest::Raw(Name::parse(v)?)
-        } else if ["pattern:", "ipattern:", "regex:", "iregex:"]
-            .iter()
-            .any(|p| value.starts_with(p))
+        } else if value.starts_with("pattern:")
+            || value.starts_with("ipattern:")
+            || value.starts_with("regex:")
+            || value.starts_with("iregex:")
         {
             ValueTest::Text(Name::parse(value)?)
         } else {
@@ -527,11 +528,19 @@ impl Rule {
         }
         let int = |v: &str| v.parse::<i32>().ok();
         let damage = match props.get("damage") {
-            Some(v) => Some(Damage {
-                ranges: RangeList::parse(&v.replace('%', ""))?,
-                percent: v.contains('%'),
-                mask: optional(props, &["damageMask", "damage_mask"], int)?,
-            }),
+            Some(v) => {
+                let percent = v.contains('%');
+                let ranges = if percent {
+                    RangeList::parse(&v.replace('%', ""))?
+                } else {
+                    RangeList::parse(v)?
+                };
+                Some(Damage {
+                    ranges,
+                    percent,
+                    mask: optional(props, &["damageMask", "damage_mask"], int)?,
+                })
+            }
             None => None,
         };
         let enchantments = props
@@ -628,6 +637,7 @@ impl Rule {
 
     /// Which of two matching rules is chosen: `Less` for the one that wins, the higher weight,
     /// then the path that sorts first.
+    #[inline]
     pub fn priority(&self, other: &Self) -> std::cmp::Ordering {
         (other.weight, &self.path).cmp(&(self.weight, &other.path))
     }
@@ -723,7 +733,10 @@ fn asset(
     exists: &impl Fn(&str) -> bool,
 ) -> Option<String> {
     let last = value.rsplit('/').next().unwrap_or(value);
-    let value = if last.ends_with(&format!(".{ext}")) {
+    let has_ext = last.len() > ext.len()
+        && last.ends_with(ext)
+        && last.as_bytes()[last.len() - ext.len() - 1] == b'.';
+    let value = if has_ext {
         value.to_owned()
     } else {
         format!("{value}.{ext}")
@@ -743,7 +756,7 @@ fn asset(
             if let Some((ns, rest)) = resolved
                 .strip_prefix("assets/")
                 .and_then(|p| p.split_once('/'))
-                && !rest.starts_with(&format!("{typed}/"))
+                && !rest.strip_prefix(typed).is_some_and(|r| r.starts_with('/'))
             {
                 candidates.push(format!("assets/{ns}/{typed}/{rest}"));
             }

@@ -46,24 +46,29 @@ impl Name {
         }
     }
 
+    #[inline]
     pub fn matches(&self, name: &str) -> bool {
         match self {
             Name::Exact(n) => n == name,
             Name::Regex(re) => re.is_match(name),
             Name::Glob {
                 pattern,
-                ignore_case: false,
-            } => glob(
-                &pattern.chars().collect::<Vec<_>>(),
-                &name.chars().collect::<Vec<_>>(),
-            ),
-            Name::Glob {
-                pattern,
-                ignore_case: true,
-            } => glob(
-                &pattern.to_lowercase().chars().collect::<Vec<_>>(),
-                &name.to_lowercase().chars().collect::<Vec<_>>(),
-            ),
+                ignore_case,
+            } => {
+                if pattern.is_ascii() && name.is_ascii() {
+                    glob_bytes(pattern.as_bytes(), name.as_bytes(), *ignore_case)
+                } else if *ignore_case {
+                    glob(
+                        &pattern.to_lowercase().chars().collect::<Vec<_>>(),
+                        &name.to_lowercase().chars().collect::<Vec<_>>(),
+                    )
+                } else {
+                    glob(
+                        &pattern.chars().collect::<Vec<_>>(),
+                        &name.chars().collect::<Vec<_>>(),
+                    )
+                }
+            }
         }
     }
 }
@@ -71,6 +76,39 @@ impl Name {
 /// `*` any run, `?` one character, the whole name. Star backtracking: on a mismatch only the
 /// last `*` takes one more character, so it runs in O(pattern × name), whatever the stars (a
 /// name comes from whoever named the item, and this runs per item per frame).
+fn glob_bytes(p: &[u8], s: &[u8], ignore_case: bool) -> bool {
+    let eq = |a: u8, b: u8| {
+        if ignore_case {
+            a.to_ascii_lowercase() == b.to_ascii_lowercase()
+        } else {
+            a == b
+        }
+    };
+    let (mut pi, mut si) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        match p.get(pi) {
+            Some(&b'*') => {
+                star = Some((pi, si));
+                pi += 1;
+            }
+            Some(&c) if c == b'?' || eq(c, s[si]) => {
+                pi += 1;
+                si += 1;
+            }
+            _ => match star {
+                Some((sp, ss)) => {
+                    pi = sp + 1;
+                    si = ss + 1;
+                    star = Some((sp, ss + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
+}
+
 fn glob(p: &[char], s: &[char]) -> bool {
     let (mut pi, mut si) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -123,6 +161,7 @@ impl RangeList {
         Some(Self(out))
     }
 
+    #[inline]
     pub fn contains(&self, n: i32) -> bool {
         self.0.iter().any(|&(lo, hi)| (lo..=hi).contains(&n))
     }
@@ -163,9 +202,21 @@ impl IdList {
     }
 
     /// An empty include list (only exclusions) admits everything not excluded.
+    #[inline]
     pub fn matches(&self, id: &str) -> bool {
-        let id = namespaced(id);
-        (self.include.is_empty() || self.include.contains(&id)) && !self.exclude.contains(&id)
+        (self.include.is_empty() || self.include.iter().any(|x| eq_namespaced(id, x)))
+            && !self.exclude.iter().any(|x| eq_namespaced(id, x))
+    }
+}
+
+#[inline]
+fn eq_namespaced(id: &str, target: &str) -> bool {
+    if id.contains(':') {
+        id.eq_ignore_ascii_case(target)
+    } else {
+        target
+            .strip_prefix("minecraft:")
+            .is_some_and(|rest| id.eq_ignore_ascii_case(rest))
     }
 }
 
@@ -218,8 +269,9 @@ impl BlockMatch {
     }
 
     /// `state` answers a block state property's value.
+    #[inline]
     pub fn matches<'a>(&self, id: &str, state: impl Fn(&str) -> Option<&'a str>) -> bool {
-        namespaced(id) == self.id
+        eq_namespaced(id, &self.id)
             && self
                 .states
                 .iter()

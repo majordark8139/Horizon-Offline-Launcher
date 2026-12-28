@@ -29,6 +29,7 @@ const SIGNAL_ORDER: [Direction; 6] = [
 ];
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+    #[inline]
     fn nibble(word: u32, direction: Direction) -> i32 {
         ((word >> (4 * direction as u32)) & 15) as i32
     }
@@ -116,6 +117,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             _ => Self::nibble(b.facts(state).strong, direction),
         }
     }
+    #[inline]
     pub(crate) fn comparator_output(&self, pos: BlockPos) -> i32 {
         self.ticks
             .comparator_outputs
@@ -169,6 +171,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             signal
         }
     }
+    #[inline]
     pub fn has_signal(&self, pos: BlockPos, direction: Direction) -> bool {
         self.signal(pos, direction) > 0
     }
@@ -266,6 +269,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn wire_can_connect_up(&self, pos: BlockPos) -> bool {
         !self.is_redstone_conductor(self.above_state(pos), pos)
     }
+    #[inline]
     fn wire_connected(&self, state: BlockStateId, direction: Direction) -> bool {
         self.b.table.text(state, self.direction_prop(direction)) != "none"
     }
@@ -373,34 +377,36 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let wire = b.named.redstone_wire;
         for direction in HORIZONTAL {
-            if b.table.text(state, self.direction_prop(direction)) != "none"
-                && !b.is_block(self.rel_state(pos, direction), wire)
-            {
-                let down = below(rel(pos, direction));
-                if b.is_block(self.state(down), wire) {
-                    let neighbour = rel(down, direction.opposite());
-                    let neighbour_state = self.state(neighbour);
-                    self.neighbor_shape_changed(
-                        direction.opposite(),
-                        down,
-                        neighbour,
-                        neighbour_state,
-                        flags,
-                        limit,
-                    );
-                }
-                let up = above(rel(pos, direction));
-                if b.is_block(self.state(up), wire) {
-                    let neighbour = rel(up, direction.opposite());
-                    let neighbour_state = self.state(neighbour);
-                    self.neighbor_shape_changed(
-                        direction.opposite(),
-                        up,
-                        neighbour,
-                        neighbour_state,
-                        flags,
-                        limit,
-                    );
+            if b.table.text(state, self.direction_prop(direction)) != "none" {
+                let adj = rel(pos, direction);
+                if !b.is_block(self.state(adj), wire) {
+                    let opp = direction.opposite();
+                    let down = below(adj);
+                    if b.is_block(self.state(down), wire) {
+                        let neighbour = rel(down, opp);
+                        let neighbour_state = self.state(neighbour);
+                        self.neighbor_shape_changed(
+                            opp,
+                            down,
+                            neighbour,
+                            neighbour_state,
+                            flags,
+                            limit,
+                        );
+                    }
+                    let up = above(adj);
+                    if b.is_block(self.state(up), wire) {
+                        let neighbour = rel(up, opp);
+                        let neighbour_state = self.state(neighbour);
+                        self.neighbor_shape_changed(
+                            opp,
+                            up,
+                            neighbour,
+                            neighbour_state,
+                            flags,
+                            limit,
+                        );
+                    }
                 }
             }
         }
@@ -411,6 +417,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.wire_signal_off.set(false);
         signal
     }
+    #[inline]
     fn wire_power_of(&self, state: BlockStateId) -> i32 {
         if self.b.is_block(state, self.b.named.redstone_wire) {
             self.b.table.int(state, self.b.props.power)
@@ -420,16 +427,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     fn wire_incoming_signal(&self, pos: BlockPos) -> i32 {
         let mut signal = 0;
+        let above_pos = above(pos);
+        let mut above_conductor: Option<bool> = None;
         for direction in HORIZONTAL {
             let neighbour_pos = rel(pos, direction);
             let neighbour = self.state(neighbour_pos);
             signal = signal.max(self.wire_power_of(neighbour));
-            let above_pos = above(pos);
-            if self.is_redstone_conductor(neighbour, neighbour_pos)
-                && !self.is_redstone_conductor(self.state(above_pos), above_pos)
-            {
-                signal = signal.max(self.wire_power_of(self.state(above(neighbour_pos))));
-            } else if !self.is_redstone_conductor(neighbour, neighbour_pos) {
+            if self.is_redstone_conductor(neighbour, neighbour_pos) {
+                let blocked = *above_conductor
+                    .get_or_insert_with(|| self.is_redstone_conductor(self.state(above_pos), above_pos));
+                if !blocked {
+                    signal = signal.max(self.wire_power_of(self.state(above(neighbour_pos))));
+                }
+            } else {
                 signal = signal.max(self.wire_power_of(self.state(below(neighbour_pos))));
             }
         }
@@ -461,12 +471,18 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             // Vanilla iterates a HashSet of the position and its six
             // neighbours; BlockPos hash order is reproduced below.
             let wire = self.b.named.redstone_wire;
-            let mut targets: Vec<BlockPos> = std::iter::once(pos)
-                .chain(Direction::ALL.map(|d| rel(pos, d)))
-                .collect();
-            java_hash_set_order(&mut targets);
-            for target_pos in targets {
-                self.update_neighbors_at(target_pos, wire);
+            let mut targets = [
+                pos,
+                rel(pos, Direction::ALL[0]),
+                rel(pos, Direction::ALL[1]),
+                rel(pos, Direction::ALL[2]),
+                rel(pos, Direction::ALL[3]),
+                rel(pos, Direction::ALL[4]),
+                rel(pos, Direction::ALL[5]),
+            ];
+            let count = java_hash_set_order_7(&mut targets);
+            for target_pos in &targets[..count] {
+                self.update_neighbors_at(*target_pos, wire);
             }
         }
     }
@@ -495,6 +511,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     // ---- diodes ----
 
+    #[inline]
     pub(crate) fn diode_delay(&self, state: BlockStateId) -> i32 {
         if self.b.instance_of(state, Class::Repeater) {
             self.b.table.int(state, self.b.props.delay) * 2
@@ -518,14 +535,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let facing = b.facing(state);
         let target = rel(pos, facing);
         let input = self.signal(target, facing);
+        let mut cached_target = None;
         let mut result = if input >= 15 {
             input
         } else {
             let target_state = self.state(target);
+            cached_target = Some(target_state);
             input.max(self.wire_power_of(target_state))
         };
         if b.instance_of(state, Class::Comparator) {
-            let target_state = self.state(target);
+            let target_state = cached_target.unwrap_or_else(|| self.state(target));
             if self.has_analog_output(target_state) {
                 result = self.analog_output(target_state, target, facing.opposite());
             } else if result < 15 && self.is_redstone_conductor(target_state, target) {
@@ -537,7 +556,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 // ComparatorBlock.getInputSignal: an item frame behind the
                 // conductor counts too, the larger signal winning.
                 let frame = self.level.item_frame_analog_output(further, facing);
-                if let Some(signal) = frame.into_iter().chain(block).max() {
+                let max_signal = match (frame, block) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(signal) = max_signal {
                     result = signal;
                 }
             }
@@ -605,12 +628,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             return;
         }
-        if self.diode_is_locked(pos, state) {
+        if self.ticks.will_block_tick_this_tick(pos, block) || self.diode_is_locked(pos, state) {
             return;
         }
         let on = self.b.table.bool(state, self.b.props.powered);
         let should = self.diode_should_turn_on(pos, state);
-        if on != should && !self.ticks.will_block_tick_this_tick(pos, block) {
+        if on != should {
             let priority = if self.diode_should_prioritize(pos, state) {
                 TickPriority::ExtremelyHigh
             } else if on {
@@ -730,13 +753,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let charges = b.table.int(state, p.charges);
                 (charges as f32 / 4.0 * 15.0).floor() as i32
             }
-            Class::CopperGolemStatue => {
-                let pose = b.table.text(state, p.copper_golem_pose);
-                ["standing", "sitting", "running", "star"]
-                    .iter()
-                    .position(|p| *p == pose)
-                    .map_or(1, |i| i as i32 + 1)
-            }
+            Class::CopperGolemStatue => match b.table.text(state, p.copper_golem_pose) {
+                "sitting" => 2,
+                "running" => 3,
+                "star" => 4,
+                _ => 1,
+            },
             _ => self.level.block_entity_analog_signal(pos, state, direction),
         }
     }
@@ -791,13 +813,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let signal = self.torch_has_neighbor_signal(pos, state);
         let time = self.level.game_time();
-        while self
+        let expired = self
             .ticks
             .torch_toggles
-            .first()
-            .is_some_and(|(_, when)| time - when > 60)
-        {
-            self.ticks.torch_toggles.remove(0);
+            .iter()
+            .take_while(|(_, when)| time - when > 60)
+            .count();
+        if expired > 0 {
+            self.ticks.torch_toggles.drain(..expired);
         }
         if b.table.bool(state, b.props.lit) {
             if signal {
@@ -887,6 +910,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.update_neighbors_at(pos, block);
         self.update_neighbors_at(below(pos), block);
     }
+    #[inline]
     pub(crate) fn plate_signal_for_state(&self, state: BlockStateId) -> i32 {
         let b = self.b;
         if b.instance_of(state, Class::WeightedPressurePlate) {
@@ -1063,7 +1087,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             2.0 / 16.0
         };
         let attached = self.face_attached_connected(state).opposite().normal();
-        let thick = attached.iter().position(|&n| n != 0).unwrap_or(1);
+        let thick = if attached[0] != 0 {
+            0
+        } else if attached[1] != 0 {
+            1
+        } else if attached[2] != 0 {
+            2
+        } else {
+            1
+        };
         // The 6 pixel side lies across the button's facing.
         let wide = if b.facing(state).normal()[2] != 0 {
             0
@@ -1512,30 +1544,31 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 }
 
 /// Order `positions` as a `java.util.HashSet<BlockPos>` of capacity 16 would
-/// iterate them (bucket index of the spread hash, then insertion order).
-fn java_hash_set_order(positions: &mut Vec<BlockPos>) {
-    fn hash(pos: BlockPos) -> i32 {
+/// iterate them (bucket index of the spread hash, then insertion order),
+/// without heap allocation. Returns the deduplicated length.
+fn java_hash_set_order_7(positions: &mut [BlockPos; 7]) -> usize {
+    #[inline]
+    fn bucket(pos: BlockPos) -> usize {
         // Vec3i.hashCode: (y + z * 31) * 31 + x
-        (pos.y.wrapping_add(pos.z.wrapping_mul(31)))
+        let h = (pos.y.wrapping_add(pos.z.wrapping_mul(31)))
             .wrapping_mul(31)
-            .wrapping_add(pos.x)
+            .wrapping_add(pos.x);
+        ((h ^ ((h as u32) >> 16) as i32) & 15) as usize
     }
-    let mut unique: Vec<BlockPos> = Vec::new();
-    for pos in positions.iter() {
-        if !unique.contains(pos) {
-            unique.push(*pos);
+    let mut entries = [(0usize, 0usize, positions[0]); 7];
+    let mut unique_len = 0usize;
+    for &pos in positions.iter() {
+        if !entries[..unique_len].iter().any(|(_, _, p)| *p == pos) {
+            entries[unique_len] = (bucket(pos), unique_len, pos);
+            unique_len += 1;
         }
     }
-    let buckets = 16;
-    let bucket = |pos: BlockPos| {
-        let h = hash(pos);
-        ((h ^ ((h as u32) >> 16) as i32) & (buckets - 1)) as usize
-    };
-    let mut ordered: Vec<(usize, usize, BlockPos)> = unique
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (bucket(*p), i, *p))
-        .collect();
-    ordered.sort_by_key(|(b, i, _)| (*b, *i));
-    *positions = ordered.into_iter().map(|(_, _, p)| p).collect();
+    entries[..unique_len].sort_unstable_by_key(|&(b, i, _)| (b, i));
+    for (dst, &(_, _, p)) in positions[..unique_len]
+        .iter_mut()
+        .zip(&entries[..unique_len])
+    {
+        *dst = p;
+    }
+    unique_len
 }

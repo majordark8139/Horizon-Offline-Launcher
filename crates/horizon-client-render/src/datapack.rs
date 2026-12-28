@@ -121,7 +121,10 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        let is_dir = e
+            .file_type()
+            .is_ok_and(|t| t.is_dir() || (t.is_symlink() && p.is_dir()));
+        if is_dir {
             walk(root, &p, out);
         } else if let Ok(rel) = p.strip_prefix(root) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -437,6 +440,7 @@ pub enum FunctionLine {
     Macro(String),
 }
 impl Function {
+    #[inline]
     pub fn is_macro(&self) -> bool {
         !self.parameters.is_empty()
     }
@@ -652,7 +656,7 @@ impl DataStore {
         for pack in packs {
             // `tags` walks the whole tags tree, so a `tags/function` file is
             // listed by both kinds: handle every file once.
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = horizon_core::fast_hash::FxHashSet::default();
             let builtin = pack.id == "vanilla";
             for f in pack.list_kinds(&[
                 "advancement",
@@ -717,9 +721,12 @@ impl DataStore {
     /// `FunctionManager.getTag`: the functions a tag expands to (nested tags
     /// included, each function once).
     pub fn tag_functions(&self, id: &str) -> Vec<String> {
+        if !self.function_tags.contains_key(id) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        let mut seen_fns = std::collections::HashSet::new();
-        let mut seen_tags = std::collections::HashSet::new();
+        let mut seen_fns = horizon_core::fast_hash::FxHashSet::default();
+        let mut seen_tags = horizon_core::fast_hash::FxHashSet::default();
         self.expand(id, &mut out, &mut seen_fns, &mut seen_tags);
         out
     }
@@ -729,8 +736,8 @@ impl DataStore {
         &'a self,
         id: &'a str,
         out: &mut Vec<String>,
-        seen_fns: &mut std::collections::HashSet<&'a str>,
-        seen_tags: &mut std::collections::HashSet<&'a str>,
+        seen_fns: &mut horizon_core::fast_hash::FxHashSet<&'a str>,
+        seen_tags: &mut horizon_core::fast_hash::FxHashSet<&'a str>,
     ) {
         if !seen_tags.insert(id) {
             return;

@@ -20,6 +20,7 @@ use horizon_core::{geometry::Vec3, random::RandomSource};
 /// `Zombie.hurtServer`, once the hit landed: a zombie with a target (its own,
 /// else a living attacker) asks the game to try calling a reinforcement; the
 /// difficulty, chance and spawn tests are the game's (`call_reinforcements`).
+#[inline]
 pub fn after_hurt(m: &mut Mob, source: &Damage) {
     if let Some(target) = m.ai.target.or(source.attacker) {
         m.outbox
@@ -181,41 +182,57 @@ pub fn register(m: &mut Mob) {
     }
 }
 /// Drowned.okTarget: at night, or when the target is in water.
+#[inline]
 fn drowned_can_attack(_m: &Mob, w: &super::MobWorld) -> bool {
     let Some(p) = &w.player else { return false };
     !w.daylight || in_water_at(w, p.position)
 }
 /// The target's isInWater, from the water at its feet.
+#[inline]
 fn in_water_at(w: &super::MobWorld, p: Vec3) -> bool {
     let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
     w.fluid(x, y, z) == crate::blocks::Fluid::Water
 }
 /// Drowned.okTarget for the current target.
+#[inline]
 fn drowned_ok_target(m: &Mob, w: &super::MobWorld) -> bool {
     m.target_info(w)
         .is_some_and(|t| !w.daylight || in_water_at(w, t.position))
 }
 // Drowned state: `flag` wantsToSwim (target in water), `flag2` searchingForLand.
 /// Drowned.wantsToSwim
+#[inline]
 pub fn drowned_wants_to_swim(m: &Mob, w: &super::MobWorld) -> bool {
     m.extra.flag2 || m.target_info(w).is_some_and(|t| in_water_at(w, t.position))
 }
 /// `Drowned.updateSwimming`: swimming under water while it wants to. `flag`
 /// holds `isSwimming`, which clients take from the entity's shared flags.
+#[inline]
 pub fn drowned_update_swimming(m: &mut Mob, w: &super::MobWorld) {
     m.extra.flag =
         !m.no_ai && m.was_eye_in_water && m.fluids.in_water && drowned_wants_to_swim(m, w);
 }
 /// A drowned on a client: `LivingEntity.updateSwimAmount` follows the
 /// swimming flag (`Drowned.isVisuallySwimming`).
+#[inline]
 pub fn drowned_client_tick(m: &mut Mob) {
     m.extra.swim.tick(m.extra.flag, m.fluids.in_water);
 }
 /// Drowned.DrownedMoveControl
 pub fn drowned_move_control(m: &mut Mob, w: &super::MobWorld) {
-    let target = m.target_info(w);
-    if drowned_wants_to_swim(m, w) && m.fluids.in_water {
-        if target.is_some_and(|t| t.position.y > m.position.y) || m.extra.flag2 {
+    let swim = if !m.fluids.in_water {
+        None
+    } else if m.extra.flag2 {
+        Some(true)
+    } else if let Some(t) = m.target_info(w)
+        && in_water_at(w, t.position)
+    {
+        Some(t.position.y > m.position.y)
+    } else {
+        None
+    };
+    if let Some(rise) = swim {
+        if rise {
             m.velocity = Vec3::new(m.velocity.x, m.velocity.y + 0.002, m.velocity.z);
         }
         if m.ai.mov.operation != super::control::Operation::MoveTo || m.ai.nav.is_done() {
@@ -247,6 +264,7 @@ pub fn drowned_move_control(m: &mut Mob, w: &super::MobWorld) {
     }
 }
 /// Drowned.travelInWater: swimming under water slowly when it wants to.
+#[inline]
 pub fn drowned_travel(
     m: &mut Mob,
     w: &super::MobWorld,
@@ -266,6 +284,7 @@ pub fn drowned_travel(
 /// difficulty step, so a hard drowned throws its trident almost straight.
 /// `Drowned` overrides it to return its own field when that is not negative,
 /// but nothing in the game sets that field, so the default always applies.
+#[inline]
 fn ranged_attack_uncertainty(difficulty: u8) -> f32 {
     14.0 - 4.0 * f32::from(difficulty)
 }
@@ -375,6 +394,7 @@ impl Goal for DrownedAttack {
 /// standable block with air above.
 #[derive(Clone, Debug)]
 struct DrownedGoToBeach(super::goals::MoveToBlock);
+#[inline]
 fn beach_target(w: &super::MobWorld, p: [i32; 3]) -> bool {
     let empty = |y: i32| {
         let state = w.world.block(p[0], y, p[2]);
@@ -403,10 +423,10 @@ impl Goal for DrownedGoToBeach {
             return false;
         }
         self.0.next_start = super::goals::reduced(200 + m.random.next_int_bound(200).unwrap_or(0));
-        self.0.find_nearest(m, cx.w, beach_target)
-            && !cx.w.daylight
+        !cx.w.daylight
             && m.fluids.in_water
             && m.position.y >= f64::from(cx.w.sea_level - 3)
+            && self.0.find_nearest(m, cx.w, beach_target)
     }
     fn can_continue(&mut self, _m: &mut Mob, cx: &mut Cx) -> bool {
         self.0.can_continue(cx.w, beach_target)
@@ -436,7 +456,7 @@ impl Goal for DrownedSwimUp {
         !cx.w.daylight && m.fluids.in_water && m.position.y < f64::from(cx.w.sea_level - 2)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        self.can_use(m, cx) && !self.stuck
+        !self.stuck && self.can_use(m, cx)
     }
     fn start(&mut self, m: &mut Mob, _cx: &mut Cx) {
         m.extra.flag2 = true;
@@ -446,9 +466,9 @@ impl Goal for DrownedSwimUp {
         m.extra.flag2 = false;
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let sea = f64::from(cx.w.sea_level);
-        if m.position.y < sea - 1.0 && (m.ai.nav.is_done() || drowned_close_to_next_pos(m)) {
-            let to = [m.position.x, sea - 1.0, m.position.z];
+        let target_y = f64::from(cx.w.sea_level) - 1.0;
+        if m.position.y < target_y && (m.ai.nav.is_done() || drowned_close_to_next_pos(m)) {
+            let to = [m.position.x, target_y, m.position.z];
             match m.default_random_pos_towards(cx.w, 4, 8, to, std::f64::consts::FRAC_PI_2) {
                 None => self.stuck = true,
                 Some(p) => {
@@ -459,6 +479,7 @@ impl Goal for DrownedSwimUp {
     }
 }
 /// Drowned.closeToNextPos: within two blocks of the path's target.
+#[inline]
 fn drowned_close_to_next_pos(m: &Mob) -> bool {
     m.ai.nav.path.as_ref().is_some_and(|p| {
         let t = p.target;
@@ -471,19 +492,19 @@ fn drowned_close_to_next_pos(m: &Mob) -> bool {
 fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
     let base = 0.23;
     // NeutralMob.updatePersistentAnger: a new target starts 20-39 s of anger.
-    if m.ai.target.is_some() && !m.extra.flag2 {
-        m.extra.flag2 = true;
-        m.extra.anger = 400 + m.random.next_int_bound(380).unwrap_or(0);
-        m.extra.counter = m.random.next_int_bound(21).unwrap_or(0).max(1);
-        m.extra.counter2 = 80 + m.random.next_int_bound(41).unwrap_or(0);
-    } else if m.ai.target.is_none() {
+    if let Some(target) = m.ai.target {
+        if !m.extra.flag2 {
+            m.extra.flag2 = true;
+            m.extra.anger = 400 + m.random.next_int_bound(380).unwrap_or(0);
+            m.extra.counter = m.random.next_int_bound(21).unwrap_or(0).max(1);
+            m.extra.counter2 = 80 + m.random.next_int_bound(41).unwrap_or(0);
+        }
+        // The anger's target is whoever the piglin holds as its target, so a
+        // piglin hit by another mob is angry at that mob and not at the player
+        // (`NearestAttackableTargetGoal` tests `isAngryAt`).
+        m.extra.angry_at = Some(target);
+    } else {
         m.extra.flag2 = false;
-    }
-    // The anger's target is whoever the piglin holds as its target, so a
-    // piglin hit by another mob is angry at that mob and not at the player
-    // (`NearestAttackableTargetGoal` tests `isAngryAt`).
-    if m.ai.target.is_some() {
-        m.extra.angry_at = m.ai.target;
     }
     if m.extra.anger > 0 {
         m.extra.anger -= 1;
@@ -518,24 +539,19 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
             m.extra.counter2 -= 1;
         } else {
             if m.sees(cx.w, target) {
-                let range = m.attrs.follow_range;
+                let max_xz = m.attrs.follow_range + 1.0;
                 let (id, pos) = (m.id, m.position);
-                let others: Vec<u32> =
-                    cx.w.others
-                        .iter()
-                        .filter(|s| {
-                            s.id != id
-                                && s.alive
-                                && s.species == Species::ZombifiedPiglin
-                                && s.target.is_none()
-                                && (s.position.x - pos.x).abs() <= range + 1.0
-                                && (s.position.y - pos.y).abs() <= 11.0
-                                && (s.position.z - pos.z).abs() <= range + 1.0
-                        })
-                        .map(|s| s.id)
-                        .collect();
-                for other in others {
-                    cx.events.push(MobEvent::SetTarget { mob: other, target });
+                for s in cx.w.others.iter() {
+                    if s.species == Species::ZombifiedPiglin
+                        && s.alive
+                        && s.target.is_none()
+                        && s.id != id
+                        && (s.position.x - pos.x).abs() <= max_xz
+                        && (s.position.y - pos.y).abs() <= 11.0
+                        && (s.position.z - pos.z).abs() <= max_xz
+                    {
+                        cx.events.push(MobEvent::SetTarget { mob: s.id, target });
+                    }
                 }
             }
             m.extra.counter2 = 80 + m.random.next_int_bound(41).unwrap_or(0);
@@ -547,12 +563,21 @@ fn zombified_piglin_step(m: &mut Mob, cx: &mut Cx) {
 fn in_powder_snow(m: &Mob, w: &super::MobWorld) -> bool {
     let b = m.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let (min, max) = (b.min_position(), b.max_position());
-    for x in min.x.floor() as i32..=max.x.floor() as i32 {
-        for y in min.y.floor() as i32..=max.y.floor() as i32 {
-            for z in min.z.floor() as i32..=max.z.floor() as i32 {
-                if &*w.facts.get(w.world.block(x, y, z)).name == "minecraft:powder_snow" {
+    let (x0, x1) = (min.x.floor() as i32, max.x.floor() as i32);
+    let (y0, y1) = (min.y.floor() as i32, max.y.floor() as i32);
+    let (z0, z1) = (min.z.floor() as i32, max.z.floor() as i32);
+    let mut last_other = None;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let state = w.world.block(x, y, z);
+                if last_other == Some(state) {
+                    continue;
+                }
+                if &*w.facts.get(state).name == "minecraft:powder_snow" {
                     return true;
                 }
+                last_other = Some(state);
             }
         }
     }
@@ -701,7 +726,7 @@ impl Goal for SkeletonWeapon {
             };
         }
         if self.use_bow {
-            self.bow.can_use(m, cx)
+            m.ai.target.is_some()
         } else {
             self.melee.can_use(m, cx)
         }
@@ -712,7 +737,8 @@ impl Goal for SkeletonWeapon {
             return false;
         }
         if self.use_bow {
-            self.bow.can_continue(m, cx)
+            // BowAttack::can_continue: target or path still moving, still holding.
+            (m.ai.target.is_some() || !m.ai.nav.is_done()) && holding_bow(m)
         } else {
             self.melee.can_continue(m, cx)
         }
@@ -766,6 +792,7 @@ impl BowAttack {
     }
 }
 /// `LivingEntity.isHolding(Items.BOW)`: the bow can sit in either hand.
+#[inline]
 fn holding_bow(m: &Mob) -> bool {
     m.extra.main_hand.as_deref() == Some("minecraft:bow")
         || m.extra.off_hand.as_deref() == Some("minecraft:bow")
@@ -778,8 +805,8 @@ impl Goal for BowAttack {
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
         m.ai.target.is_some() && holding_bow(m)
     }
-    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        (self.can_use(m, cx) || !m.ai.nav.is_done()) && holding_bow(m)
+    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
+        (m.ai.target.is_some() || !m.ai.nav.is_done()) && holding_bow(m)
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         m.ai.aggressive = true;
@@ -800,15 +827,20 @@ impl Goal for BowAttack {
         };
         let d = m.distance_sqr(t.position);
         let sees = m.sees(cx.w, who);
-        if sees != (self.see_time > 0) {
-            self.see_time = 0;
-        }
         if sees {
-            self.see_time += 1;
+            self.see_time = if self.see_time > 0 {
+                self.see_time + 1
+            } else {
+                1
+            };
         } else {
-            self.see_time -= 1;
+            self.see_time = if self.see_time <= 0 {
+                self.see_time - 1
+            } else {
+                -1
+            };
         }
-        if d <= f64::from(self.radius_sqr) && self.see_time >= 20 {
+        if self.see_time >= 20 && d <= f64::from(self.radius_sqr) {
             m.nav_stop();
             self.strafe_time += 1;
         } else {
@@ -847,15 +879,13 @@ impl Goal for BowAttack {
         if m.extra.using_item > 0 {
             if !sees && self.see_time < -60 {
                 m.extra.using_item = 0;
-            } else if sees {
+            } else if sees && m.extra.using_item >= 20 {
                 let pull = m.extra.using_item;
-                if pull >= 20 {
-                    m.extra.using_item = 0;
-                    perform_ranged_attack(m, who, cx, bow_power(pull));
-                    self.attack_time = self.interval_min;
-                }
-            }
-            if m.extra.using_item > 0 {
+                m.extra.using_item = 0;
+                let height = t.bounds.max_position().y - t.bounds.min_position().y;
+                perform_ranged_attack_at(m, t.position, height, cx, bow_power(pull));
+                self.attack_time = self.interval_min;
+            } else {
                 m.extra.using_item += 1;
             }
         } else {
@@ -870,6 +900,7 @@ impl Goal for BowAttack {
     }
 }
 /// BowItem.getPowerForTime
+#[inline]
 pub fn bow_power(ticks: i32) -> f32 {
     let t = ticks as f32 / 20.0;
     ((t * t + t * 2.0) / 3.0).min(1.0)
@@ -880,17 +911,27 @@ pub fn perform_ranged_attack(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
     let Some(t) = cx.w.target_info(who) else {
         return;
     };
-    let start = Vec3::new(m.position.x, m.eye_y() - 0.1, m.position.z);
     let height = t.bounds.max_position().y - t.bounds.min_position().y;
-    let xd = t.position.x - m.position.x;
-    let yd = t.position.y + height / 3.0 - start.y;
-    let zd = t.position.z - m.position.z;
+    perform_ranged_attack_at(m, t.position, height, cx, power);
+}
+fn perform_ranged_attack_at(
+    m: &mut Mob,
+    target_pos: Vec3,
+    target_height: f64,
+    cx: &mut Cx,
+    power: f32,
+) {
+    let start = Vec3::new(m.position.x, m.eye_y() - 0.1, m.position.z);
+    let xd = target_pos.x - m.position.x;
+    let yd = target_pos.y + target_height / 3.0 - start.y;
+    let zd = target_pos.z - m.position.z;
     let dist = (xd * xd + zd * zd).sqrt();
     // AbstractArrow.setBaseDamageFromMob: power * 2 + triangle(difficulty * 0.11, 0.57425).
     let id = i32::from(cx.w.difficulty.id);
     let mut arrow_random = crate::projectiles::own_random(m);
     let base = f64::from(power) * 2.0 + arrow_random.triangle(f64::from(id) * 0.11, 0.574_25);
-    let effect = match m.species() {
+    let species = m.species();
+    let effect = match species {
         Species::Stray => Some(("minecraft:slowness", 600)),
         Species::Bogged => Some(("minecraft:poison", 100)),
         Species::Parched => Some(("minecraft:weakness", 600)),
@@ -906,7 +947,11 @@ pub fn perform_ranged_attack(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
         Some(Who::Mob(m.id)),
     );
     p.set_bonus(super::gear::arrow_bonus(m));
-    ignite_for_wither_skeleton(m, &mut p);
+    if species == Species::WitherSkeleton
+        && let Some(a) = p.arrow.as_mut()
+    {
+        a.ignite_for_seconds(100.0);
+    }
     p.shoot(
         &mut arrow_random,
         [xd, yd + dist * 0.2, zd],
@@ -938,6 +983,7 @@ pub fn perform_ranged_attack(m: &mut Mob, who: Who, cx: &mut Cx, power: f32) {
 /// `WitherSkeleton.getArrow`: the arrow the parent made is then
 /// `igniteForSeconds(100)` — 2000 fire ticks — so it burns on its way and sets
 /// alight what it hits. The species' own tipped effect rides on the same arrow.
+#[inline]
 pub fn ignite_for_wither_skeleton(m: &Mob, p: &mut Projectile) {
     if m.species() == Species::WitherSkeleton
         && let Some(a) = p.arrow.as_mut()
@@ -1041,9 +1087,12 @@ impl Goal for MoveThroughVillage {
             return false;
         }
         let w = cx.w;
-        let block = |p: Vec3| [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
         let section = |p: [i32; 3]| [p[0] >> 4, p[1] >> 4, p[2] >> 4];
-        let pos = block(m.position);
+        let pos = [
+            m.position.x.floor() as i32,
+            m.position.y.floor() as i32,
+            m.position.z.floor() as i32,
+        ];
         let villages = village_sections(m, w);
         // ServerLevel.isCloseToVillage(pos, 6).
         if sections_to_village(&villages, section(pos)) > 6 {
@@ -1051,6 +1100,8 @@ impl Goal for MoveThroughVillage {
         }
         let taken = others_tickets(m, w);
         let visited = &self.visited;
+        let best_score = std::cell::Cell::new(f64::NEG_INFINITY);
+        let best_target: std::cell::Cell<Option<([i32; 3], [i32; 3])>> = std::cell::Cell::new(None);
         let land = m.land_random_pos_scored(w, 15, 7, |p| {
             if sections_to_village(&villages, section(p)) > 1 {
                 return f64::NEG_INFINITY;
@@ -1060,17 +1111,35 @@ impl Goal for MoveThroughVillage {
                 .into_iter()
                 .find(|q| !visited.contains(q))
                 .map_or(f64::NEG_INFINITY, |q| {
-                    let d = |i: usize| f64::from(q[i] - pos[i]);
-                    -(d(0) * d(0) + d(1) * d(1) + d(2) * d(2))
+                    let dx = f64::from(q[0] - pos[0]);
+                    let dy = f64::from(q[1] - pos[1]);
+                    let dz = f64::from(q[2] - pos[2]);
+                    let score = -(dx * dx + dy * dy + dz * dz);
+                    if score > best_score.get() {
+                        best_score.set(score);
+                        best_target.set(Some((p, q)));
+                    }
+                    score
                 })
         });
         let Some(land) = land else { return false };
-        let Some(target) =
-            occupied_pois_in_range(w, &taken, block(Vec3::new(land[0], land[1], land[2])), 10)
+        let land_block = [
+            land[0].floor() as i32,
+            land[1].floor() as i32,
+            land[2].floor() as i32,
+        ];
+        let target = if let Some((cached_p, cached_q)) = best_target.get()
+            && cached_p == land_block
+        {
+            cached_q
+        } else {
+            let Some(target) = occupied_pois_in_range(w, &taken, land_block, 10)
                 .into_iter()
                 .find(|q| !self.visited.contains(q))
-        else {
-            return false;
+            else {
+                return false;
+            };
+            target
         };
         self.poi = target;
         let doors = (self.can_deal_with_doors)(m);
@@ -1090,7 +1159,15 @@ impl Goal for MoveThroughVillage {
                 return false;
             };
             m.ai.nav.can_open_doors = doors;
-            path = m.create_path_to(w, block(Vec3::new(step[0], step[1], step[2])), 0);
+            path = m.create_path_to(
+                w,
+                [
+                    step[0].floor() as i32,
+                    step[1].floor() as i32,
+                    step[2].floor() as i32,
+                ],
+                0,
+            );
             m.ai.nav.can_open_doors = true;
             if path.is_none() {
                 return false;
@@ -1120,7 +1197,7 @@ impl Goal for MoveThroughVillage {
     }
     /// `MoveThroughVillageGoal.start`.
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.nav_move_to_path(cx.w, self.path.clone(), self.speed);
+        m.nav_move_to_path(cx.w, self.path.take(), self.speed);
     }
     /// `MoveThroughVillageGoal.stop`: a point reached (or the walk ended) is
     /// visited.
@@ -1146,9 +1223,12 @@ impl Default for AttackTurtleEgg {
     }
 }
 /// RemoveBlockGoal.isValidTarget: the block with two air blocks above, in a loaded chunk.
+#[inline]
 fn turtle_egg_target(w: &super::MobWorld, p: [i32; 3]) -> bool {
-    w.world.loaded(p[0], p[2])
-        && w.block_name(p[0], p[1], p[2]) == "minecraft:turtle_egg"
+    let state = w.world.block(p[0], p[1], p[2]);
+    !w.facts.is_air(state)
+        && &*w.facts.get(state).name == "minecraft:turtle_egg"
+        && w.world.loaded(p[0], p[2])
         && w.facts.is_air(w.world.block(p[0], p[1] + 1, p[2]))
         && w.facts.is_air(w.world.block(p[0], p[1] + 2, p[2]))
 }
@@ -1171,7 +1251,7 @@ impl Goal for AttackTurtleEgg {
         }
         // Most of the level holds no turtle egg: its sections' palettes say
         // so without the walk of every cell in reach.
-        let egg = |s| &*cx.w.facts.get(s).name == "minecraft:turtle_egg";
+        let egg = |s| !cx.w.facts.is_air(s) && &*cx.w.facts.get(s).name == "minecraft:turtle_egg";
         if self.base.may_find(m, cx.w, egg) && self.base.find_nearest(m, cx.w, turtle_egg_target) {
             self.base.next_start = super::goals::reduced(20);
             return true;
@@ -1193,13 +1273,19 @@ impl Goal for AttackTurtleEgg {
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.base.tick_within(m, cx.w, 1.14);
+        if !self.base.reached {
+            return;
+        }
         let at = [
             m.position.x.floor() as i32,
             m.position.y.floor() as i32,
             m.position.z.floor() as i32,
         ];
-        let egg = |p: [i32; 3]| cx.w.block_name(p[0], p[1], p[2]) == "minecraft:turtle_egg";
-        let eat = [
+        let egg = |p: [i32; 3]| {
+            let state = cx.w.world.block(p[0], p[1], p[2]);
+            !cx.w.facts.is_air(state) && &*cx.w.facts.get(state).name == "minecraft:turtle_egg"
+        };
+        let Some(eat) = [
             at,
             [at[0], at[1] - 1, at[2]],
             [at[0] - 1, at[1], at[2]],
@@ -1209,8 +1295,7 @@ impl Goal for AttackTurtleEgg {
             [at[0], at[1] - 2, at[2]],
         ]
         .into_iter()
-        .find(|p| egg(*p));
-        let Some(eat) = eat.filter(|_| self.base.reached) else {
+        .find(|&p| egg(p)) else {
             return;
         };
         let center = [
@@ -1248,6 +1333,7 @@ impl Goal for AttackTurtleEgg {
             }
         }
         if self.since_reached > 60 {
+            cx.events.reserve(22);
             cx.events.push(MobEvent::BreakBlock {
                 pos: eat,
                 drop: false,

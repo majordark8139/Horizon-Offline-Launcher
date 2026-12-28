@@ -34,6 +34,7 @@ const ENTITY: u8 = 4;
 pub type ModUpdateTag = fn([i32; 3], &ModBlockEntity) -> Option<Compound>;
 
 /// The vanilla block entity type of a block (BlockEntityType.validBlocks).
+#[inline]
 pub fn block_entity_type(name: &str) -> Option<&'static str> {
     let n = name.strip_prefix("minecraft:")?;
     Some(match n {
@@ -112,7 +113,7 @@ pub struct ChunkEncoder {
     /// Sections already looked at, by address (see `Encoded`).
     cache: std::sync::Mutex<FxHashMap<usize, Encoded>>,
     /// Each column's heightmaps, with the sections they were made from.
-    heights: std::sync::Mutex<HashMap<(i32, i32), Heights>>,
+    heights: std::sync::Mutex<FxHashMap<(i32, i32), Heights>>,
     /// The level's sections among a column's: all of them in the Overworld,
     /// y 0 to 255 in the Nether and the End (`DimensionType` min_y and height).
     sections: std::ops::Range<usize>,
@@ -142,7 +143,7 @@ type ColumnHeightmaps = Arc<Vec<(i32, Vec<i64>)>>;
 /// A column's cached heightmaps, while it holds the sections they were made
 /// from.
 fn cached_heights(
-    heights: &HashMap<(i32, i32), Heights>,
+    heights: &FxHashMap<(i32, i32), Heights>,
     chunk: &Chunk,
 ) -> Option<ColumnHeightmaps> {
     let h = heights.get(&(chunk.x, chunk.z))?;
@@ -157,7 +158,7 @@ fn cached_heights(
 /// Cache a column's heightmaps with the sections they were made from,
 /// dropping the columns whose sections are gone once there are many.
 fn keep_heights(
-    heights: &mut HashMap<(i32, i32), Heights>,
+    heights: &mut FxHashMap<(i32, i32), Heights>,
     key: (i32, i32),
     sections: &[Arc<Section>],
     maps: &ColumnHeightmaps,
@@ -312,7 +313,7 @@ impl SectionCoder {
                 data: Vec::new(),
             };
         }
-        let values: Vec<i32> = (0..BIOMES).map(|j| net(section.biomes.get(j))).collect();
+        let values: [i32; BIOMES] = std::array::from_fn(|j| net(section.biomes.get(j)));
         Paletted::from_values(&values, Strategy::Biomes, self.biome_bits)
     }
 }
@@ -712,6 +713,7 @@ impl ChunkEncoder {
         // The heightmaps depend on the level's height.
         self.heights.get_mut().unwrap().clear();
     }
+    #[inline]
     pub fn entity_type(&self, state: u32) -> Option<i32> {
         self.entity_types
             .get(state as usize)
@@ -730,12 +732,14 @@ impl ChunkEncoder {
         }
     }
     /// Whether the state holds a fluid (water, lava, or a waterlogged block).
+    #[inline]
     pub fn has_fluid(&self, state: u32) -> bool {
         self.coder
             .flags
             .get(state as usize)
             .is_some_and(|f| f & FLUID != 0)
     }
+    #[inline]
     pub fn is_air(&self, state: u32) -> bool {
         self.coder
             .flags
@@ -1174,6 +1178,9 @@ impl ChunkEncoder {
 /// java.util.HashMap of pending block entities that the loaded chunk's list
 /// (`items` in section order) went through.
 fn java_hash_order<T>(items: &mut Vec<T>, pos: impl Fn(&T) -> (i32, i32, i32)) {
+    if items.len() <= 1 {
+        return;
+    }
     // Vec3i.hashCode.
     let hash = |&(x, y, z): &(i32, i32, i32)| {
         y.wrapping_add(z.wrapping_mul(31))
@@ -1333,7 +1340,15 @@ pub fn entity_tag(entity: &BlockEntity) -> Option<Tag> {
 /// saveCustomOnly). A pot is not a block entity here: its tag is the chunk's saved one.
 pub fn pot_tag(chunk: &Chunk, pos: (i32, i32, i32)) -> Option<Tag> {
     let at = chunk.saved.as_ref()?.block_entities.iter().find(|t| {
-        t.get("id") == Some(&Tag::String("minecraft:decorated_pot".into()))
+        matches!(
+            t.get("id"),
+            Some(Tag::String(s))
+                if s.0.len() == "minecraft:decorated_pot".len()
+                    && s.0
+                        .iter()
+                        .zip("minecraft:decorated_pot".bytes())
+                        .all(|(&u, b)| u == u16::from(b))
+        )
             && t.get("x") == Some(&Tag::Int(pos.0))
             && t.get("y") == Some(&Tag::Int(pos.1))
             && t.get("z") == Some(&Tag::Int(pos.2))
@@ -1365,6 +1380,7 @@ enum SectionLight {
     Uniform(u8),
 }
 impl SectionLight {
+    #[inline]
     fn of(section: &Arc<Section>) -> Self {
         match section.light {
             Light::Uniform(v) => Self::Uniform(v),
@@ -1372,6 +1388,7 @@ impl SectionLight {
         }
     }
     /// Whether the sky and the block layer hold any light.
+    #[inline]
     fn any(&self) -> (bool, bool) {
         match self {
             Self::Of(_, sky, block) => (*sky, *block),

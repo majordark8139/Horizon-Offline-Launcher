@@ -18,43 +18,7 @@ pub fn set_source_volumes(volumes: [f32; 11]) {
 pub fn sound_source(event: &str) -> usize {
     let e = event.trim_start_matches("minecraft:");
     let index = |name: &str| SOUND_SOURCES.iter().position(|n| *n == name).unwrap_or(0);
-    const HOSTILE: [&str; 34] = [
-        "zombie",
-        "skeleton",
-        "creeper",
-        "spider",
-        "cave_spider",
-        "enderman",
-        "witch",
-        "slime",
-        "magma_cube",
-        "blaze",
-        "ghast",
-        "drowned",
-        "husk",
-        "stray",
-        "phantom",
-        "pillager",
-        "vindicator",
-        "evoker",
-        "illusioner",
-        "ravager",
-        "guardian",
-        "elder_guardian",
-        "silverfish",
-        "zombified_piglin",
-        "wither_skeleton",
-        "bogged",
-        "breeze",
-        "endermite",
-        "parched",
-        "warden",
-        "zombie_villager",
-        "vex",
-        "wither",
-        // Monster's common hurt/death (e.g. Giant) and other shared sounds.
-        "hostile",
-    ];
+
     if e == "block.potent_sulfur.noxious_gas" {
         // PotentSulfurBlock.animateTick, its only caller, plays it as AMBIENT.
         index("ambient")
@@ -82,7 +46,43 @@ pub fn sound_source(event: &str) -> usize {
         index("player")
     } else if let Some(rest) = e.strip_prefix("entity.") {
         let mob = rest.split('.').next().unwrap_or("");
-        if HOSTILE.contains(&mob) {
+        if matches!(
+            mob,
+            "zombie"
+                | "skeleton"
+                | "creeper"
+                | "spider"
+                | "cave_spider"
+                | "enderman"
+                | "witch"
+                | "slime"
+                | "magma_cube"
+                | "blaze"
+                | "ghast"
+                | "drowned"
+                | "husk"
+                | "stray"
+                | "phantom"
+                | "pillager"
+                | "vindicator"
+                | "evoker"
+                | "illusioner"
+                | "ravager"
+                | "guardian"
+                | "elder_guardian"
+                | "silverfish"
+                | "zombified_piglin"
+                | "wither_skeleton"
+                | "bogged"
+                | "breeze"
+                | "endermite"
+                | "parched"
+                | "warden"
+                | "zombie_villager"
+                | "vex"
+                | "wither"
+                | "hostile"
+        ) {
             index("hostile")
         } else {
             index("neutral")
@@ -92,6 +92,7 @@ pub fn sound_source(event: &str) -> usize {
     }
 }
 /// Volume multiplier of a sound source by index.
+#[inline]
 pub fn source_volume(i: usize) -> f32 {
     if i == 0 {
         1.0

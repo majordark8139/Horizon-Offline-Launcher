@@ -8,6 +8,7 @@ use crate::{
     java_text,
     text::Text,
 };
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 /// `extractLines`'s background: ARGB 0x90505050.
@@ -39,10 +40,12 @@ pub type PaintLayout = ([u32; 2], u32, u64);
 
 impl PaintCache {
     /// The vertices, while they are recent and painted for this `layout`.
+    #[inline]
     pub fn fresh(&self, now: Instant, layout: PaintLayout) -> Option<&[HudVertex]> {
         let (at, painted) = self.painted?;
         (painted == layout && now.duration_since(at) < REPAINT).then_some(&self.vertices)
     }
+    #[inline]
     pub fn store(&mut self, now: Instant, layout: PaintLayout, vertices: &[HudVertex]) {
         self.vertices.clear();
         self.vertices.extend_from_slice(vertices);
@@ -61,6 +64,7 @@ pub struct Displayer {
 
 impl Displayer {
     /// `addPriorityLine`: to the shorter column, the left one first.
+    #[inline]
     pub fn priority(&mut self, line: impl Into<String>) {
         if self.left.len() > self.right.len() {
             self.right.push(line.into());
@@ -69,6 +73,7 @@ impl Displayer {
         }
     }
     /// `addLine`: split between the columns after the priority lines.
+    #[inline]
     pub fn line(&mut self, line: impl Into<String>) {
         self.lines.push(line.into());
     }
@@ -132,7 +137,8 @@ pub fn labelled_pass_lines(label: &str, passes: &[(String, f32)]) -> Vec<String>
         return Vec::new();
     }
     let total: f32 = passes.iter().map(|p| p.1).sum();
-    let mut lines = vec![format!("{label}: {total:.2} ms in {} passes", passes.len())];
+    let mut lines = Vec::with_capacity(passes.len().min(SHOWN) + 2);
+    lines.push(format!("{label}: {total:.2} ms in {} passes", passes.len()));
     let mut costliest: Vec<&(String, f32)> = passes.iter().collect();
     costliest.sort_by(|a, b| b.1.total_cmp(&a.1));
     lines.extend(
@@ -149,6 +155,7 @@ pub fn labelled_pass_lines(label: &str, passes: &[(String, f32)]) -> Vec<String>
 }
 
 /// `Mth.wrapDegrees`.
+#[inline]
 fn wrap_degrees(angle: f32) -> f32 {
     let wrapped = angle % 360.0;
     if wrapped >= 180.0 {
@@ -218,6 +225,7 @@ pub fn refresh_rate_label(hz: f64) -> String {
 }
 
 /// `DeviceInfo.vendorName` for a PCI vendor id.
+#[inline]
 pub fn vendor_name(id: u32) -> String {
     match id {
         0x10de => "NVIDIA Corporation".into(),
@@ -265,7 +273,8 @@ pub fn scale(
 /// `extractLines` for both columns under the overlay's pose: each line's
 /// background first, then the text, right-aligned in the right column.
 pub fn draw(font: &Font, columns: [&[String]; 2], scale: f32, width: i32) -> Vec<GuiDraw> {
-    let mut out = vec![GuiDraw::Push(vec![PoseOp::Scale(scale, scale)])];
+    let mut out = Vec::with_capacity((columns[0].len() + columns[1].len()) * 2 + 2);
+    out.push(GuiDraw::Push(vec![PoseOp::Scale(scale, scale)]));
     for (lines, align_left) in [(columns[0], true), (columns[1], false)] {
         let placed: Vec<(&String, i32, i32, i32)> = lines
             .iter()
@@ -350,6 +359,7 @@ pub fn tag_lines<'a>(
 }
 
 /// `DebugEntryHeightmap.HEIGHTMAP_NAMES`.
+#[inline]
 fn heightmap_name(kind: horizon_world::heightmap::HeightmapType) -> &'static str {
     use horizon_world::heightmap::HeightmapType::*;
     match kind {
@@ -370,20 +380,28 @@ pub fn heightmap_lines(
     server: Option<&dyn Fn(horizon_world::heightmap::HeightmapType) -> i32>,
 ) -> [String; 2] {
     use horizon_world::heightmap::HeightmapType;
-    let mut ch = String::from("CH");
+    let mut ch = String::with_capacity(32);
+    ch.push_str("CH");
     for kind in HeightmapType::ALL
         .into_iter()
         .filter(|k| k.send_to_client())
     {
-        ch.push_str(&format!(" {}: {}", heightmap_name(kind), client(kind)));
+        let _ = write!(ch, " {}: {}", heightmap_name(kind), client(kind));
     }
-    let mut sh = String::from("SH");
+    let mut sh = String::with_capacity(40);
+    sh.push_str("SH");
     for kind in HeightmapType::ALL
         .into_iter()
         .filter(|k| k.keep_after_worldgen())
     {
-        let height = server.map_or_else(|| "??".to_owned(), |h| h(kind).to_string());
-        sh.push_str(&format!(" {}: {height}", heightmap_name(kind)));
+        match server {
+            Some(h) => {
+                let _ = write!(sh, " {}: {}", heightmap_name(kind), h(kind));
+            }
+            None => {
+                let _ = write!(sh, " {}: ??", heightmap_name(kind));
+            }
+        }
     }
     [ch, sh]
 }
@@ -394,12 +412,12 @@ const CATEGORY_ABBREVIATIONS: [&str; 8] = ["MO", "C", "AM", "AX", "UWC", "WC", "
 /// `DebugEntrySpawnCounts`: the spawnable chunks of the last spawn state,
 /// then each category's count.
 pub fn spawn_counts_line(chunks: i32, counts: &[i32; 8]) -> String {
-    let categories: Vec<String> = CATEGORY_ABBREVIATIONS
-        .iter()
-        .zip(counts)
-        .map(|(abbreviation, n)| format!("{abbreviation}: {n}"))
-        .collect();
-    format!("SC: {chunks}, {}", categories.join(", "))
+    let mut out = String::with_capacity(64);
+    let _ = write!(out, "SC: {chunks}");
+    for (abbreviation, n) in CATEGORY_ABBREVIATIONS.iter().zip(counts) {
+        let _ = write!(out, ", {abbreviation}: {n}");
+    }
+    out
 }
 
 /// `DebugEntryLocalDifficulty` with `DifficultyInstance.getSpecialMultiplier`.

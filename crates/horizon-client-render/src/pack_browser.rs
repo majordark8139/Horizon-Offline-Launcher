@@ -105,13 +105,18 @@ pub fn versions_url(project: &str, game_version: &str) -> String {
 
 /// Percent-encoding for a query value: everything but the unreserved set.
 fn urlencode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(text.len());
-    for byte in text.as_bytes() {
+    for &byte in text.as_bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
+                out.push(byte as char);
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
         }
     }
     out
@@ -201,18 +206,18 @@ pub fn safe_file_name(name: &str) -> String {
     }
     // Windows' device names cannot be files, whatever their extension.
     let stem = cleaned.split('.').next().unwrap_or_default().trim_end();
-    let device = matches!(
-        stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-    ) || (stem.len() == 4
-        && ["COM", "LPT"]
-            .iter()
-            .any(|p| stem[..3].eq_ignore_ascii_case(p))
-        && stem.as_bytes()[3].is_ascii_digit());
+    let device = stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || (stem.len() == 4
+            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
     if device {
         cleaned.insert(0, '_');
     }
-    if !cleaned.to_ascii_lowercase().ends_with(".zip") {
+    let bytes = cleaned.as_bytes();
+    if bytes.len() < 4 || !bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".zip") {
         cleaned.push_str(".zip");
     }
     cleaned
@@ -500,10 +505,14 @@ fn get_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
 /// SHA-1 of `bytes` as lowercase hex, for the checksum Modrinth states beside
 /// each file (the `sha1` crate the skins already use).
 fn sha1_hex(bytes: &[u8]) -> String {
-    crate::skins::sha1(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = crate::skins::sha1(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in &digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]

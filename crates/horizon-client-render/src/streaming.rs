@@ -279,7 +279,7 @@ enum Job {
     Decorate(i32, i32, Box<[Proto; 9]>, Vec<(usize, Chunk)>),
     Finish(Proto),
     Light(i32, i32, Box<Region>, u64, bool),
-    Mesh(i32, i32, i32, Box<Region>, u64, MeshSettings),
+    Mesh(i32, i32, i32, Arc<Region>, u64, Arc<MeshSettings>),
     /// Proto chunks checked out to be saved (`ChunkGenerator::save_protos`),
     /// off the main thread like vanilla's IOWorker.
     Save(Vec<((i32, i32), Proto)>),
@@ -339,6 +339,9 @@ impl Ord for Queued {
 }
 struct Shared {
     queue: Mutex<BinaryHeap<Queued>>,
+    /// Exact length of `queue`, updated under its lock so idle workers and
+    /// steady-state frames skip locking `queue` altogether.
+    queue_len: std::sync::atomic::AtomicUsize,
     /// What meshing reads (block models and sprites), swapped when resource
     /// packs reload; each mesh job takes the current one.
     context: RwLock<Arc<WorkerContext>>,
@@ -383,11 +386,18 @@ impl MeshPool {
 #[derive(Default)]
 struct Mailbox {
     done: Mutex<VecDeque<Done>>,
+    /// Set/cleared only while holding `done`, so steady-state frames avoid
+    /// locking the mailbox when no worker has posted results.
+    non_empty: std::sync::atomic::AtomicBool,
     arrived: Condvar,
 }
 impl Mailbox {
     fn send(&self, done: Done) {
-        self.done.lock().unwrap().push_back(done);
+        let mut queue = self.done.lock().unwrap();
+        queue.push_back(done);
+        self.non_empty
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(queue);
         self.arrived.notify_one();
     }
     fn try_lock(&self) -> Option<MutexGuard<'_, VecDeque<Done>>> {
@@ -399,12 +409,28 @@ impl Mailbox {
     }
     /// Every finished job, or none while a worker is sending.
     fn take(&self) -> VecDeque<Done> {
-        self.try_lock()
-            .map(|mut done| std::mem::take(&mut *done))
-            .unwrap_or_default()
+        if !self.non_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return VecDeque::new();
+        }
+        let Some(mut done) = self.try_lock() else {
+            return VecDeque::new();
+        };
+        let taken = std::mem::take(&mut *done);
+        self.non_empty
+            .store(false, std::sync::atomic::Ordering::Release);
+        taken
     }
     fn try_recv(&self) -> Option<Done> {
-        self.try_lock()?.pop_front()
+        if !self.non_empty.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let mut done = self.try_lock()?;
+        let item = done.pop_front();
+        if done.is_empty() {
+            self.non_empty
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        item
     }
     fn recv_timeout(&self, timeout: std::time::Duration) -> Option<Done> {
         let done = self.done.lock().unwrap();
@@ -412,7 +438,12 @@ impl Mailbox {
             .arrived
             .wait_timeout_while(done, timeout, |done| done.is_empty())
             .unwrap();
-        done.pop_front()
+        let item = done.pop_front();
+        if done.is_empty() {
+            self.non_empty
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        item
     }
 }
 /// [`Streaming::proto_census`].
@@ -458,11 +489,15 @@ pub struct Streaming {
     /// the proto is checked out, replaced or removed.
     light_views: FxHashMap<(i32, i32), Arc<Chunk>>,
     decorated: FxHashSet<(i32, i32)>,
+    /// `World::chunks` membership revision when `decorated` was last pruned,
+    /// and whether a proto/finishing removal also requires a prune pass.
+    decorated_chunk_rev: u64,
+    decorated_dirty: bool,
     decorating: usize,
     /// The final chunks a running decoration writes into: another one that
     /// reaches them waits, as vanilla's features run one after the other and
     /// each sees what the one before placed.
-    decorating_finals: HashSet<(i32, i32)>,
+    decorating_finals: FxHashSet<(i32, i32)>,
     /// Save jobs in flight.
     saving: usize,
     /// Proto chunks checked out to a worker for their light view.
@@ -679,12 +714,15 @@ impl GenerationScan {
                 self.next += 1;
             }
             let room = capacity - input.generating.len();
-            let batch: Vec<_> = self.plan[self.next..]
-                .iter()
-                .filter(|c| missing(c))
-                .take(room)
-                .copied()
-                .collect();
+            let mut batch = Vec::with_capacity(room.min(self.plan.len() - self.next));
+            for &c in &self.plan[self.next..] {
+                if missing(&c) {
+                    batch.push(c);
+                    if batch.len() == room {
+                        break;
+                    }
+                }
+            }
             // Past the plan's end, the full scan below decides whether
             // anything is left (and remembers when nothing is).
             if !batch.is_empty() {
@@ -698,15 +736,22 @@ impl GenerationScan {
             // areas overlap (a server's players often stand together), so
             // the runs of a row are merged and each column is looked at once.
             let mut runs: Vec<(i32, i32, i32)> = Vec::new();
+            let pad = margin.max(reach + 1);
             for (center, radius) in std::iter::once((input.ranges.center, input.ranges.radius))
                 .chain(input.ranges.extra.iter().copied())
             {
-                let r = radius + margin.max(reach + 1);
-                runs.extend((center.1 - r..=center.1 + r).map(|z| (z, center.0 - r, center.0 + r)));
+                let r = radius + pad;
+                if r >= 0 {
+                    runs.reserve((2 * r + 1) as usize);
+                    runs.extend(
+                        (center.1 - r..=center.1 + r).map(|z| (z, center.0 - r, center.0 + r)),
+                    );
+                }
             }
             if let Some(band) = input.ranges.band {
-                let r = margin.max(reach + 1);
-                runs.extend((band.z0 - r..=band.z1 + r).map(|z| (z, band.x0 - r, band.x1 + r)));
+                runs.extend(
+                    (band.z0 - pad..=band.z1 + pad).map(|z| (z, band.x0 - pad, band.x1 + pad)),
+                );
             }
             runs.sort_unstable();
             let mut runs = runs.into_iter().peekable();
@@ -731,23 +776,25 @@ impl GenerationScan {
             // Forced chunks and their generation neighbourhood: the ring that
             // is decorated (or finished, without decoration) and the one its
             // 3x3 needs.
-            let reach = if input.decorates {
-                FORCED_TERRAIN_RING
-            } else {
-                FORCED_FEATURES_RING
-            };
-            for &(fx, fz) in input.ranges.forced_chunks() {
-                for dz in -reach..=reach {
-                    for dx in -reach..=reach {
-                        let (x, z) = (fx + dx, fz + dz);
-                        if input.world.chunks.contains_key(&(x, z))
-                            || input.generating.contains(&(x, z))
-                            || input.protos.contains_key(&(x, z))
-                            || input.finishing.contains(&(x, z))
-                        {
-                            continue;
+            if !input.ranges.forced.is_empty() || !input.ranges.mod_forced.is_empty() {
+                let reach = if input.decorates {
+                    FORCED_TERRAIN_RING
+                } else {
+                    FORCED_FEATURES_RING
+                };
+                for &(fx, fz) in input.ranges.forced_chunks() {
+                    for dz in -reach..=reach {
+                        for dx in -reach..=reach {
+                            let (x, z) = (fx + dx, fz + dz);
+                            if input.world.chunks.contains_key(&(x, z))
+                                || input.generating.contains(&(x, z))
+                                || input.protos.contains_key(&(x, z))
+                                || input.finishing.contains(&(x, z))
+                            {
+                                continue;
+                            }
+                            wanted.push((input.ranges.priority(x, z), x, z));
                         }
-                        wanted.push((input.ranges.priority(x, z), x, z));
                     }
                 }
             }
@@ -764,12 +811,13 @@ impl GenerationScan {
             if wanted.is_empty() {
                 self.plan.clear();
                 self.plan_basis = None;
-            } else {
-                // A bounded batch may leave candidates behind: the next calls
-                // take them from the plan as capacity opens.
-                self.exhausted = false;
-                self.plan_basis = Some(input.decorates);
+                self.next = 0;
+                return Some(wanted);
             }
+            // A bounded batch may leave candidates behind: the next calls
+            // take them from the plan as capacity opens.
+            self.exhausted = false;
+            self.plan_basis = Some(input.decorates);
             wanted.sort_unstable();
             wanted.dedup();
             self.plan.clear();
@@ -798,6 +846,14 @@ struct Jobs<G: ChunkGenerator> {
 }
 impl<G: ChunkGenerator> Source for Jobs<G> {
     fn next(&self) -> Option<Rank> {
+        if self
+            .shared
+            .queue_len
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return None;
+        }
         let queue = self.shared.queue.lock().unwrap();
         if self
             .shared
@@ -822,8 +878,15 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
         })
     }
     fn run(&self, worker: usize) -> bool {
-        let Some(job) = self.shared.queue.lock().unwrap().pop() else {
-            return false;
+        let job = {
+            let mut queue = self.shared.queue.lock().unwrap();
+            let Some(job) = queue.pop() else {
+                return false;
+            };
+            self.shared
+                .queue_len
+                .store(queue.len(), std::sync::atomic::Ordering::Release);
+            job
         };
         if self
             .shared
@@ -965,10 +1028,16 @@ impl<G: ChunkGenerator> Jobs<G> {
                 Done::LightView(x, z, proto, view)
             }
             Job::Free(meshes) => {
-                for (_, mesh) in meshes {
-                    let rejected = shared.meshes.lock().unwrap().put(mesh);
-                    drop(rejected);
+                let mut rejected = Vec::new();
+                {
+                    let mut pool = shared.meshes.lock().unwrap();
+                    for (_, mesh) in meshes {
+                        if let Some(mesh) = pool.put(mesh) {
+                            rejected.push(mesh);
+                        }
+                    }
                 }
+                drop(rejected);
                 return None;
             }
             Job::Light(x, z, region, seq, sky) => {
@@ -1024,6 +1093,7 @@ impl Streaming {
     ) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::new(BinaryHeap::new()),
+            queue_len: std::sync::atomic::AtomicUsize::new(0),
             context: RwLock::new(context.clone()),
             done: Mailbox::default(),
             meshes: Mutex::new(MeshPool::default()),
@@ -1069,9 +1139,11 @@ impl Streaming {
             protos: Default::default(),
             light_views: Default::default(),
             decorated: Default::default(),
+            decorated_chunk_rev: u64::MAX,
+            decorated_dirty: false,
             dropped_new: Default::default(),
             decorating: 0,
-            decorating_finals: HashSet::new(),
+            decorating_finals: FxHashSet::default(),
             saving: 0,
             viewing: Default::default(),
             decoration_order: DecorationOrder::default(),
@@ -1228,9 +1300,14 @@ impl Streaming {
         world: &mut World,
         gone: &FxHashSet<(i32, i32)>,
     ) -> Vec<Arc<Chunk>> {
+        if gone.is_empty() {
+            return Vec::new();
+        }
         // Every column held (a far teleport): no pending section is left to keep, and a
         // pass over them all (80,000 at render distance 32) took 1.7 ms of the frame.
-        if world.chunks.keys().all(|column| gone.contains(column)) {
+        if gone.len() >= world.chunks.len()
+            && world.chunks.keys().all(|column| gone.contains(column))
+        {
             self.meshing.clear();
             self.compile_started.clear();
             self.waiting.clear();
@@ -1246,16 +1323,24 @@ impl Streaming {
         // `ChunkTaskPriorityQueue.release` for each of them (`ChunkTaskDispatcher`'s
         // `release(col, true)` from the chunk's unload): the jobs still queued for a
         // column go with it instead of running for a level they no longer belong to.
-        if !gone.is_empty()
+        if self
+            .shared
+            .queue_len
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
             && let Ok(mut queue) = self.shared.queue.lock()
         {
             release_columns(&mut queue, gone);
+            self.shared
+                .queue_len
+                .store(queue.len(), std::sync::atomic::Ordering::Release);
         }
-        let mut chunks = Vec::with_capacity(gone.len());
+        let mut chunks = Vec::with_capacity(gone.len().min(world.chunks.len()));
         for &(x, z) in gone {
             self.lit.remove(&(x, z));
             self.meshed.remove(&(x, z));
             self.lighting.remove(&(x, z));
+            self.light_snapshots.remove(&(x, z));
             world.dirty_sections.take_column(x, z);
             chunks.extend(world.chunks.remove(&(x, z)));
         }
@@ -1267,14 +1352,52 @@ impl Streaming {
     fn submit(&mut self, at: Option<(i32, i32)>, bias: i64, job: Job) {
         self.order += 1;
         let priority = at.map_or(i64::MIN, |(x, z)| self.distance(x, z) * 4 + bias);
-        self.shared.queue.lock().unwrap().push(Queued {
-            priority,
-            at,
-            bias,
-            order: self.order,
-            job,
-        });
+        {
+            let mut queue = self.shared.queue.lock().unwrap();
+            queue.push(Queued {
+                priority,
+                at,
+                bias,
+                order: self.order,
+                job,
+            });
+            self.shared
+                .queue_len
+                .store(queue.len(), std::sync::atomic::Ordering::Release);
+        }
         self.jobs.notify();
+    }
+    /// Queue multiple jobs under one queue lock and wake workers once.
+    fn submit_batch(&mut self, batch: Vec<(Option<(i32, i32)>, i64, Job)>) {
+        let count = batch.len();
+        if count == 0 {
+            return;
+        }
+        let mut order = self.order;
+        {
+            let ranges = self.ranges();
+            let mut queue = self.shared.queue.lock().unwrap();
+            for (at, bias, job) in batch {
+                order += 1;
+                let priority = at.map_or(i64::MIN, |(x, z)| ranges.priority(x, z) * 4 + bias);
+                queue.push(Queued {
+                    priority,
+                    at,
+                    bias,
+                    order,
+                    job,
+                });
+            }
+            self.shared
+                .queue_len
+                .store(queue.len(), std::sync::atomic::Ordering::Release);
+        }
+        self.order = order;
+        if count == 1 {
+            self.jobs.notify();
+        } else {
+            self.jobs.notify_all();
+        }
     }
     /// Rank the queued jobs again when what their priorities were computed
     /// from changed: the centre, the extra areas, the band, or the loading
@@ -1291,8 +1414,17 @@ impl Streaming {
             return;
         }
         self.queue_basis = (basis, self.extra.clone());
+        if self
+            .shared
+            .queue_len
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            return;
+        }
+        let ranges = self.ranges();
         let mut queue = self.shared.queue.lock().unwrap();
-        rank_again(&mut queue, |x, z| self.distance(x, z));
+        rank_again(&mut queue, |x, z| ranges.priority(x, z));
     }
     fn receive_decorated(
         &mut self,
@@ -1364,7 +1496,6 @@ impl Streaming {
         let key = (chunk.x, chunk.z);
         self.generating.remove(&key);
         self.finishing.remove(&key);
-        self.decorated.insert(key);
         // A column that finished after the player moved away is dropped
         // whole: its block entities and saved entities too, or they would
         // stay in the world (and the entities spawn again, duplicated, when
@@ -1372,12 +1503,16 @@ impl Streaming {
         // neighbours were decorated around it, so generating it again would
         // not give it back.
         if !self.ranges().chunk_kept(key.0, key.1, self.decorates) {
+            if !self.protos.contains_key(&key) && !world.chunks.contains_key(&key) {
+                self.decorated.remove(&key);
+            }
             if chunk.fresh {
                 self.dropped_new.insert(key);
                 self.saves.save_finished(chunk);
             }
             return;
         }
+        self.decorated.insert(key);
         // Generated columns are saved like edited ones, as vanilla saves
         // every chunk it generates.
         if chunk.fresh {
@@ -1481,7 +1616,7 @@ impl Streaming {
             z,
         )
     }
-    fn region(world: &World, x: i32, z: i32) -> Option<Box<Region>> {
+    fn region_arc(world: &World, x: i32, z: i32) -> Option<Arc<Region>> {
         let mut region: Region = Default::default();
         for dz in 0..3 {
             for dx in 0..3 {
@@ -1493,7 +1628,7 @@ impl Streaming {
                 );
             }
         }
-        Some(Box::new(region))
+        Some(Arc::new(region))
     }
     pub fn is_lit(&self, x: i32, z: i32) -> bool {
         self.lit.contains(&(x, z))
@@ -1545,8 +1680,11 @@ impl Streaming {
     pub fn is_meshing(&self, section: (i32, i32, i32)) -> bool {
         self.meshing.contains_key(&section)
     }
+    #[inline]
     pub fn pending(&self) -> usize {
-        self.shared.queue.lock().unwrap().len()
+        self.shared
+            .queue_len
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Whether any chunk is queued or on its way from generation to a mesh.
     pub fn busy(&self) -> bool {
@@ -1714,100 +1852,134 @@ impl Streaming {
         let mut removed = Vec::new();
         if sweep {
             // Unload far columns.
-            let far: Vec<_> = world
-                .chunks
-                .keys()
-                .copied()
-                .filter(|&(x, z)| !self.remote && self.ranges().unloaded(x, z, self.decorates))
-                .collect();
-            for key in &far {
-                self.decorated.remove(key);
-            }
-            removed.reserve(far.len());
-            for key in &far {
-                if let Some(chunk) = world.chunks.remove(key) {
-                    removed.push(chunk);
+            if !self.remote && !world.chunks.is_empty() {
+                let ranges = self.ranges();
+                let far: Vec<_> = world
+                    .chunks
+                    .keys()
+                    .copied()
+                    .filter(|&(x, z)| ranges.unloaded(x, z, self.decorates))
+                    .collect();
+                if !far.is_empty() {
+                    removed.reserve(far.len());
+                    let mut far_set = FxHashSet::default();
+                    far_set.reserve(far.len());
+                    for key in &far {
+                        self.decorated.remove(key);
+                        if let Some(chunk) = world.chunks.remove(key) {
+                            removed.push(chunk);
+                        }
+                        self.lit.remove(key);
+                        self.meshed.remove(key);
+                        self.lighting.remove(key);
+                        self.light_snapshots.remove(key);
+                        far_set.insert(*key);
+                    }
+                    forget_pending_sections(
+                        &mut self.meshing,
+                        &mut self.compile_started,
+                        &mut self.waiting,
+                        &far_set,
+                        world.layout().sections() as i32,
+                    );
+                    if far_set.len() * 4 < world.chunks.len() + far_set.len() {
+                        for &(x, z) in &far_set {
+                            world.dirty_sections.take_column(x, z);
+                        }
+                    } else {
+                        world
+                            .dirty_sections
+                            .retain_columns(|x, z| !far_set.contains(&(x, z)));
+                    }
                 }
-                self.lit.remove(key);
-                self.meshed.remove(key);
-                self.lighting.remove(key);
-                self.light_snapshots.remove(key);
-            }
-            if !far.is_empty() {
-                let far: HashSet<(i32, i32)> = far.iter().copied().collect();
-                self.meshing.retain(|k, _| !far.contains(&(k.0, k.2)));
-                self.compile_started
-                    .retain(|k, _| !far.contains(&(k.0, k.2)));
-                self.waiting.retain(|k| !far.contains(&(k.0, k.2)));
-                world
-                    .dirty_sections
-                    .retain_columns(|x, z| !far.contains(&(x, z)));
             }
             // Drop far proto chunks that are not checked out.
-            let (center, r4) = (self.center, i64::from(self.radius + 4));
-            let ranges = self.ranges();
-            let far: Vec<(i32, i32)> = self
-                .protos
-                .iter()
-                .filter(|&(&(x, z), p)| {
-                    p.is_some()
-                        && (self.radius < 0
-                            || i64::from(x - center.0).pow(2) + i64::from(z - center.1).pow(2)
-                                > r4 * r4)
-                        && !ranges.in_extra(x, z, 4)
-                        && !ranges.in_band(x, z, 4)
-                        && !ranges.forced_chunks().any(|f| {
-                            (x - f.0).abs() <= FORCED_TERRAIN_RING
-                                && (z - f.1).abs() <= FORCED_TERRAIN_RING
-                        })
-                })
-                .map(|(k, _)| *k)
-                .collect();
-            if !far.is_empty() {
-                self.generation_scan.invalidate();
-            }
-            // Those decoration wrote to are saved first (see
-            // `ChunkGenerator::save_protos`), and dropped once back.
-            let mut written = Vec::new();
-            for key in far {
-                if self.written.remove(&key) {
-                    written.push(key);
-                } else {
-                    self.protos.remove(&key);
-                    self.light_views.remove(&key);
+            if !self.protos.is_empty() {
+                let (center, r4) = (self.center, i64::from(self.radius + 4));
+                let r4_sq = r4 * r4;
+                let ranges = self.ranges();
+                let far: Vec<(i32, i32)> = self
+                    .protos
+                    .iter()
+                    .filter(|&(&(x, z), p)| {
+                        p.is_some()
+                            && (self.radius < 0
+                                || i64::from(x - center.0).pow(2)
+                                    + i64::from(z - center.1).pow(2)
+                                    > r4_sq)
+                            && !ranges.in_extra(x, z, 4)
+                            && !ranges.in_band(x, z, 4)
+                            && !ranges.forced_chunks().any(|f| {
+                                (x - f.0).abs() <= FORCED_TERRAIN_RING
+                                    && (z - f.1).abs() <= FORCED_TERRAIN_RING
+                            })
+                    })
+                    .map(|(k, _)| *k)
+                    .collect();
+                if !far.is_empty() {
+                    self.generation_scan.invalidate();
+                    // Those decoration wrote to are saved first (see
+                    // `ChunkGenerator::save_protos`), and dropped once back.
+                    let mut written = Vec::new();
+                    for key in far {
+                        if self.written.remove(&key) {
+                            written.push(key);
+                        } else {
+                            self.protos.remove(&key);
+                            self.light_views.remove(&key);
+                            self.decorated_dirty = true;
+                        }
+                    }
+                    self.save_checked_out(written);
                 }
             }
-            self.save_checked_out(written);
         }
-        let (protos, finishing) = (&self.protos, &self.finishing);
-        self.decorated.retain(|k| {
-            protos.contains_key(k) || finishing.contains(k) || world.chunks.contains_key(k)
-        });
-        // Finalize chunks whose neighbourhood is decorated.
-        let candidates: Vec<(i32, i32)> = self.protos.keys().copied().collect();
-        for (x, z) in candidates {
-            if world.chunks.contains_key(&(x, z))
-                || self.finishing.contains(&(x, z))
-                || !self.in_range(x, z, 1)
-            {
-                continue;
-            }
-            let ready = (-1..=1).all(|dz| {
-                (-1..=1).all(|dx| {
-                    self.decorated.contains(&(x + dx, z + dz))
-                        || world.chunks.contains_key(&(x + dx, z + dz))
-                })
+        let chunk_rev = world.chunks.membership_revision();
+        if !self.decorated.is_empty()
+            && (self.decorated_dirty || chunk_rev != self.decorated_chunk_rev)
+        {
+            self.decorated_dirty = false;
+            self.decorated_chunk_rev = chunk_rev;
+            let (protos, finishing) = (&self.protos, &self.finishing);
+            self.decorated.retain(|k| {
+                protos.contains_key(k) || finishing.contains(k) || world.chunks.contains_key(k)
             });
-            if ready && let Some(Some(_)) = self.protos.get(&(x, z)) {
-                let proto = self
-                    .protos
-                    .remove(&(x, z))
-                    .flatten()
-                    .expect("present proto");
-                self.light_views.remove(&(x, z));
-                self.finishing.insert((x, z));
-                self.written.remove(&(x, z));
-                self.submit(Some((x, z)), 0, Job::Finish(proto));
+        }
+        // Finalize chunks whose neighbourhood is decorated.
+        if !self.protos.is_empty() {
+            let ready_to_finish: Vec<(i32, i32)> = {
+                let ranges = self.ranges();
+                self.protos
+                    .iter()
+                    .filter_map(|(&(x, z), proto)| {
+                        proto.as_ref()?;
+                        if world.chunks.contains_key(&(x, z))
+                            || self.finishing.contains(&(x, z))
+                            || !ranges.in_range(x, z, 1)
+                        {
+                            return None;
+                        }
+                        let ready = (-1..=1).all(|dz| {
+                            (-1..=1).all(|dx| {
+                                self.decorated.contains(&(x + dx, z + dz))
+                                    || world.chunks.contains_key(&(x + dx, z + dz))
+                            })
+                        });
+                        ready.then_some((x, z))
+                    })
+                    .collect()
+            };
+            if !ready_to_finish.is_empty() {
+                let mut batch = Vec::with_capacity(ready_to_finish.len());
+                for (x, z) in ready_to_finish {
+                    if let Some(proto) = self.protos.remove(&(x, z)).flatten() {
+                        self.light_views.remove(&(x, z));
+                        self.finishing.insert((x, z));
+                        self.written.remove(&(x, z));
+                        batch.push((Some((x, z)), 0, Job::Finish(proto)));
+                    }
+                }
+                self.submit_batch(batch);
             }
         }
         // Decorate chunks whose 3x3 proto neighbourhood is available, in
@@ -1839,150 +2011,180 @@ impl Streaming {
                     || generating.contains(&(x, z))
             });
         }
-        if self.decorates && self.decorating < workers * 2 {
-            let wants = |s: &Self, x: i32, z: i32| {
-                !s.decorated.contains(&(x, z))
-                    && !world.chunks.contains_key(&(x, z))
-                    && (s.in_range(x, z, 2) || s.near_finished(x, z, 1))
-            };
-            // A wanted chunk holds back higher-ranked ones only if it can be
-            // decorated: its 3x3 neighbourhood is (or will be) generated as
-            // protos, none of them already final.
-            let waits_for = |s: &Self, x: i32, z: i32| {
-                wants(s, x, z)
-                    && (-1..=1).all(|dz| {
-                        (-1..=1).all(|dx| {
-                            let n = (x + dx, z + dz);
-                            !world.chunks.contains_key(&n)
-                                && (s.protos.contains_key(&n)
-                                    || s.generating.contains(&n)
-                                    || s.ranges().requested(n.0, n.1, true))
-                        })
+        if self.decorates && self.decorating < workers * 2 && !self.protos.is_empty() {
+            let mut wanted: Vec<(u64, i64, i32, i32)> = {
+                let ranges = self.ranges();
+                self.protos
+                    .iter()
+                    .filter_map(|(&(x, z), p)| {
+                        if p.is_some()
+                            && !self.decorated.contains(&(x, z))
+                            && !world.chunks.contains_key(&(x, z))
+                            && (ranges.in_range(x, z, 2) || ranges.near_finished(x, z, 1))
+                        {
+                            Some((0, ranges.priority(x, z), x, z))
+                        } else {
+                            None
+                        }
                     })
+                    .collect()
             };
-            let keys: Vec<(i32, i32)> = self
-                .protos
-                .iter()
-                .filter(|(k, p)| p.is_some() && wants(self, k.0, k.1))
-                .map(|(k, _)| *k)
-                .collect();
-            let mut wanted: Vec<(u64, i64, i32, i32)> = keys
-                .into_iter()
-                .map(|(x, z)| (0, self.distance(x, z), x, z))
-                .collect();
-            // Chunks no ticket reached (forced and extra areas) go last, nearest first.
-            wanted.sort_unstable_by_key(|w| w.1);
-            for w in &mut wanted {
-                w.0 = self.decoration_order.rank_or_append(w.2, w.3);
-            }
-            wanted.sort_unstable();
-            // Most wanted chunks are blocked, and the same neighbours are
-            // asked about for each of them: what `waits_for` says is kept for
-            // the pass (nothing it reads changes in it but `decorated`, which
-            // updates the entry). Without it, scheduling at render distance 32
-            // took most of the thread that runs it while the world loaded.
-            let waiting: std::cell::RefCell<FxHashMap<(i32, i32), bool>> = Default::default();
-            for (_, _, x, z) in wanted {
-                if self.decorating >= workers * 2 {
-                    break;
+            if !wanted.is_empty() {
+                // Chunks no ticket reached (forced and extra areas) go last, nearest first.
+                wanted.sort_unstable_by_key(|w| w.1);
+                for w in &mut wanted {
+                    w.0 = self.decoration_order.rank_or_append(w.2, w.3);
                 }
-                if self.decoration_order.blocked(x, z, |nx, nz| {
-                    if let Some(&known) = waiting.borrow().get(&(nx, nz)) {
-                        return known;
+                wanted.sort_unstable();
+                // Most wanted chunks are blocked, and the same neighbours are
+                // asked about for each of them: what `waits_for` says is kept for
+                // the pass (nothing it reads changes in it but `decorated`, which
+                // updates the entry). Without it, scheduling at render distance 32
+                // took most of the thread that runs it while the world loaded.
+                let waiting: std::cell::RefCell<FxHashMap<(i32, i32), bool>> = Default::default();
+                let mut decorate_batch = Vec::new();
+                for (_, _, x, z) in wanted {
+                    if self.decorating >= workers * 2 {
+                        break;
                     }
-                    let known = waits_for(self, nx, nz);
-                    waiting.borrow_mut().insert((nx, nz), known);
-                    known
-                }) {
-                    continue;
-                }
-                let keys: Vec<(i32, i32)> =
-                    (0..9).map(|i| (x + (i % 3) - 1, z + (i / 3) - 1)).collect();
-                // A final neighbour cannot be generated again: a generator that
-                // can decorates beside it (a chunk of an older world), writing
-                // into it as vanilla's features do; the others skip decoration
-                // (worlds saved before proto chunks were saved get here: their
-                // final chunks' neighbours are generated again).
-                if keys.iter().any(|k| self.decorating_finals.contains(k)) {
-                    continue;
-                }
-                let finals: Vec<(usize, Chunk)> = keys
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, k)| Some((i, (**world.chunks.get(k)?).clone())))
-                    .collect();
-                if !finals.is_empty() && !self.saves_beside_final {
-                    self.decorated.insert((x, z));
-                    waiting.borrow_mut().insert((x, z), false);
-                    continue;
-                }
-                if !keys.iter().enumerate().all(|(i, k)| {
-                    finals.iter().any(|(f, _)| *f == i)
-                        || matches!(self.protos.get(k), Some(Some(_)))
-                }) {
-                    continue;
-                }
-                let region: Vec<Proto> = keys
-                    .iter()
-                    .enumerate()
-                    .map(|(i, k)| {
-                        if finals.iter().any(|(f, _)| *f == i) {
+                    let ranges = Ranges {
+                        center: self.center,
+                        radius: self.radius,
+                        extra: &self.extra,
+                        forced: &self.forced,
+                        mod_forced: &self.mod_forced,
+                        cover: ExtraCover::matching(&self.cover, &self.extra),
+                        band: self.band.as_ref(),
+                    };
+                    if self.decoration_order.blocked(x, z, |nx, nz| {
+                        if let Some(&known) = waiting.borrow().get(&(nx, nz)) {
+                            return known;
+                        }
+                        let wants_n = !self.decorated.contains(&(nx, nz))
+                            && !world.chunks.contains_key(&(nx, nz))
+                            && (ranges.in_range(nx, nz, 2) || ranges.near_finished(nx, nz, 1));
+                        let known = wants_n
+                            && (-1..=1).all(|dz| {
+                                (-1..=1).all(|dx| {
+                                    let n = (nx + dx, nz + dz);
+                                    !world.chunks.contains_key(&n)
+                                        && (self.protos.contains_key(&n)
+                                            || self.generating.contains(&n)
+                                            || ranges.requested(n.0, n.1, true))
+                                })
+                            });
+                        waiting.borrow_mut().insert((nx, nz), known);
+                        known
+                    }) {
+                        continue;
+                    }
+                    let keys: [(i32, i32); 9] =
+                        std::array::from_fn(|i| (x + (i % 3) as i32 - 1, z + (i / 3) as i32 - 1));
+                    // A final neighbour cannot be generated again: a generator that
+                    // can decorates beside it (a chunk of an older world), writing
+                    // into it as vanilla's features do; the others skip decoration
+                    // (worlds saved before proto chunks were saved get here: their
+                    // final chunks' neighbours are generated again).
+                    if keys.iter().any(|k| self.decorating_finals.contains(k)) {
+                        continue;
+                    }
+                    let mut final_mask = 0u16;
+                    for (i, k) in keys.iter().enumerate() {
+                        if world.chunks.contains_key(k) {
+                            final_mask |= 1 << i;
+                        }
+                    }
+                    if final_mask != 0 && !self.saves_beside_final {
+                        self.decorated.insert((x, z));
+                        waiting.borrow_mut().insert((x, z), false);
+                        continue;
+                    }
+                    if !keys.iter().enumerate().all(|(i, k)| {
+                        ((final_mask >> i) & 1 != 0)
+                            || matches!(self.protos.get(k), Some(Some(_)))
+                    }) {
+                        continue;
+                    }
+                    let mut finals = Vec::new();
+                    if final_mask != 0 {
+                        for (i, k) in keys.iter().enumerate() {
+                            if (final_mask >> i) & 1 != 0 {
+                                finals.push((i, (**world.chunks.get(k).unwrap()).clone()));
+                            }
+                        }
+                    }
+                    let region: Box<[Proto; 9]> = Box::new(std::array::from_fn(|i| {
+                        if (final_mask >> i) & 1 != 0 {
                             return Box::new(()) as Proto;
                         }
-                        self.light_views.remove(k);
+                        let k = keys[i];
+                        self.light_views.remove(&k);
                         self.protos
-                            .insert(*k, None)
+                            .insert(k, None)
                             .flatten()
                             .expect("present proto")
-                    })
-                    .collect();
-                let region: Box<[Proto; 9]> = match region.try_into() {
-                    Ok(r) => Box::new(r),
-                    Err(_) => continue,
-                };
-                self.decorating += 1;
-                self.decorating_finals
-                    .extend(finals.iter().map(|(i, _)| keys[*i]));
-                self.submit(Some((x, z)), 1, Job::Decorate(x, z, region, finals));
+                    }));
+                    self.decorating += 1;
+                    self.decorating_finals
+                        .extend(finals.iter().map(|(i, _)| keys[*i]));
+                    decorate_batch.push((
+                        Some((x, z)),
+                        1,
+                        Job::Decorate(x, z, region, finals),
+                    ));
+                }
+                self.submit_batch(decorate_batch);
             }
         }
         self.schedule_generation(world, workers);
         // Lighting once all neighbours exist, nearest first and only as
-        // much of it as the workers can chew. Vanilla's light engine also
-        // hands a bounded queue to its workers and reschedules what did
-        // not fit by distance; submitted whole, the light jobs of every
-        // unlit column at once — each carrying a 3x3 region snapshot —
-        // grew with the render distance and outlived the columns they
-        // were queued for (#3629). What stays in `dirty_light` is asked
-        // for again, from the current centre, as capacity frees.
-        let mut light: Vec<(i64, i32, i32)> = Vec::new();
-        let mut gone: Vec<(i32, i32)> = Vec::new();
-        for &(x, z) in world.dirty_light.iter() {
-            if !world.chunks.contains_key(&(x, z)) {
-                gone.push((x, z));
-            } else if self.light_region_ready(world, x, z) {
-                light.push((self.distance(x, z), x, z));
+        // much of it as the workers can chew.
+        if !world.dirty_light.is_empty() {
+            let room = (self.workers * 4).saturating_sub(self.lighting.len());
+            let mut light: Vec<(i64, i32, i32)> = Vec::new();
+            let mut gone: Vec<(i32, i32)> = Vec::new();
+            {
+                let ranges = self.ranges();
+                for &(x, z) in world.dirty_light.iter() {
+                    if !world.chunks.contains_key(&(x, z)) {
+                        gone.push((x, z));
+                    } else if room > 0
+                        && light_region_ready(
+                            world,
+                            |nx, nz| ranges.in_range(nx, nz, 1),
+                            &self.decorated,
+                            &self.protos,
+                            x,
+                            z,
+                        )
+                    {
+                        light.push((ranges.priority(x, z), x, z));
+                    }
+                }
             }
-        }
-        for key in gone {
-            world.dirty_light.remove(&key);
-        }
-        let room = (self.workers * 4).saturating_sub(self.lighting.len());
-        nearest_first(&mut light, room);
-        for (_, x, z) in light {
-            let Some(region) = self.light_region(world, x, z) else {
-                continue;
-            };
-            world.dirty_light.remove(&(x, z));
-            self.sequence += 1;
-            self.lighting.insert((x, z), self.sequence);
-            self.light_snapshots
-                .insert((x, z), self.light_edit_sequence);
-            self.submit(
-                Some((x, z)),
-                1,
-                Job::Light(x, z, region, self.sequence, self.sky_light),
-            );
+            for key in gone {
+                world.dirty_light.remove(&key);
+            }
+            if !light.is_empty() {
+                nearest_first(&mut light, room);
+                let mut batch = Vec::with_capacity(light.len());
+                for (_, x, z) in light {
+                    let Some(region) = self.light_region(world, x, z) else {
+                        continue;
+                    };
+                    world.dirty_light.remove(&(x, z));
+                    self.sequence += 1;
+                    self.lighting.insert((x, z), self.sequence);
+                    self.light_snapshots
+                        .insert((x, z), self.light_edit_sequence);
+                    batch.push((
+                        Some((x, z)),
+                        1,
+                        Job::Light(x, z, region, self.sequence, self.sky_light),
+                    ));
+                }
+                self.submit_batch(batch);
+            }
         }
         // A server draws nothing: its sections are never meshed.
         if !self.mesh {
@@ -2001,6 +2203,31 @@ impl Streaming {
         );
         if self.waiting_area != area {
             self.waiting_area = area;
+            if !self.waiting.is_empty() {
+                let ranges = Ranges {
+                    center: self.center,
+                    radius: self.radius,
+                    extra: &self.extra,
+                    forced: &self.forced,
+                    mod_forced: &self.mod_forced,
+                    cover: ExtraCover::matching(&self.cover, &self.extra),
+                    band: self.band.as_ref(),
+                };
+                self.waiting.retain(|&(x, sy, z)| {
+                    let back = ranges.in_view(x, z);
+                    if back {
+                        world.dirty_sections.insert((x, sy, z));
+                    }
+                    !back
+                });
+            }
+        }
+        // Column by column: the checks below hold for all of a column's
+        // sections, and columns waiting for light cost one look per frame.
+        let columns: Vec<_> = world.dirty_sections.columns().collect();
+        if !columns.is_empty() {
+            let room = (self.workers * 32).saturating_sub(self.meshing.len());
+            let mut candidates: Vec<(i64, i32, i32, SectionMask)> = Vec::new();
             let ranges = Ranges {
                 center: self.center,
                 radius: self.radius,
@@ -2010,88 +2237,78 @@ impl Streaming {
                 cover: ExtraCover::matching(&self.cover, &self.extra),
                 band: self.band.as_ref(),
             };
-            self.waiting.retain(|&(x, sy, z)| {
-                let back = ranges.in_view(x, z);
-                if back {
-                    world.dirty_sections.insert((x, sy, z));
+            for ((x, z), sections) in columns {
+                if !world.chunks.contains_key(&(x, z)) {
+                    world.dirty_sections.take_column(x, z);
+                    continue;
                 }
-                !back
-            });
-        }
-        // Column by column: the checks below hold for all of a column's
-        // sections, and columns waiting for light cost one look per frame.
-        let mut candidates: Vec<(i64, i32, i32, SectionMask)> = Vec::new();
-        let columns: Vec<_> = world.dirty_sections.columns().collect();
-        for ((x, z), sections) in columns {
-            if !world.chunks.contains_key(&(x, z)) {
-                world.dirty_sections.take_column(x, z);
-                continue;
-            }
-            if !self.ranges().in_view(x, z) {
-                world.dirty_sections.take_column(x, z);
-                for sy in sections.iter().map(|sy| sy as i32) {
-                    self.waiting.insert((x, sy, z));
+                if !ranges.in_view(x, z) {
+                    world.dirty_sections.take_column(x, z);
+                    for sy in sections.iter().map(|sy| sy as i32) {
+                        self.waiting.insert((x, sy, z));
+                    }
+                    continue;
                 }
-                continue;
+                if room == 0 {
+                    continue;
+                }
+                // A neighbour being lit dirties this column again when its light
+                // job finishes (new chunks relight their eight neighbours), so
+                // wait for it rather than mesh once per neighbour. Columns still
+                // in `dirty_light` here can't be lit yet (a neighbour of theirs is
+                // missing): waiting for them could last until the player comes
+                // back.
+                let ready = (-1..=1).all(|dz| {
+                    (-1..=1).all(|dx| {
+                        let n = (x + dx, z + dz);
+                        self.lit.contains(&n) && !self.lighting.contains_key(&n)
+                    })
+                });
+                if !ready {
+                    continue;
+                }
+                candidates.push((ranges.priority(x, z), x, z, sections));
             }
-            // A neighbour being lit dirties this column again when its light
-            // job finishes (new chunks relight their eight neighbours), so
-            // wait for it rather than mesh once per neighbour. Columns still
-            // in `dirty_light` here can't be lit yet (a neighbour of theirs is
-            // missing): waiting for them could last until the player comes
-            // back.
-            let ready = (-1..=1).all(|dz| {
-                (-1..=1).all(|dx| {
-                    let n = (x + dx, z + dz);
-                    self.lit.contains(&n) && !self.lighting.contains_key(&n)
-                })
-            });
-            if !ready {
-                continue;
-            }
-            candidates.push((self.distance(x, z), x, z, sections));
-        }
-        // Nearest first, and only as many sections as the workers can chew.
-        // Every ready column used to be submitted at once, so at a wide
-        // render distance the queue — and `meshing`, and each job's 3x3
-        // region snapshot — grew with the number of loaded columns and the
-        // jobs went stale long before a worker reached them (#3629). What
-        // stays dirty is asked for again, from the current centre, as
-        // capacity frees; `requeue` then has a small queue to keep close.
-        let room = (self.workers * 32).saturating_sub(self.meshing.len());
-        nearest_first(&mut candidates, room);
-        for (_, x, z, sections) in candidates {
-            let Some(region) = Self::region(world, x, z) else {
-                continue;
-            };
-            world.dirty_sections.take_column(x, z);
-            for sy in sections.iter().map(|sy| sy as i32) {
-                let first = self.meshed.insert((x, z));
-                self.sequence += 1;
-                self.meshing.insert((x, sy, z), self.sequence);
-                self.submit(
-                    Some((x, z)),
-                    if first { 2 } else { 0 },
-                    Job::Mesh(
-                        x,
-                        sy,
-                        z,
-                        region.clone(),
-                        self.sequence,
-                        MeshSettings {
-                            nether: self.nether_shading,
-                            shader_pack_lighting: self.shader_pack_lighting,
-                            separate_ao: self.separate_ao,
-                            shader_pack: self.shader_pack,
-                            zoom: self.biome_zoom,
-                            blend_radius: self.biome_blend,
-                            smooth_lighting: self.smooth_lighting,
-                            cutout_leaves: self.cutout_leaves,
-                            translucent_layers: self.translucent_layers.clone(),
-                            leaf_culling: self.leaf_culling,
-                        },
-                    ),
-                );
+            if !candidates.is_empty() {
+                nearest_first(&mut candidates, room);
+                let settings = Arc::new(MeshSettings {
+                    nether: self.nether_shading,
+                    shader_pack_lighting: self.shader_pack_lighting,
+                    separate_ao: self.separate_ao,
+                    shader_pack: self.shader_pack,
+                    zoom: self.biome_zoom,
+                    blend_radius: self.biome_blend,
+                    smooth_lighting: self.smooth_lighting,
+                    cutout_leaves: self.cutout_leaves,
+                    translucent_layers: self.translucent_layers.clone(),
+                    leaf_culling: self.leaf_culling,
+                });
+                let mut batch = Vec::new();
+                for (_, x, z, sections) in candidates {
+                    let Some(region) = Self::region_arc(world, x, z) else {
+                        continue;
+                    };
+                    world.dirty_sections.take_column(x, z);
+                    let mut first = self.meshed.insert((x, z));
+                    for sy in sections.iter().map(|sy| sy as i32) {
+                        let bias = if std::mem::take(&mut first) { 2 } else { 0 };
+                        self.sequence += 1;
+                        self.meshing.insert((x, sy, z), self.sequence);
+                        batch.push((
+                            Some((x, z)),
+                            bias,
+                            Job::Mesh(
+                                x,
+                                sy,
+                                z,
+                                Arc::clone(&region),
+                                self.sequence,
+                                Arc::clone(&settings),
+                            ),
+                        ));
+                    }
+                }
+                self.submit_batch(batch);
             }
         }
         (uploads, removed)
@@ -2114,11 +2331,15 @@ impl Streaming {
             decorates: self.decorates,
             remote: self.remote,
         };
-        if let Some(wanted) = self.generation_scan.candidates(input, workers * 3) {
+        if let Some(wanted) = self.generation_scan.candidates(input, workers * 3)
+            && !wanted.is_empty()
+        {
+            let mut batch = Vec::with_capacity(wanted.len());
             for (_, x, z) in wanted {
                 self.generating.insert((x, z));
-                self.submit(Some((x, z)), 0, Job::Generate(x, z));
+                batch.push((Some((x, z)), 0, Job::Generate(x, z)));
             }
+            self.submit_batch(batch);
         }
     }
     /// Relight block edits on lit chunks in place (vanilla's incremental light
@@ -2127,12 +2348,14 @@ impl Streaming {
         if world.light_edits.is_empty() {
             return;
         }
-        let edits = std::mem::take(&mut world.light_edits);
+        let mut edits = std::mem::take(&mut world.light_edits);
         let positions: Vec<(i32, i32, i32)> = edits
             .iter()
             .filter(|(_, old, new)| self.light_tables.differs(*old, *new))
             .map(|(p, _, _)| *p)
             .collect();
+        edits.clear();
+        world.light_edits = edits;
         if positions.is_empty() {
             return;
         }
@@ -2184,6 +2407,9 @@ impl Streaming {
     /// A light job computed from blocks older than some edits: redo those
     /// edits on top of its result.
     fn replay_light_edits(&mut self, world: &mut World, x: i32, z: i32, snapshot: u64) {
+        if self.light_log.is_empty() {
+            return;
+        }
         let positions: Vec<(i32, i32, i32)> = self
             .light_log
             .iter()
@@ -2251,18 +2477,18 @@ impl Streaming {
             .aborted
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut queue) = self.shared.queue.lock() {
-            let mut saves = Vec::new();
-            for item in std::mem::take(&mut *queue).into_vec() {
-                if matches!(item.job, Job::Save(..)) {
-                    saves.push(item);
-                }
-            }
-            *queue = std::collections::BinaryHeap::from(saves);
+            let mut items = std::mem::take(&mut *queue).into_vec();
+            items.retain(|item| matches!(item.job, Job::Save(..)));
+            *queue = std::collections::BinaryHeap::from(items);
+            self.shared
+                .queue_len
+                .store(queue.len(), std::sync::atomic::Ordering::Release);
         }
         self.generating.clear();
         self.decorating = 0;
         self.decorating_finals.clear();
         self.finishing.clear();
+        self.decorated_dirty = true;
         self.viewing.clear();
         self.waiting.clear();
         self.meshing.clear();
@@ -2442,6 +2668,7 @@ impl Streaming {
 /// at this render distance around `center`, the camera's column
 /// (`SectionOcclusionGraph.isInViewDistance`). Each axis gets a column of
 /// slack, so this reaches past the circle of `radius` columns.
+#[inline]
 pub fn in_view_distance(center: (i32, i32), radius: i32, x: i32, z: i32) -> bool {
     let gap = |d: i32| i64::from((d.abs() - 1).max(0));
     let (dx, dz) = (gap(x - center.0), gap(z - center.1));
@@ -2782,6 +3009,7 @@ impl CoverGrid {
 }
 impl Ranges<'_> {
     /// `distance`, or the band's nearer priority close to it.
+    #[inline]
     fn priority(&self, x: i32, z: i32) -> i64 {
         let own = self.distance(x, z);
         match self.band {
@@ -2789,6 +3017,7 @@ impl Ranges<'_> {
             _ => own,
         }
     }
+    #[inline]
     fn distance(&self, x: i32, z: i32) -> i64 {
         let d = |c: (i32, i32)| {
             let (dx, dz) = (i64::from(x - c.0), i64::from(z - c.1));
@@ -2796,6 +3025,9 @@ impl Ranges<'_> {
         };
         if let Some(cover) = self.cover {
             return d(self.center).min(cover.nearest_sq(x, z));
+        }
+        if self.extra.is_empty() {
+            return d(self.center);
         }
         self.extra
             .iter()
@@ -2806,10 +3038,12 @@ impl Ranges<'_> {
     /// How far past the view distance chunks are generated, and how far around
     /// a finished chunk (`near_finished`): decorated chunks need their
     /// neighbours generated too.
+    #[inline]
     fn margins(decorates: bool) -> (i32, i32) {
         if decorates { (3, 2) } else { (1, 1) }
     }
     /// Chunks generation asks for: loaded from the save, or generated as protos.
+    #[inline]
     fn requested(&self, x: i32, z: i32, decorates: bool) -> bool {
         let (margin, reach) = Self::margins(decorates);
         self.in_range(x, z, margin) || self.near_finished(x, z, reach)
@@ -2818,10 +3052,12 @@ impl Ranges<'_> {
     /// or next to a finished chunk, and every column generation asked for (a
     /// saved one loads finished; dropping it had it asked for and loaded again
     /// every frame).
+    #[inline]
     fn chunk_kept(&self, x: i32, z: i32, decorates: bool) -> bool {
         self.in_range(x, z, 2) || self.near_finished(x, z, 1) || self.requested(x, z, decorates)
     }
     /// Columns unloaded: past every column kept.
+    #[inline]
     fn unloaded(&self, x: i32, z: i32, decorates: bool) -> bool {
         !self.in_range(x, z, 3) && !self.near_finished(x, z, Self::margins(decorates).1)
     }
@@ -2830,6 +3066,7 @@ impl Ranges<'_> {
     /// decorated, which need their own 3x3 neighbours generated. The ranges are
     /// circles, so a fixed margin alone misses the corners of those squares
     /// (render distance 2 never finished the chunks next to the player).
+    #[inline]
     fn near_finished(&self, x: i32, z: i32, reach: i32) -> bool {
         let gap = |d: i32| i64::from((d.abs() - reach).max(0));
         let (dx, dz) = (gap(x - self.center.0), gap(z - self.center.1));
@@ -2839,18 +3076,24 @@ impl Ranges<'_> {
             || self.in_extra(x, z, 1 + reach)
             || self.in_band(x, z, 1 + reach)
     }
+    #[inline]
     fn in_range(&self, x: i32, z: i32, margin: i32) -> bool {
         self.in_main_range(x, z, margin)
             || self.in_extra(x, z, margin)
             || self.in_band(x, z, margin)
     }
     /// Within `margin` of the pregeneration band.
+    #[inline]
     fn in_band(&self, x: i32, z: i32, margin: i32) -> bool {
         self.band.is_some_and(|b| b.within(x, z, margin))
     }
     /// Within `margin` of an extra area's square (Chebyshev distance, as
     /// vanilla's ticket levels spread).
+    #[inline]
     fn in_extra(&self, x: i32, z: i32, margin: i32) -> bool {
+        if self.extra.is_empty() {
+            return false;
+        }
         if let Some(cover) = self.cover
             && (0..=ExtraCover::REACH).contains(&margin)
         {
@@ -2861,8 +3104,10 @@ impl Ranges<'_> {
             .any(|&(c, radius)| (x - c.0).abs().max((z - c.1).abs()) <= radius + margin)
     }
     /// Whether a `/forceload` or a native mod's ticket holds the chunk.
+    #[inline]
     fn is_forced(&self, x: i32, z: i32) -> bool {
-        self.forced.contains(&(x, z)) || self.mod_forced.contains(&(x, z))
+        (!self.forced.is_empty() && self.forced.contains(&(x, z)))
+            || (!self.mod_forced.is_empty() && self.mod_forced.contains(&(x, z)))
     }
     /// Every chunk a `/forceload` or a native mod's ticket holds, once each.
     fn forced_chunks(&self) -> impl Iterator<Item = &(i32, i32)> + '_ {
@@ -2872,14 +3117,19 @@ impl Ranges<'_> {
     }
     /// The columns meshed for drawing: those vanilla draws around the
     /// player (`in_view_distance`), and forced ones.
+    #[inline]
     fn in_view(&self, x: i32, z: i32) -> bool {
         in_view_distance(self.center, self.radius, x, z) || self.is_forced(x, z)
     }
+    #[inline]
     fn in_main_range(&self, x: i32, z: i32, margin: i32) -> bool {
         let r = i64::from(self.radius + margin);
         let (dx, dz) = (i64::from(x - self.center.0), i64::from(z - self.center.1));
         if self.radius >= 0 && dx * dx + dz * dz <= r * r {
             return true;
+        }
+        if self.forced.is_empty() && self.mod_forced.is_empty() {
+            return false;
         }
         // A forced chunk holds a FORCED ticket at level 31
         // (`ChunkMap.FORCED_TICKET_LEVEL`), and the level rises one per ring
@@ -2935,14 +3185,11 @@ fn release_columns(queue: &mut BinaryHeap<Queued>, gone: &FxHashSet<(i32, i32)>)
     if queue.is_empty() || gone.is_empty() {
         return 0;
     }
-    let queued = std::mem::take(queue).into_vec();
+    let mut queued = std::mem::take(queue).into_vec();
     let before = queued.len();
-    let kept: Vec<Queued> = queued
-        .into_iter()
-        .filter(|job| !job.at.is_some_and(|at| gone.contains(&at)))
-        .collect();
-    let released = before - kept.len();
-    *queue = BinaryHeap::from(kept);
+    queued.retain(|job| !job.at.is_some_and(|at| gone.contains(&at)));
+    let released = before - queued.len();
+    *queue = BinaryHeap::from(queued);
     released
 }
 /// Whether the 3x3 a light job for (x, z) reads is all there: every
@@ -3004,15 +3251,17 @@ fn keep_unchanged_sections(
     new: &mut Chunk,
     cells: &mut crate::light::LightChanges,
 ) -> Resent {
-    let (mut a, mut b) = (Box::new([0u32; 4096]), Box::new([0u32; 4096]));
+    let mut scratch: Option<(Box<[u32; 4096]>, Box<[u32; 4096]>)> = None;
     let mut out = Resent::default();
     let (x, z) = (new.x, new.z);
     for s in 0..new.sections.len().min(old.sections.len()) {
         // (sections stored alike hold the same blocks: most of a column sent again, found without unpacking)
         let same = old.sections[s].blocks.same_storage(&new.sections[s].blocks) || {
-            old.sections[s].unpack(&mut a);
-            new.sections[s].unpack(&mut b);
-            let classes = crate::light::LightChanges::classes_differing(&a, &b);
+            let (a, b) = scratch
+                .get_or_insert_with(|| (Box::new([0u32; 4096]), Box::new([0u32; 4096])));
+            old.sections[s].unpack(a);
+            new.sections[s].unpack(b);
+            let classes = crate::light::LightChanges::classes_differing(a, b);
             if classes != 0 {
                 cells.add((x, s as i32, z), classes);
             }
@@ -3022,12 +3271,12 @@ fn keep_unchanged_sections(
             out.blocks = true;
             continue;
         }
-        let biomes = new.sections[s].biomes.clone();
-        let changed = !same_values(&old.sections[s].biomes, &biomes);
+        let biomes = (!same_values(&old.sections[s].biomes, &new.sections[s].biomes))
+            .then(|| new.sections[s].biomes.clone());
         let light = (!same_light(&old.sections[s].light, &new.sections[s].light))
             .then(|| new.sections[s].light.clone());
         new.sections[s] = old.sections[s].clone();
-        if changed {
+        if let Some(biomes) = biomes {
             Arc::make_mut(&mut new.sections[s]).biomes = biomes;
             out.biomes.push(s);
         }

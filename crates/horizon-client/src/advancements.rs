@@ -269,6 +269,7 @@ impl Tree {
             .collect();
     }
     /// Whether a criterion of `trigger` may test what the player looks at.
+    #[inline]
     pub fn may_look(&self, trigger: &str) -> bool {
         self.looking_at_triggers.contains(trigger)
     }
@@ -291,10 +292,12 @@ impl Tree {
             .collect();
     }
     /// Whether a criterion of `trigger` may test an entity's `nbt`.
+    #[inline]
     pub fn may_test_nbt(&self, trigger: &str) -> bool {
         self.nbt_triggers.contains(trigger)
     }
     /// Whether any criterion may test an entity's `nbt`.
+    #[inline]
     pub fn tests_nbt(&self) -> bool {
         !self.nbt_triggers.is_empty()
     }
@@ -329,6 +332,7 @@ impl Tree {
     }
     /// What a criterion of `trigger` may ask of the player's level,
     /// statistics, advancements and recipes.
+    #[inline]
     pub fn player_facts_asked(&self, trigger: &str) -> FactsAsked {
         self.player_fact_triggers
             .get(trigger)
@@ -564,13 +568,19 @@ impl Progress {
         (done, a.requirements.len())
     }
     pub fn grant(&mut self, adv: &str, criterion: &str, date: &str) -> bool {
-        let m = self.criteria.entry(adv.to_owned()).or_default();
-        if m.contains_key(criterion) {
-            return false;
+        if let Some(m) = self.criteria.get_mut(adv) {
+            if m.contains_key(criterion) {
+                return false;
+            }
+            m.insert(criterion.to_owned(), date.to_owned());
+            return true;
         }
+        let mut m = BTreeMap::new();
         m.insert(criterion.to_owned(), date.to_owned());
+        self.criteria.insert(adv.to_owned(), m);
         true
     }
+    #[inline]
     pub fn revoke(&mut self, adv: &str, criterion: &str) -> bool {
         self.criteria
             .get_mut(adv)
@@ -873,10 +883,10 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
     }
     if let Some(state) = v["state"].as_object() {
         for (k, want) in state {
-            let have = props.get(k).cloned().unwrap_or_default();
+            let have = props.get(k).map_or("", String::as_str);
             let ok = match want {
-                Value::String(s) => have == *s,
-                Value::Bool(b) => have == b.to_string(),
+                Value::String(s) => have == s.as_str(),
+                Value::Bool(b) => have == if *b { "true" } else { "false" },
                 Value::Number(n) => have == n.to_string(),
                 Value::Object(_) => have.parse::<f64>().is_ok_and(|h| range_f(want, h)),
                 _ => false,

@@ -103,22 +103,34 @@ fn component_value(tag: &horizon_world::nbt::Tag) -> crate::server::json::Json {
         Tag::List(items) => Json::Array(items.iter().map(component_value).collect()),
         Tag::Compound(map) => {
             if map.len() == 1
-                && let Some(Tag::String(t)) = map.get(&horizon_world::nbt::JavaString::from("text"))
+                && let Some(Tag::String(t)) = tag.get("text")
             {
                 return Json::String(t.to_string_lossy());
             }
-            let mut keys: Vec<String> = map.keys().map(|k| k.to_string_lossy()).collect();
-            keys.sort_by_key(|k| ORDER.iter().position(|o| o == k).unwrap_or(ORDER.len()));
+            let mut entries: Vec<_> = map
+                .iter()
+                .map(|(k, v)| {
+                    let order = ORDER
+                        .iter()
+                        .position(|o| {
+                            k.0.len() == o.len()
+                                && k.0.iter().zip(o.bytes()).all(|(&u, b)| u == u16::from(b))
+                        })
+                        .unwrap_or(ORDER.len());
+                    (order, k, v)
+                })
+                .collect();
+            entries.sort_by_key(|&(order, _, _)| order);
             Json::Object(
-                keys.into_iter()
-                    .map(|k| {
-                        let v = &map[&horizon_world::nbt::JavaString::from(k.as_str())];
+                entries
+                    .into_iter()
+                    .map(|(_, k, v)| {
                         let value = match v {
                             Tag::Byte(b) => Json::Bool(*b != 0),
                             Tag::Int(i) => Json::Number(i.to_string()),
                             other => component_value(other),
                         };
-                        (k, value)
+                        (k.to_string_lossy(), value)
                     })
                     .collect(),
             )
@@ -214,7 +226,7 @@ pub fn component_tag(v: &crate::server::json::Json) -> horizon_world::nbt::Tag {
 
 /// StringUtil.isValidPlayerName.
 pub fn valid_name(name: &str) -> bool {
-    (1..=16).contains(&name.len()) && name.chars().all(|c| c as u32 > 32 && (c as u32) < 127)
+    (1..=16).contains(&name.len()) && name.bytes().all(|b| b > 32 && b < 127)
 }
 
 thread_local! {
@@ -227,6 +239,7 @@ thread_local! {
 /// rather than one per packet. The bytes and their order don't change.
 pub struct Holding(bool);
 impl Holding {
+    #[inline]
     pub fn start() -> Self {
         Self(HOLDING.replace(true))
     }
@@ -357,6 +370,7 @@ impl PlayerSender {
         }
     }
     /// Whether the client has answered no keep-alive for too long.
+    #[inline]
     pub fn timed_out(&self) -> bool {
         matches!(&self.to, To::Pool(_, watch) if watch.timed_out())
     }
@@ -366,9 +380,11 @@ impl PlayerSender {
             outbox.send(Vec::new(), Some(io_pool::End::Close));
         }
     }
+    #[inline]
     fn held(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    #[inline]
     pub fn send(&self, body: Vec<u8>) {
         let Some(body) = outgoing(self.player, body) else {
             return;

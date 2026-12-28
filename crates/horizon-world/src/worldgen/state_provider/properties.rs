@@ -1,5 +1,6 @@
 //! Compact property transitions derived from the pinned Cartesian state tables.
 use crate::registry::{BlockRegistry, BlockStateId};
+use horizon_core::fast_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug)]
 struct Address {
@@ -11,8 +12,8 @@ struct Property {
     identity: usize,
     name: String,
     values: Vec<String>,
-    lookup: BTreeMap<String, usize>,
-    numeric: Option<BTreeMap<i32, usize>>,
+    lookup: FxHashMap<String, usize>,
+    numeric: Option<FxHashMap<i32, usize>>,
     stride: usize,
 }
 #[derive(Debug)]
@@ -48,7 +49,7 @@ impl StateProperties {
             let first = registry.state(states[0]).unwrap();
             for (property, initial) in &first.properties {
                 let mut values = Vec::new();
-                let mut lookup = BTreeMap::new();
+                let mut lookup = FxHashMap::default();
                 let mut stride = None;
                 for (index, id) in states.iter().enumerate() {
                     let state = registry.state(*id).unwrap();
@@ -78,11 +79,9 @@ impl StateProperties {
                 let integer = integers.contains(&(name.clone(), property.clone()));
                 // In the pinned registry these signatures uniquely identify
                 // Java Property.equals families; the native harness checks this.
-                let signature = (
-                    property.clone(),
-                    integer,
-                    lookup.keys().cloned().collect::<Vec<_>>(),
-                );
+                let mut sorted_values = values.clone();
+                sorted_values.sort();
+                let signature = (property.clone(), integer, sorted_values);
                 let next = identities.len();
                 let identity = *identities.entry(signature).or_insert(next);
                 let numeric = if integer {
@@ -136,6 +135,7 @@ impl StateProperties {
         }
         Ok(result)
     }
+    #[inline]
     pub fn copy(&self, target: BlockStateId, source: BlockStateId) -> Option<BlockStateId> {
         let mut target = *self.addresses.get(target.0 as usize)?;
         let source = *self.addresses.get(source.0 as usize)?;
@@ -155,6 +155,7 @@ impl StateProperties {
         }
         block.states.get(target.local).copied()
     }
+    #[inline]
     pub fn has_integer(&self, state: BlockStateId, name: &str) -> Option<bool> {
         let address = self.addresses.get(state.0 as usize)?;
         Some(
@@ -164,6 +165,7 @@ impl StateProperties {
                 .any(|p| p.name == name && p.numeric.is_some()),
         )
     }
+    #[inline]
     pub fn set_integer(&self, state: BlockStateId, name: &str, value: i32) -> Option<BlockStateId> {
         let address = self.addresses.get(state.0 as usize)?;
         let block = &self.blocks[address.block];
@@ -176,6 +178,7 @@ impl StateProperties {
             .copied()
     }
 
+    #[inline]
     fn property(&self, state: BlockStateId, name: &str) -> Option<(Address, &Property)> {
         let address = *self.addresses.get(state.0 as usize)?;
         let property = self.blocks[address.block]
@@ -185,15 +188,18 @@ impl StateProperties {
         Some((address, property))
     }
     /// The state's value for a named property, or None when it has no such property.
+    #[inline]
     pub fn value(&self, state: BlockStateId, name: &str) -> Option<&str> {
         let (address, property) = self.property(state, name)?;
         Some(&property.values[(address.local / property.stride) % property.values.len()])
     }
     /// All values of the state's named property in registry encounter order.
+    #[inline]
     pub fn values(&self, state: BlockStateId, name: &str) -> Option<&[String]> {
         self.property(state, name).map(|(_, p)| p.values.as_slice())
     }
     /// Replace one property value, or None for a missing property or value.
+    #[inline]
     pub fn with_value(&self, state: BlockStateId, name: &str, value: &str) -> Option<BlockStateId> {
         let (address, property) = self.property(state, name)?;
         let index = *property.lookup.get(value)?;

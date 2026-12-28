@@ -8,7 +8,7 @@
 //! includes itself. `#version` and `#extension` are taken out of the code and kept apart: the
 //! translation writes its own header.
 
-use std::collections::HashMap;
+use horizon_core::fast_hash::FxHashMap;
 
 use crate::Macros;
 use crate::Pack;
@@ -68,7 +68,7 @@ pub fn preprocess(pack: &Pack, path: &str, macros: &Macros) -> Preprocessed {
         conditionals: Conditionals::default(),
         out: Preprocessed::default(),
         code: Vec::new(),
-        texts: HashMap::new(),
+        texts: FxHashMap::default(),
     };
     run.file(path, 0, Origin::default());
     // Iris 1.11.7 draws a program whose `#if` stays open to its end: a warning, as there.
@@ -89,16 +89,16 @@ struct Run<'p> {
     out: Preprocessed,
     code: Vec<String>,
     /// Files already read: a guarded header is included many times.
-    texts: HashMap<String, Option<String>>,
+    texts: FxHashMap<String, Option<String>>,
 }
 
 impl Run<'_> {
     fn file(&mut self, path: &str, depth: usize, from: Origin) {
-        let cached = self
-            .texts
-            .entry(path.to_owned())
-            .or_insert_with(|| self.pack.read_text(path));
-        let Some(text) = cached.clone() else {
+        if !self.texts.contains_key(path) {
+            let loaded = self.pack.read_text(path);
+            self.texts.insert(path.to_owned(), loaded);
+        }
+        let Some(text) = self.texts.get(path).and_then(Clone::clone) else {
             return self.diagnose(from, &format!("can't find `{path}`"));
         };
         let file = match self.out.files.iter().position(|f| f == path) {
@@ -255,7 +255,7 @@ fn strip_comments(text: &str) -> (String, Vec<(usize, String)>) {
     while let Some(at) = rest.find('/') {
         let (before, from) = rest.split_at(at);
         out.push_str(before);
-        line += before.matches('\n').count();
+        line += before.as_bytes().iter().filter(|&&b| b == b'\n').count();
         if let Some(body) = from.strip_prefix("//") {
             // A line comment ending in a backslash includes the next line (GLSL 4.60, 3.4; Iris
             // does so too): such a comment runs on. Its line breaks stay.
@@ -266,7 +266,7 @@ fn strip_comments(text: &str) -> (String, Vec<(usize, String)>) {
                     break;
                 }
             }
-            let joined = body[..end].matches('\n').count();
+            let joined = body[..end].as_bytes().iter().filter(|&&b| b == b'\n').count();
             line += joined;
             out.extend(std::iter::repeat_n('\n', joined));
             rest = &body[end..];
@@ -274,7 +274,7 @@ fn strip_comments(text: &str) -> (String, Vec<(usize, String)>) {
             let end = body.find("*/").unwrap_or(body.len());
             let comment = &body[..end];
             comments.push((line, comment.to_owned()));
-            let newlines = comment.matches('\n').count();
+            let newlines = comment.as_bytes().iter().filter(|&&b| b == b'\n').count();
             line += newlines;
             out.push(' ');
             out.extend(std::iter::repeat_n('\n', newlines));

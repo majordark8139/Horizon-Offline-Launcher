@@ -4,6 +4,7 @@ use crate::worldgen::{
     DecodeError, Object, anchor::VerticalAnchor, double, int_range, integer, optional, required,
 };
 use serde_json::{Value, value::RawValue};
+use horizon_core::fast_hash::FxHashSet;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -16,7 +17,7 @@ pub(super) fn identifier(name: &str) -> Result<String, DecodeError> {
     } else {
         namespace
     };
-    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c);
+    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-');
     if !namespace.bytes().all(valid) || !path.bytes().all(|c| valid(c) || c == b'/') {
         return Err(DecodeError::Field("material identifier"));
     }
@@ -28,9 +29,11 @@ pub struct MaterialConditionReference {
     value: Arc<MaterialCondition>,
 }
 impl MaterialConditionReference {
+    #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
+    #[inline]
     pub fn value(&self) -> &MaterialCondition {
         &self.value
     }
@@ -42,9 +45,11 @@ pub struct MaterialBiomeTag {
     members: Arc<[String]>,
 }
 impl MaterialBiomeTag {
+    #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
+    #[inline]
     pub fn members(&self) -> &[String] {
         &self.members
     }
@@ -163,7 +168,7 @@ impl MaterialConditionRegistry {
 struct Loader {
     definitions: BTreeMap<String, Box<RawValue>>,
     values: BTreeMap<String, Arc<MaterialCondition>>,
-    active: BTreeSet<String>,
+    active: FxHashSet<String>,
     biomes: Option<Arc<BiomeCatalog>>,
     nodes: usize,
 }

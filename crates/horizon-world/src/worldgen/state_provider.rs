@@ -16,7 +16,10 @@ use super::{
 };
 use crate::block_properties::{BlockPropertiesRegistry, BlockProperty, BoundBlockProperty};
 use crate::registry::{BlockRegistry, BlockStateId, BlockStateJsonCodec};
-use horizon_core::random::{InvalidBound, RandomSource};
+use horizon_core::{
+    fast_hash::FxHashMap,
+    random::{InvalidBound, RandomSource},
+};
 use noise::NoiseProvider;
 use properties::StateProperties;
 use serde_json::value::RawValue;
@@ -32,15 +35,16 @@ pub struct StateProviderBindings<'r> {
     biomes: Option<Arc<super::biome_predicate::BiomePredicateBindings>>,
     fluids: super::fluid_predicate::FluidPredicateBindings,
     codec: BlockStateJsonCodec<'r>,
-    blocks: BTreeMap<String, BlockStateId>,
-    tags: BTreeMap<String, Arc<Vec<BlockStateId>>>,
+    blocks: FxHashMap<String, BlockStateId>,
+    tags: FxHashMap<String, Arc<Vec<BlockStateId>>>,
     registry: &'r BlockRegistry,
     rotations: OnceLock<Result<Rotations, String>>,
     integers: BTreeSet<(String, String)>,
     properties: OnceLock<Result<Arc<StateProperties>, String>>,
-    predicate_states: OnceLock<BTreeMap<BlockStateId, Arc<BTreeSet<BlockStateId>>>>,
+    predicate_states: OnceLock<FxHashMap<BlockStateId, Arc<BTreeSet<BlockStateId>>>>,
 }
 impl<'r> StateProviderBindings<'r> {
+    #[inline]
     pub fn registry(&self) -> &'r BlockRegistry {
         self.registry
     }
@@ -84,14 +88,14 @@ impl<'r> StateProviderBindings<'r> {
     ) -> Result<Self, DecodeError> {
         let codec = BlockStateJsonCodec::new(registry, integers.clone())
             .map_err(|e| DecodeError::Registry(e.to_string()))?;
-        let mut blocks = BTreeMap::new();
+        let mut blocks = FxHashMap::default();
         for index in 0..registry.len() {
             let name = &registry.state(BlockStateId(index as u32)).unwrap().name;
-            blocks
-                .entry(name.clone())
-                .or_insert_with(|| registry.default_state(name).unwrap());
+            if !blocks.contains_key(name.as_str()) {
+                blocks.insert(name.clone(), registry.default_state(name).unwrap());
+            }
         }
-        let mut bound_tags = BTreeMap::new();
+        let mut bound_tags = FxHashMap::default();
         for (name, entries) in tags {
             if entries.len() > MAX_TAG_BLOCKS {
                 return Err(DecodeError::Field("provider tag size"));
@@ -208,7 +212,7 @@ impl PredicateBlockResolver for StateProviderBindings<'_> {
         let raw: Box<RawValue> = serde_json::from_str(json)?;
         let defaults = self.block_set(&raw)?;
         let states = self.predicate_states.get_or_init(|| {
-            let mut states = BTreeMap::<BlockStateId, BTreeSet<BlockStateId>>::new();
+            let mut states = FxHashMap::<BlockStateId, BTreeSet<BlockStateId>>::default();
             for id in 0..self.registry.len() {
                 let id = BlockStateId(id as u32);
                 let default = self.blocks[&self.registry.state(id).unwrap().name];
@@ -550,7 +554,7 @@ pub(crate) const MAX_TAG_BLOCKS: usize = 1 << 20;
 /// families. A five-way facing or two-axis property is a different property and
 /// is intentionally left unchanged. Unrelated properties retain their values.
 fn rotation_table(registry: &BlockRegistry) -> Result<Rotations, String> {
-    let mut values = BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
+    let mut values = FxHashMap::<(&str, &str), BTreeSet<&str>>::default();
     for index in 0..registry.len() {
         let state = registry.state(BlockStateId(index as u32)).unwrap();
         for name in ["axis", "facing"] {

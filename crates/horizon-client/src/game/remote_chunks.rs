@@ -52,6 +52,7 @@ impl ChunkFormat {
         Self { column, ..self }
     }
     /// The column decoded chunks hold.
+    #[inline]
     pub(super) fn layout(&self) -> ColumnLayout {
         self.column
     }
@@ -99,8 +100,7 @@ impl ChunkFormat {
             section.compact();
             chunk.sections[target as usize] = Arc::new(section);
         }
-        let biomes: Vec<_> = sections.iter().map(|s| &s.biomes).collect();
-        self.put_biomes(&mut chunk, &biomes);
+        self.put_biomes(&mut chunk, sections.iter().map(|s| &s.biomes));
         // ClientPacketListener.applyLightData: the column keeps the light
         // the server sent; nothing is relit.
         let (layers, above) = self.light(&p.light);
@@ -115,20 +115,19 @@ impl ChunkFormat {
     /// registry) into the column's sections. Sections outside the
     /// dimension's range take its nearest biomes (the column's top or bottom
     /// cell layer repeated).
-    fn put_biomes(&self, chunk: &mut Chunk, biomes: &[&Paletted]) {
-        if biomes.is_empty() {
-            return;
-        }
+    fn put_biomes<'a>(&self, chunk: &mut Chunk, biomes: impl Iterator<Item = &'a Paletted>) {
         let offset = (self.min_y - self.column.min_y()).div_euclid(16);
         // Biome table index per quart cell of the dimension's own sections.
         let biome_cells: Vec<[u32; 64]> = biomes
-            .iter()
             .map(|b| {
                 std::array::from_fn(|j| {
                     u32::from(self.biome_map.get(b.get(j) as usize).copied().unwrap_or(0))
                 })
             })
             .collect();
+        if biome_cells.is_empty() {
+            return;
+        }
         let last = biome_cells.len() - 1;
         for si in 0..self.column.sections() as i32 {
             let i = si - offset;
@@ -152,7 +151,7 @@ impl ChunkFormat {
         let biomes = data
             .biomes(self.sections, self.biome_bits)
             .map_err(|e| e.to_string())?;
-        self.put_biomes(chunk, &biomes.iter().collect::<Vec<_>>());
+        self.put_biomes(chunk, biomes.iter());
         Ok(())
     }
 

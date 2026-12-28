@@ -1,4 +1,5 @@
 use super::*;
+use crate::fast_hash::FxHashMap;
 
 /// A compiler and cache-ID namespace for one immutable set of density inputs.
 /// Share resulting samplers across workers, with a separate SamplerContext per
@@ -6,8 +7,8 @@ use super::*;
 #[derive(Debug)]
 pub struct DensityCompiler {
     graph: DensityGraph,
-    samplers: HashMap<FunctionId, Arc<dyn DensitySampler>>,
-    prepared: HashMap<FunctionId, FunctionId>,
+    samplers: FxHashMap<FunctionId, Arc<dyn DensitySampler>>,
+    prepared: FxHashMap<FunctionId, FunctionId>,
     next_cache: usize,
     context: Option<seeded::SeededContext>,
 }
@@ -15,8 +16,8 @@ impl DensityCompiler {
     pub fn new(graph: DensityGraph) -> Self {
         Self {
             graph,
-            samplers: HashMap::new(),
-            prepared: HashMap::new(),
+            samplers: FxHashMap::default(),
+            prepared: FxHashMap::default(),
             next_cache: 0,
             context: None,
         }
@@ -26,12 +27,15 @@ impl DensityCompiler {
         compiler.context = Some(seeded::SeededContext::new(seed, use_legacy_random));
         compiler
     }
+    #[inline]
     pub fn graph(&self) -> &DensityGraph {
         &self.graph
     }
+    #[inline]
     pub fn graph_mut(&mut self) -> &mut DensityGraph {
         &mut self.graph
     }
+    #[inline]
     pub fn cache_count(&self) -> usize {
         self.next_cache
     }
@@ -139,6 +143,7 @@ impl DensityCompiler {
         }
         Ok(result)
     }
+    #[inline]
     fn constant(&self, id: FunctionId) -> Option<f32> {
         match self.graph.entries[id.0].definition {
             Definition::Node(GraphNode::Constant(value)) => Some(value),
@@ -219,7 +224,7 @@ impl DensityCompiler {
                 .ok_or(CompileError::MissingSeededContext)?
                 .blended(definition)?,
             GraphNode::Spline(ref spline) => {
-                let mut ids = HashMap::new();
+                let mut ids = FxHashMap::default();
                 let mut coordinates = Vec::new();
                 let compiled = spline.try_map_coordinates(&mut |id| {
                     if let Some(index) = ids.get(&id) {

@@ -17,6 +17,7 @@ pub enum InteractionResult {
     Pass,
 }
 impl InteractionResult {
+    #[inline]
     pub fn consumes_action(self) -> bool {
         !matches!(self, Self::Pass)
     }
@@ -25,6 +26,7 @@ impl InteractionResult {
     ///
     /// In vanilla, InteractionResult.SUCCESS swings (swing source CLIENT),
     /// while CONSUME consumes the action without swinging (swing source SERVER).
+    #[inline]
     pub fn should_swing(self) -> bool {
         matches!(self, Self::Success)
     }
@@ -41,6 +43,7 @@ pub enum UseBranch {
 /// `SelectableSlotContainer.getHitSlot`: the slot of a block with `rows` by
 /// `columns` slots on its front face (the way it `facing`) that the click at
 /// `hit` on `face` of the block at `pos` lands in, if it is the front face.
+#[inline]
 pub fn hit_slot(
     facing: Direction,
     face: Direction,
@@ -111,6 +114,7 @@ pub enum PlayerEffect {
 }
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+    #[inline]
     fn player_effect(&mut self, pos: BlockPos, state: BlockStateId, effect: PlayerEffect) {
         self.emit(LevelEvent::Player { pos, state, effect });
     }
@@ -363,16 +367,26 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     Success
                 }
                 Class::AbstractBed => {
-                    let part = table.text(state, p.part).to_owned();
+                    let part_text = table.text(state, p.part);
+                    let (part_kind, owned_part) = match part_text {
+                        "foot" => (1u8, String::new()),
+                        "head" => (2u8, String::new()),
+                        other => (0u8, other.to_owned()),
+                    };
                     let facing = b.facing(state);
-                    let other_dir = if part == "foot" {
+                    let other_dir = if part_kind == 1 {
                         facing
                     } else {
                         facing.opposite()
                     };
                     let other = self.state(super::update::rel(pos, other_dir));
-                    if b.is_block(other, block) && table.text(other, p.part) != part {
-                        let head = if part == "head" {
+                    let same_part = match part_kind {
+                        1 => table.text(other, p.part) == "foot",
+                        2 => table.text(other, p.part) == "head",
+                        _ => table.text(other, p.part) == owned_part,
+                    };
+                    if b.is_block(other, block) && !same_part {
+                        let head = if part_kind == 2 {
                             pos
                         } else {
                             super::update::rel(pos, facing)
@@ -999,7 +1013,16 @@ impl Behaviours {
         }
         // Every candle item is `[color_]candle` and its candle cake `[color_]candle_cake`.
         let candle = item?.strip_suffix("candle")?;
-        let id = self.table.block_by_name(&format!("{candle}candle_cake"))?;
+        const SUFFIX: &str = "candle_cake";
+        let id = if candle.len() <= 96 - SUFFIX.len() {
+            let mut buf = [0u8; 96];
+            buf[..candle.len()].copy_from_slice(candle.as_bytes());
+            buf[candle.len()..candle.len() + SUFFIX.len()].copy_from_slice(SUFFIX.as_bytes());
+            let name = std::str::from_utf8(&buf[..candle.len() + SUFFIX.len()]).ok()?;
+            self.table.block_by_name(name)?
+        } else {
+            self.table.block_by_name(&format!("{candle}{SUFFIX}"))?
+        };
         Some(self.default_of(id))
     }
 

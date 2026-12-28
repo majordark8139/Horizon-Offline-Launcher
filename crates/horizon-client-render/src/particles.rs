@@ -8,6 +8,7 @@
 use crate::{
     blocks::{BlockFacts, Fluid},
     collisions::SceneCollisions,
+    fast_hash::FxHashMap,
     hud::Rect,
     mesher::Vertex,
     world::World,
@@ -515,11 +516,20 @@ pub struct Particle {
     random: LegacyRandom,
     controller: Option<Box<dyn native::Controller>>,
 }
+/// Exact `x.floor() as i32` across all `f64` values (including NaN and out-of-range
+/// saturating casts) without calling libm `floor` on baseline x86-64.
+#[inline(always)]
+fn fast_floor(x: f64) -> i32 {
+    let i = x as i32;
+    i.saturating_sub(i32::from(f64::from(i) > x))
+}
+
+#[inline]
 fn aabb_at(p: [f64; 3], w: f32, h: f32) -> Aabb {
-    let w = f64::from(w) / 2.0;
+    let hw = f64::from(w) * 0.5;
     Aabb::new(
-        Vec3::new(p[0] - w, p[1], p[2] - w),
-        Vec3::new(p[0] + w, p[1] + f64::from(h), p[2] + w),
+        Vec3::new(p[0] - hw, p[1], p[2] - hw),
+        Vec3::new(p[0] + hw, p[1] + f64::from(h), p[2] + hw),
     )
 }
 /// ClientLevel.addBreakingParticles placement, using local outline boxes.
@@ -992,23 +1002,28 @@ impl Particle {
             );
         }
     }
+    #[inline]
     fn set_pos(&mut self, p: [f64; 3]) {
         self.position = p;
         self.bb = aabb_at(p, self.bb_width, self.bb_height);
     }
+    #[inline]
     fn set_location_from_bb(&mut self) {
         let (min, max) = (self.bb.min_position(), self.bb.max_position());
-        self.position = [(min.x + max.x) / 2.0, min.y, (min.z + max.z) / 2.0];
+        self.position = [(min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5];
     }
+    #[inline]
     fn set_color(&mut self, r: f32, g: f32, b: f32) {
         self.rgba[0] = r;
         self.rgba[1] = g;
         self.rgba[2] = b;
     }
+    #[inline]
     pub fn is_alive(&self) -> bool {
         !self.removed
     }
     /// `Particle.move` with `Entity.collideBoundingBox` against block collision shapes.
+    #[inline]
     fn move_by(&mut self, level: &ParticleLevel, d: [f64; 3]) {
         if self.free_move {
             self.bb = self.bb.move_by(Vec3::new(d[0], d[1], d[2]));
@@ -1040,6 +1055,7 @@ impl Particle {
         }
     }
     /// `Particle.tick`.
+    #[inline]
     fn base_tick(&mut self, level: &ParticleLevel) {
         self.previous = self.position;
         let age = self.age;
@@ -1048,15 +1064,19 @@ impl Particle {
             self.removed = true;
             return;
         }
-        self.velocity[1] -= 0.04 * f64::from(self.gravity);
+        if self.gravity != 0.0 {
+            self.velocity[1] -= 0.04 * f64::from(self.gravity);
+        }
         self.move_by(level, self.velocity);
         if self.speed_up_when_y_blocked && self.position[1] == self.previous[1] {
             self.velocity[0] *= 1.1;
             self.velocity[2] *= 1.1;
         }
-        let f = f64::from(self.friction);
-        for c in &mut self.velocity {
-            *c *= f;
+        if self.friction != 1.0 {
+            let f = f64::from(self.friction);
+            self.velocity[0] *= f;
+            self.velocity[1] *= f;
+            self.velocity[2] *= f;
         }
         if self.on_ground {
             self.velocity[0] *= f64::from(0.7f32);
@@ -1064,13 +1084,16 @@ impl Particle {
         }
     }
     /// `getLightCoords(a)` from the world's smooth sky and block light (0..=240).
+    #[inline]
     fn light_coords(&self, partial: f32, sky: u32, block: u32) -> (u32, u32) {
-        let t = ((self.age as f32 + partial) / self.lifetime as f32).clamp(0.0, 1.0);
         match self.light {
             Light::World => (sky, block),
             Light::FullBright => (240, 240),
             Light::Block15 => (sky, 240),
-            Light::AgeEmission => (sky, (block + (t * 240.0) as u32).min(240)),
+            Light::AgeEmission => {
+                let t = ((self.age as f32 + partial) / self.lifetime as f32).clamp(0.0, 1.0);
+                (sky, (block + (t * 240.0) as u32).min(240))
+            }
             Light::AgeEmission4 => {
                 let b = self.age as f32 / self.lifetime as f32;
                 let b = (b * b) * (b * b);
@@ -1083,21 +1106,33 @@ impl Particle {
             ),
         }
     }
+    #[inline]
     fn quad_size(&self, a: f32) -> f32 {
-        let t = (self.age as f32 + a) / self.lifetime as f32;
         match self.size_curve {
             Size::Fixed => self.size,
-            Size::GrowIn => self.size * (t * 32.0).clamp(0.0, 1.0),
-            Size::Flame => self.size * (1.0 - t * t * 0.5),
-            Size::Lava => self.size * (1.0 - t * t),
+            Size::GrowIn => {
+                let t = (self.age as f32 + a) / self.lifetime as f32;
+                self.size * (t * 32.0).clamp(0.0, 1.0)
+            }
+            Size::Flame => {
+                let t = (self.age as f32 + a) / self.lifetime as f32;
+                self.size * (1.0 - t * t * 0.5)
+            }
+            Size::Lava => {
+                let t = (self.age as f32 + a) / self.lifetime as f32;
+                self.size * (1.0 - t * t)
+            }
             Size::Portal => {
-                let s = 1.0 - t;
+                let s = 1.0 - (self.age as f32 + a) / self.lifetime as f32;
                 self.size * (1.0 - s * s)
             }
             Size::ReversePortal => {
                 self.size * (1.0 - (self.age as f32 + a) / (self.lifetime as f32 * 1.5))
             }
-            Size::Shriek => self.size * (t * 0.75).clamp(0.0, 1.0),
+            Size::Shriek => {
+                let t = (self.age as f32 + a) / self.lifetime as f32;
+                self.size * (t * 0.75).clamp(0.0, 1.0)
+            }
             Size::Flash => {
                 7.1 * trig::sin(f64::from(
                     (self.age as f32 + a - 1.0) * 0.25 * std::f64::consts::PI as f32,
@@ -1106,6 +1141,7 @@ impl Particle {
         }
     }
     /// `FireflyParticle.getLifetimeProgress`.
+    #[inline]
     fn lifetime_progress(&self, age: f32) -> f32 {
         (age / self.lifetime as f32).clamp(0.0, 1.0)
     }
@@ -1178,6 +1214,7 @@ pub struct ParticleLevel<'a> {
     pub player: Option<([f64; 3], f64)>,
 }
 impl ParticleLevel<'_> {
+    #[inline]
     fn collide(&self, bb: Aabb, d: [f64; 3]) -> [f64; 3] {
         let mut scene = SceneCollisions {
             world: self.world,
@@ -1196,14 +1233,12 @@ impl ParticleLevel<'_> {
             Err(_) => d,
         }
     }
+    #[inline(always)]
     pub(crate) fn block_at(p: [f64; 3]) -> [i32; 3] {
-        [
-            p[0].floor() as i32,
-            p[1].floor() as i32,
-            p[2].floor() as i32,
-        ]
+        [fast_floor(p[0]), fast_floor(p[1]), fast_floor(p[2])]
     }
     /// The fluid at a block and `FluidState.getHeight`.
+    #[inline]
     fn fluid(&self, b: [i32; 3]) -> (Fluid, f64) {
         let s = self.facts.get(self.world.block(b[0], b[1], b[2]));
         if s.fluid == Fluid::None {
@@ -1218,11 +1253,13 @@ impl ParticleLevel<'_> {
         (s.fluid, height)
     }
     /// The fluid at a block and whether it is a source (`FluidState.isSource`).
+    #[inline]
     pub(crate) fn fluid_source(&self, b: [i32; 3]) -> (Fluid, bool) {
         let s = self.facts.get(self.world.block(b[0], b[1], b[2]));
         (s.fluid, s.fluid_level == 8 && !s.fluid_falling)
     }
     /// `getCollisionShape(...).max(Y, x, z)` for cached shapes.
+    #[inline]
     fn collision_top(&self, b: [i32; 3], fx: f64, fz: f64) -> f64 {
         let state = self.world.block(b[0], b[1], b[2]);
         match self.collision.cached_shapes().cached_shape(state) {
@@ -1243,6 +1280,8 @@ impl ParticleLevel<'_> {
 pub struct ParticleEngine {
     particles: Vec<Particle>,
     pending: Vec<Particle>,
+    /// Live + queued `ParticleType::SporeBlossomAir` count for O(1) limit checks.
+    spore_blossom_count: usize,
     /// `ParticleEngine.random`, handed to every `ParticleProvider`.
     random: LegacyRandom,
     /// `ClientLevel.random` as particle constructors use it (`level.getRandom()`).
@@ -1264,10 +1303,10 @@ pub struct ParticleEngine {
     rects: Vec<Option<Rect>>,
     /// Each named sprite, and whether `SingleQuadParticle.Layer.bySprite` puts
     /// it on the translucent layer (a texel with 0 < alpha < 255).
-    atlas: HashMap<String, (Rect, bool)>,
-    sets: HashMap<ParticleType, u32>,
+    atlas: FxHashMap<String, (Rect, bool)>,
+    sets: FxHashMap<ParticleType, u32>,
     /// A native mod's sprite sets, by namespaced particle name.
-    mod_sets: HashMap<String, (u32, Option<ModBehaviour>)>,
+    mod_sets: FxHashMap<String, (u32, Option<ModBehaviour>)>,
     set_sprites: Vec<Vec<u32>>,
     /// `TrackingEmitter`s: particle type, entity feet position, width, height, ticks left.
     emitters: Vec<(ParticleOptions, [f64; 3], f64, f64, u32)>,
@@ -1313,6 +1352,7 @@ impl Default for ParticleLightCache {
 }
 
 impl ParticleLightCache {
+    #[inline]
     fn get(&mut self, block: [i32; 3], light_at: &dyn Fn([i32; 3]) -> u8) -> u8 {
         let hash = (block[0] as u32).wrapping_mul(73_856_093)
             ^ (block[1] as u32).wrapping_mul(19_349_663)
@@ -1358,6 +1398,7 @@ impl Default for ParticleSectionFrustumCache {
 }
 
 impl ParticleSectionFrustumCache {
+    #[inline]
     fn result(
         &mut self,
         world: [f64; 3],
@@ -1385,23 +1426,24 @@ impl ParticleSectionFrustumCache {
         }
 
         let pad = f64::from(radius_quarters) * 0.25;
-        let camera = camera.to_array();
-        let min = array::from_fn(|axis| f64::from(section[axis]) * 16.0 - pad - camera[axis]);
-        let max = array::from_fn(|axis| min[axis] + 16.0 + 2.0 * pad);
-        let result = if min.into_iter().chain(max).any(|v| !v.is_finite()) {
+        let min_x = f64::from(section[0]) * 16.0 - pad - camera.x;
+        let min_y = f64::from(section[1]) * 16.0 - pad - camera.y;
+        let min_z = f64::from(section[2]) * 16.0 - pad - camera.z;
+        let span = 16.0 + 2.0 * pad;
+        let max_x = min_x + span;
+        let max_y = min_y + span;
+        let max_z = min_z + span;
+        let min = FVec3::new(min_x as f32, min_y as f32, min_z as f32);
+        let max = FVec3::new(max_x as f32, max_y as f32, max_z as f32);
+        let result = if !min.is_finite() || !max.is_finite() {
             SectionFrustumResult::Intersects
+        } else if !frustum.intersects(min, max) {
+            // Test intersection first so sections outside the frustum skip `contains`.
+            SectionFrustumResult::Outside
+        } else if frustum.contains(min, max) {
+            SectionFrustumResult::Inside
         } else {
-            let min = FVec3::from_array(min.map(|v| v as f32));
-            let max = FVec3::from_array(max.map(|v| v as f32));
-            if !min.is_finite() || !max.is_finite() {
-                SectionFrustumResult::Intersects
-            } else if frustum.contains(min, max) {
-                SectionFrustumResult::Inside
-            } else if frustum.intersects(min, max) {
-                SectionFrustumResult::Intersects
-            } else {
-                SectionFrustumResult::Outside
-            }
+            SectionFrustumResult::Intersects
         };
         self.entries[slot] = Some(CachedSectionFrustum {
             section,
@@ -1412,18 +1454,18 @@ impl ParticleSectionFrustumCache {
     }
 }
 
+#[inline]
 fn world_section(position: [f64; 3]) -> Option<[i32; 3]> {
-    let mut block = [0; 3];
-    for axis in 0..3 {
-        let value = position[axis].floor();
-        if !value.is_finite() || value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
-            return None;
-        }
-        block[axis] = value as i32;
+    const LO: f64 = i32::MIN as f64;
+    const HI_EXCL: f64 = 2_147_483_648.0;
+    let [x, y, z] = position;
+    if !(x >= LO && x < HI_EXCL && y >= LO && y < HI_EXCL && z >= LO && z < HI_EXCL) {
+        return None;
     }
-    Some([block[0] >> 4, block[1] >> 4, block[2] >> 4])
+    Some([fast_floor(x) >> 4, fast_floor(y) >> 4, fast_floor(z) >> 4])
 }
 
+#[inline]
 fn below_half_pixel(radius: f64, distance_squared: f64, pixel_focal_length: f32) -> bool {
     let projected_limit = 4.0 * radius * f64::from(pixel_focal_length);
     radius.is_finite()
@@ -1448,6 +1490,7 @@ impl ParticleEngine {
         let mut engine = Self {
             particles: Vec::new(),
             pending: Vec::new(),
+            spore_blossom_count: 0,
             random: LegacyRandom::new(0x7061_7274),
             level_random: LegacyRandom::new(0x6c65_7665),
             spell_random: LegacyRandom::new(0x7370_656c),
@@ -1457,9 +1500,9 @@ impl ParticleEngine {
             created_requests: None,
             names: Vec::new(),
             rects: Vec::new(),
-            atlas: HashMap::new(),
-            sets: HashMap::new(),
-            mod_sets: HashMap::new(),
+            atlas: FxHashMap::default(),
+            sets: FxHashMap::default(),
+            mod_sets: FxHashMap::default(),
             set_sprites: Vec::new(),
             emitters: Vec::new(),
             starters: Vec::new(),
@@ -1486,6 +1529,12 @@ impl ParticleEngine {
         // generation. Discard them rather than selecting another set after reload.
         self.particles.retain(|p| p.controller.is_none());
         self.pending.retain(|p| p.controller.is_none());
+        self.spore_blossom_count = self
+            .particles
+            .iter()
+            .chain(self.pending.iter())
+            .filter(|q| q.ty == ParticleType::SporeBlossomAir)
+            .count();
         self.atlas = atlas
             .iter()
             .map(|(name, &rect)| (name.clone(), (rect, translucent.contains(name))))
@@ -1617,6 +1666,7 @@ impl ParticleEngine {
         self.emitters.clear();
         self.particles.clear();
         self.pending.clear();
+        self.spore_blossom_count = 0;
     }
     /// `VibrationSignalParticle`'s body: the signal leaves `from` aimed at the
     /// listener at `to` and lands there in `ticks`.
@@ -1647,7 +1697,11 @@ impl ParticleEngine {
         self.pending.push(q);
     }
     /// `ParticleEngine.add` (via `particlesToAdd`, applied on the next tick).
+    #[inline]
     pub fn push(&mut self, particle: Particle) {
+        if particle.ty == ParticleType::SporeBlossomAir {
+            self.spore_blossom_count += 1;
+        }
         self.pending.push(particle);
     }
     /// Create a named billboard with custom compiled behavior and no vanilla
@@ -1941,19 +1995,11 @@ impl ParticleEngine {
         if let Some(particle) = self.make(options, p, v, seed) {
             *self.made.entry(options.ty.name()).or_default() += 1;
             // The provider has drawn, so rejecting here keeps vanilla's RNG order.
-            // shortcut: counts live plus queued particles by scanning instead of
-            // vanilla's counted map; use a counter if spore spawning shows in profiles.
-            if particle.ty == ParticleType::SporeBlossomAir
-                && self.particles.len() + self.pending.len() >= SPORE_BLOSSOM_LIMIT
-                && self
-                    .particles
-                    .iter()
-                    .chain(self.pending.iter())
-                    .filter(|q| q.ty == ParticleType::SporeBlossomAir)
-                    .count()
-                    >= SPORE_BLOSSOM_LIMIT
-            {
-                return;
+            if particle.ty == ParticleType::SporeBlossomAir {
+                if self.spore_blossom_count >= SPORE_BLOSSOM_LIMIT {
+                    return;
+                }
+                self.spore_blossom_count += 1;
             }
             self.pending.push(particle);
         }
@@ -2051,6 +2097,7 @@ impl ParticleEngine {
         })
     }
     /// `SingleQuadParticle.setSpriteFromAge`.
+    #[inline]
     fn sprite_from_age(&self, p: &mut Particle) {
         if p.removed {
             return;
@@ -2060,14 +2107,20 @@ impl ParticleEngine {
             let Some(sprites) = self.set_sprites.get(set as usize) else {
                 return;
             };
-            let lifetime = p.lifetime.max(1);
-            let index = if p.frame_ticks > 0 {
-                (p.age.max(0) as i64 / i64::from(p.frame_ticks)) % sprites.len() as i64
+            let len = sprites.len();
+            if len == 0 {
+                return;
+            }
+            let index = if len == 1 {
+                0
+            } else if p.frame_ticks > 0 {
+                ((p.age.max(0) as u64 / u64::from(p.frame_ticks)) % len as u64) as usize
             } else {
-                (p.age.max(0) as i64 * (sprites.len() as i64 - 1) / i64::from(lifetime))
-                    .clamp(0, sprites.len() as i64 - 1)
+                let lifetime = p.lifetime.max(1) as i64;
+                ((p.age.max(0) as i64 * (len as i64 - 1)) / lifetime).clamp(0, len as i64 - 1)
+                    as usize
             };
-            p.sprite = Sprite::Index(sprites[index as usize]);
+            p.sprite = Sprite::Index(sprites[index]);
         }
     }
     #[allow(clippy::too_many_lines)]
@@ -3701,39 +3754,76 @@ impl ParticleEngine {
         }
     }
     pub fn tick(&mut self, level: &ParticleLevel) {
-        self.tick_starters();
-        self.tick_explosions(level);
-        for (options, feet, width, height, life) in std::mem::take(&mut self.emitters) {
-            self.emit(&options, feet, width, height);
-            if life > 1 {
-                self.emitters.push((options, feet, width, height, life - 1));
-            }
+        if !self.starters.is_empty() {
+            self.tick_starters();
         }
-        let mut particles = std::mem::take(&mut self.particles);
-        for p in &mut particles {
-            self.tick_particle(p, level);
+        if !self.tracked_explosions.is_empty() {
+            self.tick_explosions(level);
         }
-        particles.retain(|p| !p.removed);
-        self.particles = particles;
-        let pending = std::mem::take(&mut self.pending);
-        for mut p in pending {
-            if p.pre_tick {
-                p.pre_tick = false;
-                self.tick_particle(&mut p, level);
-                p.after_constructor_tick();
-            }
-            // ParticleGroup.add: the last quarter fills with decreasing probability.
-            let size = self.particles.len();
-            if size >= MAX_PARTICLES {
-                continue;
-            }
-            if size >= 12288 {
-                let free = (MAX_PARTICLES - size) as f32 / 4096.0;
-                if self.random.next_float() >= free * free {
-                    continue;
+        if !self.emitters.is_empty() {
+            let mut emitters = std::mem::take(&mut self.emitters);
+            for (options, feet, width, height, life) in emitters.drain(..) {
+                self.emit(&options, feet, width, height);
+                if life > 1 {
+                    self.emitters.push((options, feet, width, height, life - 1));
                 }
             }
-            self.particles.push(p);
+            if self.emitters.is_empty() {
+                self.emitters = emitters;
+            }
+        }
+        if !self.particles.is_empty() {
+            let mut particles = std::mem::take(&mut self.particles);
+            for p in &mut particles {
+                self.tick_particle(p, level);
+            }
+            let mut removed_spores = 0usize;
+            particles.retain(|p| {
+                if p.removed {
+                    if p.ty == ParticleType::SporeBlossomAir {
+                        removed_spores += 1;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            self.spore_blossom_count = self.spore_blossom_count.saturating_sub(removed_spores);
+            self.particles = particles;
+        }
+        if !self.pending.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending);
+            for mut p in pending.drain(..) {
+                if p.pre_tick {
+                    p.pre_tick = false;
+                    self.tick_particle(&mut p, level);
+                    p.after_constructor_tick();
+                }
+                // ParticleGroup.add: the last quarter fills with decreasing probability.
+                let size = self.particles.len();
+                if size >= MAX_PARTICLES {
+                    if p.ty == ParticleType::SporeBlossomAir {
+                        self.spore_blossom_count = self.spore_blossom_count.saturating_sub(1);
+                    }
+                    continue;
+                }
+                if size >= 12288 {
+                    let free = (MAX_PARTICLES - size) as f32 * (1.0 / 4096.0);
+                    if self.random.next_float() >= free * free {
+                        if p.ty == ParticleType::SporeBlossomAir {
+                            self.spore_blossom_count = self.spore_blossom_count.saturating_sub(1);
+                        }
+                        continue;
+                    }
+                }
+                self.particles.push(p);
+            }
+            if self.pending.is_empty() {
+                if pending.capacity() > 1024 {
+                    pending.shrink_to(1024);
+                }
+                self.pending = pending;
+            }
         }
     }
     /// `ClientExplosionTracker.tick`: throws up to 512 debris particles across all
@@ -4589,6 +4679,9 @@ impl ParticleEngine {
         entries: &[horizon_shader_api::manifest::ParticleLight],
         partial: f32,
     ) -> Vec<([f64; 3], u32, f32, f32)> {
+        if entries.is_empty() || self.particles.is_empty() {
+            return Vec::new();
+        }
         let shining: Vec<(ParticleType, u32, f32)> = entries
             .iter()
             .flat_map(|e| {
@@ -4601,7 +4694,7 @@ impl ParticleEngine {
                     };
                     Some((
                         ParticleType::from_name(&name)?,
-                        r << 16 | g << 8 | b,
+                        (r << 16) | (g << 8) | b,
                         e.reach,
                     ))
                 })
@@ -4616,7 +4709,11 @@ impl ParticleEngine {
             .filter(|p| p.rgba[3] > 0.0)
             .filter_map(|p| {
                 let (_, rgb, reach) = shining.iter().find(|(ty, ..)| *ty == p.ty)?;
-                let at = array::from_fn(|i| p.previous[i] + (p.position[i] - p.previous[i]) * f);
+                let at = [
+                    p.previous[0] + (p.position[0] - p.previous[0]) * f,
+                    p.previous[1] + (p.position[1] - p.previous[1]) * f,
+                    p.previous[2] + (p.position[2] - p.previous[2]) * f,
+                ];
                 Some((at, *rgb, *reach, p.rgba[3].clamp(0.0, 1.0)))
             })
             .collect()
@@ -4689,12 +4786,23 @@ impl ParticleEngine {
         light_at: &dyn Fn([i32; 3]) -> u8,
         out: &mut Vec<Vertex>,
     ) {
+        if self.particles.is_empty() {
+            return;
+        }
         // Camera.setRotation: rotationYXZ(PI - yRot, -xRot, 0).
+        // Precompute the camera plane basis once per frame instead of
+        // multiplying 4 corners by a quaternion for every particle.
         let base = Quat::from_rotation_y(std::f32::consts::PI - yaw.to_radians())
             * Quat::from_rotation_x(-pitch.to_radians());
+        let base_right = base * FVec3::X;
+        let base_up = base * FVec3::Y;
+        let a = f64::from(partial);
         let mut light_cache = ParticleLightCache::default();
         let mut section_cache =
             (CULL && frustum.is_some()).then(ParticleSectionFrustumCache::default);
+        if !CULL {
+            out.reserve(self.particles.len() * 4);
+        }
         for p in &self.particles {
             if p.no_render {
                 continue;
@@ -4706,17 +4814,28 @@ impl ParticleEngine {
             {
                 continue;
             }
-            if CULL && matches!(p.behaviour, Behaviour::Shriek { delay } if delay > 0) {
+            if matches!(p.behaviour, Behaviour::Shriek { delay } if delay > 0) {
                 continue;
             }
-            let culled_geometry = if CULL {
-                let a = f64::from(partial);
-                let world = array::from_fn(|i| p.previous[i] + (p.position[i] - p.previous[i]) * a);
-                let center = (DVec3::from_array(world) - camera).as_vec3();
-                let size = p.quad_size(partial);
+            let world = [
+                p.previous[0] + (p.position[0] - p.previous[0]) * a,
+                p.previous[1] + (p.position[1] - p.previous[1]) * a,
+                p.previous[2] + (p.position[2] - p.previous[2]) * a,
+            ];
+            let center = FVec3::new(
+                (world[0] - camera.x) as f32,
+                (world[1] - camera.y) as f32,
+                (world[2] - camera.z) as f32,
+            );
+            let size = p.quad_size(partial);
+            if CULL {
                 // Every generated quad vertex is sqrt(2) * size from its center,
                 // including the rotated two-quad particle types.
                 let radius = f64::from(size.abs()) * std::f64::consts::SQRT_2 + 0.05;
+                let distance_squared = f64::from(center.length_squared());
+                if below_half_pixel(radius, distance_squared, pixel_focal_length) {
+                    continue;
+                }
                 if let (Some(frustum), Some(section_cache)) = (frustum, section_cache.as_mut()) {
                     match section_cache.result(world, camera, radius, frustum) {
                         SectionFrustumResult::Outside => continue,
@@ -4728,17 +4847,13 @@ impl ParticleEngine {
                         SectionFrustumResult::Inside | SectionFrustumResult::Intersects => {}
                     }
                 }
-                let distance_squared = f64::from(center.length_squared());
-                if below_half_pixel(radius, distance_squared, pixel_focal_length) {
+                if occluded(
+                    [world[0] - radius, world[1] - radius, world[2] - radius],
+                    [world[0] + radius, world[1] + radius, world[2] + radius],
+                ) {
                     continue;
                 }
-                if occluded(world.map(|v| v - radius), world.map(|v| v + radius)) {
-                    continue;
-                }
-                Some((center, size))
-            } else {
-                None
-            };
+            }
             // `SubmitNodeCollection.submitQuadParticleGroup`: the translucent
             // layer draws after translucent terrain, so a crumb of stained
             // glass cannot hide the glass behind it (`getLayer`).
@@ -4755,120 +4870,165 @@ impl ParticleEngine {
                 },
             };
             let Some(r) = rect else { continue };
-            let (center, size) = culled_geometry.unwrap_or_else(|| {
-                let a = f64::from(partial);
-                let pos = DVec3::new(
-                    p.previous[0] + (p.position[0] - p.previous[0]) * a,
-                    p.previous[1] + (p.position[1] - p.previous[1]) * a,
-                    p.previous[2] + (p.position[2] - p.previous[2]) * a,
-                ) - camera;
-                (pos.as_vec3(), p.quad_size(partial))
-            });
-            let rotation = if p.roll != 0.0 {
-                base * Quat::from_rotation_z(p.o_roll + (p.roll - p.o_roll) * partial)
-            } else {
-                base
-            };
             let mut alpha = p.rgba[3];
             // OverlayParticle.extract: the flash fades as it pulses.
             if p.ty == ParticleType::Flash {
-                alpha = 0.6 - (p.age as f32 + partial - 1.0) * 0.25 * 0.5;
+                alpha = 0.6 - (p.age as f32 + partial - 1.0) * 0.125;
             }
-            if let Behaviour::FlyTowards { alpha: la, .. } = p.behaviour {
-                alpha = lifetime_alpha(la, p.age, p.lifetime, partial);
-            }
-            let mut rotations = [Some(rotation), None];
             let mut rgb = [p.rgba[0], p.rgba[1], p.rgba[2]];
-            match p.behaviour {
-                // ShriekParticle.extract: two tilted quads, fading out.
-                Behaviour::Shriek { delay } => {
-                    if !CULL && delay > 0 {
-                        continue;
+            let (first_basis, second_basis): ((FVec3, FVec3), Option<(FVec3, FVec3)>) =
+                match p.behaviour {
+                    Behaviour::FlyTowards { alpha: la, .. } => {
+                        alpha = lifetime_alpha(la, p.age, p.lifetime, partial);
+                        if p.roll != 0.0 {
+                            let (s, c) = (p.o_roll + (p.roll - p.o_roll) * partial).sin_cos();
+                            (
+                                (base_right * c + base_up * s, base_up * c - base_right * s),
+                                None,
+                            )
+                        } else {
+                            ((base_right, base_up), None)
+                        }
                     }
-                    alpha = 1.0 - ((p.age as f32 + partial) / p.lifetime as f32).clamp(0.0, 1.0);
-                    rotations = [
-                        Some(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_3)),
-                        Some(Quat::from_euler(
+                    // ShriekParticle.extract: two tilted quads, fading out.
+                    Behaviour::Shriek { .. } => {
+                        alpha =
+                            1.0 - ((p.age as f32 + partial) / p.lifetime as f32).clamp(0.0, 1.0);
+                        let q0 = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_3);
+                        let q1 = Quat::from_euler(
                             glam::EulerRot::YXZ,
                             -std::f32::consts::PI,
                             std::f32::consts::FRAC_PI_3,
                             0.0,
-                        )),
-                    ];
-                }
-                // VibrationSignalParticle.extract: two quads along the flight.
-                Behaviour::Vibration {
-                    rot,
-                    rot_o,
-                    pitch,
-                    pitch_o,
-                    ..
-                } => {
-                    let sway =
-                        ((p.age as f32 + partial - std::f32::consts::TAU) * 0.05).sin() * 2.0;
-                    let lerped_rot = rot_o + (rot - rot_o) * partial;
-                    let lerped_pitch =
-                        pitch_o + (pitch - pitch_o) * partial + std::f32::consts::FRAC_PI_2;
-                    rotations = [
-                        Some(
-                            Quat::from_rotation_y(lerped_rot)
-                                * Quat::from_rotation_x(-lerped_pitch)
-                                * Quat::from_rotation_y(sway),
-                        ),
-                        Some(
-                            Quat::from_rotation_y(-std::f32::consts::PI + lerped_rot)
-                                * Quat::from_rotation_x(lerped_pitch)
-                                * Quat::from_rotation_y(sway),
-                        ),
-                    ];
-                }
-                // DustColorTransitionParticle.lerpColors.
-                Behaviour::Transition { from, to } => {
-                    let t = (p.age as f32 + partial) / (p.lifetime as f32 + 1.0);
-                    rgb = array::from_fn(|i| from[i] + (to[i] - from[i]) * t);
-                }
-                _ => {}
-            }
-            let block = ParticleLevel::block_at(p.position);
-            let packed = light_cache.get(block, light_at);
-            let (sky_light, block_light) = p.light_coords(
-                partial,
-                u32::from(packed >> 4) * 16,
-                u32::from(packed & 15) * 16,
-            );
-            let light = sky_light | block_light << 8;
-            let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
-            let color = c(alpha) << 24 | c(rgb[2]) << 16 | c(rgb[1]) << 8 | c(rgb[0]);
-            let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
-            let (u0, v0, u1, v1) = (
-                r.u0 + du * p.uv[0],
-                r.v0 + dv * p.uv[1],
-                r.u0 + du * p.uv[2],
-                r.v0 + dv * p.uv[3],
-            );
-            for rotation in rotations.into_iter().flatten() {
-                for (n, uv) in [
-                    ((1.0, -1.0), [u1, v1]),
-                    ((1.0, 1.0), [u1, v0]),
-                    ((-1.0, 1.0), [u0, v0]),
-                    ((-1.0, -1.0), [u0, v1]),
-                ] {
-                    let v = center + rotation * FVec3::new(n.0, n.1, 0.0) * size;
-                    out.push(Vertex {
-                        normal: [0; 4],
-                        pos: v.to_array(),
-                        uv,
-                        layer: if layer {
-                            crate::gfx::TRANSLUCENT_PARTICLE_OVERLAY
+                        );
+                        ((q0 * FVec3::X, q0 * FVec3::Y), Some((q1 * FVec3::X, q1 * FVec3::Y)))
+                    }
+                    // VibrationSignalParticle.extract: two quads along the flight.
+                    Behaviour::Vibration {
+                        rot,
+                        rot_o,
+                        pitch,
+                        pitch_o,
+                        ..
+                    } => {
+                        let sway =
+                            ((p.age as f32 + partial - std::f32::consts::TAU) * 0.05).sin() * 2.0;
+                        let lerped_rot = rot_o + (rot - rot_o) * partial;
+                        let lerped_pitch =
+                            pitch_o + (pitch - pitch_o) * partial + std::f32::consts::FRAC_PI_2;
+                        let q0 = Quat::from_rotation_y(lerped_rot)
+                            * Quat::from_rotation_x(-lerped_pitch)
+                            * Quat::from_rotation_y(sway);
+                        let q1 = Quat::from_rotation_y(-std::f32::consts::PI + lerped_rot)
+                            * Quat::from_rotation_x(lerped_pitch)
+                            * Quat::from_rotation_y(sway);
+                        ((q0 * FVec3::X, q0 * FVec3::Y), Some((q1 * FVec3::X, q1 * FVec3::Y)))
+                    }
+                    // DustColorTransitionParticle.lerpColors.
+                    Behaviour::Transition { from, to } => {
+                        let t = (p.age as f32 + partial) / (p.lifetime as f32 + 1.0);
+                        rgb = [
+                            from[0] + (to[0] - from[0]) * t,
+                            from[1] + (to[1] - from[1]) * t,
+                            from[2] + (to[2] - from[2]) * t,
+                        ];
+                        if p.roll != 0.0 {
+                            let (s, c) = (p.o_roll + (p.roll - p.o_roll) * partial).sin_cos();
+                            (
+                                (base_right * c + base_up * s, base_up * c - base_right * s),
+                                None,
+                            )
                         } else {
-                            0
-                        } | u32::from(hdr_tier(p.ty)) << 16,
-                        color,
-                        light,
-
-                        glint_uv: [0.0, 0.0],
-                    });
+                            ((base_right, base_up), None)
+                        }
+                    }
+                    _ => {
+                        if p.roll != 0.0 {
+                            let (s, c) = (p.o_roll + (p.roll - p.o_roll) * partial).sin_cos();
+                            (
+                                (base_right * c + base_up * s, base_up * c - base_right * s),
+                                None,
+                            )
+                        } else {
+                            ((base_right, base_up), None)
+                        }
+                    }
+                };
+            let (sky_light, block_light) = match p.light {
+                Light::FullBright => (240, 240),
+                Light::Firefly => p.light_coords(partial, 0, 0),
+                _ => {
+                    let packed = light_cache.get(ParticleLevel::block_at(p.position), light_at);
+                    p.light_coords(
+                        partial,
+                        u32::from(packed >> 4) * 16,
+                        u32::from(packed & 15) * 16,
+                    )
                 }
+            };
+            let light = sky_light | (block_light << 8);
+            let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
+            let color = (c(alpha) << 24) | (c(rgb[2]) << 16) | (c(rgb[1]) << 8) | c(rgb[0]);
+            let (u0, v0, u1, v1) = if p.uv == [0.0, 0.0, 1.0, 1.0] {
+                (r.u0, r.v0, r.u1, r.v1)
+            } else {
+                let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+                (
+                    r.u0 + du * p.uv[0],
+                    r.v0 + dv * p.uv[1],
+                    r.u0 + du * p.uv[2],
+                    r.v0 + dv * p.uv[3],
+                )
+            };
+            let layer_bits = if layer {
+                crate::gfx::TRANSLUCENT_PARTICLE_OVERLAY
+            } else {
+                0
+            } | (u32::from(hdr_tier(p.ty)) << 16);
+            let emit_quad = |out: &mut Vec<Vertex>, (right, up): (FVec3, FVec3)| {
+                let rx = right * size;
+                let uy = up * size;
+                let v0 = Vertex {
+                    normal: [0; 4],
+                    pos: (center + rx - uy).to_array(),
+                    uv: [u1, v1],
+                    layer: layer_bits,
+                    color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                };
+                let v1 = Vertex {
+                    normal: [0; 4],
+                    pos: (center + rx + uy).to_array(),
+                    uv: [u1, v0],
+                    layer: layer_bits,
+                    color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                };
+                let v2 = Vertex {
+                    normal: [0; 4],
+                    pos: (center - rx + uy).to_array(),
+                    uv: [u0, v0],
+                    layer: layer_bits,
+                    color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                };
+                let v3 = Vertex {
+                    normal: [0; 4],
+                    pos: (center - rx - uy).to_array(),
+                    uv: [u0, v1],
+                    layer: layer_bits,
+                    color,
+                    light,
+                    glint_uv: [0.0, 0.0],
+                };
+                out.extend_from_slice(&[v0, v1, v2, v3]);
+            };
+            emit_quad(out, first_basis);
+            if let Some(second) = second_basis {
+                emit_quad(out, second);
             }
         }
     }

@@ -64,25 +64,28 @@ impl ModList {
             .unwrap_or_default()
     }
     pub fn parse(text: &str) -> Self {
-        let ids = |value: &str| -> BTreeSet<String> {
-            text.lines()
-                .filter_map(|l| l.split_once(':'))
-                .filter(|(_, v)| v.trim() == value)
-                .filter_map(|(k, _)| k.trim().strip_prefix("mod."))
-                .map(str::to_owned)
-                .collect()
-        };
-        let (enabled, disabled) = (ids("true"), ids("false"));
+        let mut enabled = BTreeSet::new();
+        let mut disabled = BTreeSet::new();
         let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for (k, v) in text.lines().filter_map(|l| l.split_once(':')) {
-            // Mod ids have no dots; a key's name may.
-            if let Some((id, name)) = k
-                .trim()
-                .strip_prefix("key.")
-                .and_then(|r| r.split_once('.'))
+            let k = k.trim();
+            let v = v.trim();
+            if let Some(id) = k.strip_prefix("mod.") {
+                match v {
+                    "true" => {
+                        enabled.insert(id.to_owned());
+                    }
+                    "false" => {
+                        disabled.insert(id.to_owned());
+                    }
+                    _ => {}
+                }
+            } else if let Some((id, name)) =
+                k.strip_prefix("key.").and_then(|r| r.split_once('.'))
             {
+                // Mod ids have no dots; a key's name may.
                 let entry = keys.entry(id.to_owned()).or_default();
-                entry.insert(name.to_owned(), v.trim().to_owned());
+                entry.insert(name.to_owned(), v.to_owned());
             }
         }
         Self {
@@ -93,13 +96,20 @@ impl ModList {
         }
     }
     pub fn serialize(&self) -> String {
-        let on = self.enabled.iter().map(|id| format!("mod.{id}:true\n"));
-        let off = self.disabled.iter().map(|id| format!("mod.{id}:false\n"));
-        let keys = self.keys.iter().flat_map(|(id, keys)| {
-            keys.iter()
-                .map(move |(name, key)| format!("key.{id}.{name}:{key}\n"))
-        });
-        on.chain(off).chain(keys).collect()
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for id in &self.enabled {
+            let _ = writeln!(out, "mod.{id}:true");
+        }
+        for id in &self.disabled {
+            let _ = writeln!(out, "mod.{id}:false");
+        }
+        for (id, keys) in &self.keys {
+            for (name, key) in keys {
+                let _ = writeln!(out, "key.{id}.{name}:{key}");
+            }
+        }
+        out
     }
     /// Mod `id`'s chosen keys, for `Mods::set_bindings`.
     pub fn keys_of(&self, id: &str) -> Vec<(&str, &str)> {
@@ -118,6 +128,7 @@ impl ModList {
         }
         let _ = fs::write(path, self.serialize());
     }
+    #[inline]
     pub fn is_on(&self, i: usize) -> bool {
         self.installed.get(i).is_some_and(|m| {
             m.dev

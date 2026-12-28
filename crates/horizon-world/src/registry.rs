@@ -6,8 +6,9 @@ pub(crate) mod snapshot;
 use crate::{DATA_VERSION, chunk::BlockState, compression::invalid, nbt::Tag};
 pub use json::BlockStateJsonCodec;
 pub(crate) use json::java_integer;
+use horizon_core::fast_hash::FxHashMap;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
     io,
 };
@@ -20,13 +21,14 @@ pub struct BlockRegistry {
     /// Ids by a hash of their state, checked against `states`: 12 bytes per
     /// state instead of a second copy of every name and property map (about
     /// 125 MB for a registry of 190,000 states).
-    ids: HashMap<u64, u32>,
+    ids: FxHashMap<u64, u32>,
     /// States whose hash an earlier state already took (none in vanilla).
     collided: BTreeMap<BlockState, BlockStateId>,
     defaults: BTreeMap<String, BlockStateId>,
 }
 /// The hash [`BlockRegistry`] indexes states by (fixed keys: the same in
 /// every process).
+#[inline]
 fn state_key(state: &BlockState) -> u64 {
     let mut hasher = DefaultHasher::new();
     state.name.hash(&mut hasher);
@@ -107,7 +109,7 @@ impl BlockRegistry {
         }
         let mut result = Self {
             states: Vec::with_capacity(states.len()),
-            ids: HashMap::with_capacity(states.len()),
+            ids: FxHashMap::with_capacity_and_hasher(states.len(), Default::default()),
             collided: BTreeMap::new(),
             defaults: BTreeMap::new(),
         };
@@ -152,21 +154,26 @@ impl BlockRegistry {
         }
         Ok(result)
     }
+    #[inline]
     pub fn len(&self) -> usize {
         self.states.len()
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.states.is_empty()
     }
+    #[inline]
     pub fn state(&self, id: BlockStateId) -> Option<&BlockState> {
         self.states.get(id.0 as usize)
     }
+    #[inline]
     pub fn id(&self, state: &BlockState) -> Option<BlockStateId> {
         match self.ids.get(&state_key(state)) {
             Some(&id) if self.states[id as usize] == *state => Some(BlockStateId(id)),
             _ => self.collided.get(state).copied(),
         }
     }
+    #[inline]
     pub fn default_state(&self, name: &str) -> Option<BlockStateId> {
         self.defaults.get(name).copied()
     }

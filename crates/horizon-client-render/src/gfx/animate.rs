@@ -57,10 +57,12 @@ enum Writer {
         jobs: wgpu::Buffer,
         pipeline: wgpu::ComputePipeline,
     },
-    /// Every frames buffer's words, and the sprite arrays to copy into.
+    /// Every frames buffer's words, the sprite arrays to copy into, and a
+    /// reusable staging scratch buffer to avoid per-sprite allocations.
     Cpu {
         frames: Vec<Vec<u8>>,
         textures: Vec<wgpu::Texture>,
+        scratch: Vec<u8>,
     },
 }
 
@@ -172,6 +174,7 @@ impl SpriteAnimator {
                 writer: Writer::Cpu {
                     frames,
                     textures: textures.to_vec(),
+                    scratch: Vec::new(),
                 },
                 size,
                 changed: Vec::new(),
@@ -304,16 +307,24 @@ impl SpriteAnimator {
         if self.collect(tick, active) == 0 {
             return;
         }
-        let (jobs, pipeline) = match &self.writer {
-            Writer::Gpu { jobs, pipeline } => (jobs, pipeline),
-            Writer::Cpu { frames, textures } => {
+        let (jobs, pipeline) = match &mut self.writer {
+            Writer::Gpu { jobs, pipeline } => (&*jobs, &*pipeline),
+            Writer::Cpu {
+                frames,
+                textures,
+                scratch,
+            } => {
                 for group in &mut self.groups {
-                    let (frames, texture) = (&frames[group.buffer], &textures[group.array]);
+                    if group.jobs.is_empty() {
+                        continue;
+                    }
+                    let (frames_buf, texture) = (&frames[group.buffer], &textures[group.array]);
                     for job in group.jobs.as_chunks::<JOB_BYTES>().0 {
                         let (words, _) = job.as_chunks::<4>();
                         let job: [u32; 5] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
                         for level in 0..texture.mip_level_count() {
                             let width = self.size >> level;
+                            let pixels = mix_level_into(frames_buf, job, width, scratch);
                             uploads.texture(
                                 encoder,
                                 wgpu::TexelCopyTextureInfo {
@@ -328,7 +339,7 @@ impl SpriteAnimator {
                                 },
                                 width,
                                 width,
-                                &mix_level(frames, job, width),
+                                pixels,
                             );
                         }
                     }
@@ -338,7 +349,9 @@ impl SpriteAnimator {
             }
         };
         for group in &self.groups {
-            uploads.buffer(encoder, jobs, group.offset, &group.jobs);
+            if !group.jobs.is_empty() {
+                uploads.buffer(encoder, jobs, group.offset, &group.jobs);
+            }
         }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Animated sprites"),
@@ -379,17 +392,13 @@ impl SpriteAnimator {
             }
             sprite.shown = Some(blend);
             self.changed.push(sprite.animation.layer);
-            let job = [
-                sprite.layer,
-                sprite.frames[blend.frame],
-                sprite.frames[blend.next],
-                blend.millis,
-                sprite.edge,
-            ];
-            let jobs = &mut self.groups[sprite.group].jobs;
-            for word in job {
-                jobs.extend_from_slice(&word.to_le_bytes());
-            }
+            let mut job = [0u8; JOB_BYTES];
+            job[0..4].copy_from_slice(&sprite.layer.to_le_bytes());
+            job[4..8].copy_from_slice(&sprite.frames[blend.frame].to_le_bytes());
+            job[8..12].copy_from_slice(&sprite.frames[blend.next].to_le_bytes());
+            job[12..16].copy_from_slice(&blend.millis.to_le_bytes());
+            job[16..20].copy_from_slice(&sprite.edge.to_le_bytes());
+            self.groups[sprite.group].jobs.extend_from_slice(&job);
             count += 1;
         }
         count
@@ -431,30 +440,100 @@ fn pipeline(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindG
 }
 
 /// `animate.wgsl` on the CPU: one `width` wide level of a job
-/// (`[layer, current, next, millis, edge]`) from `frames`' chains.
-fn mix_level(frames: &[u8], [_, current, next, millis, edge]: [u32; 5], width: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((width * width * 4) as usize);
+/// (`[layer, current, next, millis, edge]`) from `frames`' chains, returning a
+/// direct slice when possible or filling the reusable `scratch` buffer.
+fn mix_level_into<'a>(
+    frames: &'a [u8],
+    [_, current, next, millis, edge]: [u32; 5],
+    width: u32,
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    let bytes = (width * width * 4) as usize;
+    if width <= edge {
+        let base = if width == edge {
+            0
+        } else {
+            4 * (edge * edge - width * width) / 3
+        };
+        let a_start = ((current + base) * 4) as usize;
+        if millis == 0 {
+            return &frames[a_start..a_start + bytes];
+        }
+        let b_start = ((next + base) * 4) as usize;
+        if millis == 1000 {
+            return &frames[b_start..b_start + bytes];
+        }
+        let inv = 1000 - millis;
+        scratch.resize(bytes, 0);
+        for ((dst, &a), &b) in scratch
+            .iter_mut()
+            .zip(&frames[a_start..a_start + bytes])
+            .zip(&frames[b_start..b_start + bytes])
+        {
+            *dst = ((u32::from(a) * inv + u32::from(b) * millis + 500) / 1000) as u8;
+        }
+        return scratch.as_slice();
+    }
+    scratch.clear();
+    scratch.reserve(bytes);
+    let scale = width / edge;
+    let inv = 1000 - millis;
+    if scale * edge == width {
+        let row_bytes = (width * 4) as usize;
+        for sy in 0..edge {
+            let row_start = scratch.len();
+            let row_off = sy * edge;
+            for sx in 0..edge {
+                let pixel = if millis == 0 || millis == 1000 {
+                    let src = if millis == 0 { current } else { next };
+                    let at = ((src + row_off + sx) * 4) as usize;
+                    [frames[at], frames[at + 1], frames[at + 2], frames[at + 3]]
+                } else {
+                    let a_at = ((current + row_off + sx) * 4) as usize;
+                    let b_at = ((next + row_off + sx) * 4) as usize;
+                    let a = &frames[a_at..a_at + 4];
+                    let b = &frames[b_at..b_at + 4];
+                    [
+                        ((u32::from(a[0]) * inv + u32::from(b[0]) * millis + 500) / 1000) as u8,
+                        ((u32::from(a[1]) * inv + u32::from(b[1]) * millis + 500) / 1000) as u8,
+                        ((u32::from(a[2]) * inv + u32::from(b[2]) * millis + 500) / 1000) as u8,
+                        ((u32::from(a[3]) * inv + u32::from(b[3]) * millis + 500) / 1000) as u8,
+                    ]
+                };
+                for _ in 0..scale {
+                    scratch.extend_from_slice(&pixel);
+                }
+            }
+            for _ in 1..scale {
+                scratch.extend_from_within(row_start..row_start + row_bytes);
+            }
+        }
+        return scratch.as_slice();
+    }
     for y in 0..width {
+        let row_off = (y / scale) * edge;
         for x in 0..width {
-            let texel = if width >= edge {
-                let scale = width / edge;
-                y / scale * edge + x / scale
-            } else {
-                4 * (edge * edge - width * width) / 3 + y * width + x
-            };
-            let at = |chain: u32| ((chain + texel) * 4) as usize;
-            let a = &frames[at(current)..at(current) + 4];
+            let texel = row_off + x / scale;
+            let a_at = ((current + texel) * 4) as usize;
+            let a = &frames[a_at..a_at + 4];
             if millis == 0 {
-                out.extend_from_slice(a);
+                scratch.extend_from_slice(a);
                 continue;
             }
-            let b = &frames[at(next)..at(next) + 4];
-            out.extend(a.iter().zip(b).map(|(&a, &b)| {
-                ((u32::from(a) * (1000 - millis) + u32::from(b) * millis + 500) / 1000) as u8
-            }));
+            let b_at = ((next + texel) * 4) as usize;
+            let b = &frames[b_at..b_at + 4];
+            if millis == 1000 {
+                scratch.extend_from_slice(b);
+                continue;
+            }
+            for c in 0..4 {
+                scratch.push(
+                    ((u32::from(a[c]) * inv + u32::from(b[c]) * millis + 500) / 1000) as u8,
+                );
+            }
         }
     }
-    out
+    scratch.as_slice()
 }
 
 /// The mip chain a frame's layer is made of, and its first level's edge.

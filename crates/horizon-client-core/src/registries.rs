@@ -107,6 +107,7 @@ pub enum CustomCompletionAction {
 impl CustomCompletionAction {
     /// `Action.BY_ID`: `ByIdMap.continuous` with `OutOfBoundsStrategy.ZERO`,
     /// so an unknown id is `ADD`.
+    #[inline]
     pub fn from_id(id: i32) -> Self {
         match id {
             1 => Self::Remove,
@@ -183,15 +184,15 @@ impl Registries {
             self.entity_types.sort();
             self.entity_types.dedup();
         }
-        const RELOADED: [&str; 5] = [
-            "minecraft:advancement",
-            "minecraft:recipe",
-            "minecraft:loot_table",
-            "minecraft:predicate",
-            "minecraft:item_modifier",
-        ];
         for (name, entry) in r["by_registry"].as_object().into_iter().flatten() {
-            if RELOADED.contains(&name.as_str()) || self.by_registry.contains_key(name) {
+            if matches!(
+                name.as_str(),
+                "minecraft:advancement"
+                    | "minecraft:recipe"
+                    | "minecraft:loot_table"
+                    | "minecraft:predicate"
+                    | "minecraft:item_modifier"
+            ) || self.by_registry.contains_key(name) {
                 continue;
             }
             self.by_registry.insert(
@@ -289,12 +290,15 @@ impl Registries {
         let mut ids = self.damage_types.clone();
         ids.sort();
         ids.dedup();
-        self.by_registry
-            .entry("minecraft:damage_type".into())
-            .or_default()
-            .ids = ids;
+        if let Some(entry) = self.by_registry.get_mut("minecraft:damage_type") {
+            entry.ids = ids;
+        } else {
+            self.by_registry
+                .insert("minecraft:damage_type".into(), RegistryIds { ids, tags: Vec::new() });
+        }
     }
     /// The element ids of a registry (sorted).
+    #[inline]
     pub fn ids(&self, registry: &str) -> &[String] {
         if let Some(r) = self.by_registry.get(registry) {
             return &r.ids;
@@ -320,6 +324,7 @@ impl Registries {
         }
     }
     /// The tag ids of a registry (sorted).
+    #[inline]
     pub fn tags(&self, registry: &str) -> &[String] {
         if let Some(r) = self.by_registry.get(registry) {
             return &r.tags;

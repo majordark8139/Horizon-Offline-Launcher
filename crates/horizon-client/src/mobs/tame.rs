@@ -125,29 +125,27 @@ impl Goal for LandOnOwnersShoulder {
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // ShoulderRidingEntity.canSitOnShoulder: rideCooldownCounter > 100.
-        is_owner(m, cx.w)
-            && owner(m, cx.w).is_some_and(|(_, _, spectator)| !spectator)
-            && !m.extra.sitting
+        !m.extra.sitting
             && m.age > 100
+            && owner_view(m, cx.w).is_some_and(|p| !p.spectator)
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         if !m.extra.sitting
             && m.extra.leash.is_none()
-            && is_owner(m, cx.w)
-            && cx
-                .w
-                .player
-                .as_ref()
-                .is_some_and(|p| m.bounds().intersects(p.bounds))
+            && let Some(p) = cx.w.player.as_ref()
+            && owned_by(m.extra.owner, p.uuid)
+            && m.bounds().intersects(p.bounds)
         {
             cx.events.push(MobEvent::ParrotToShoulder { mob: m.id });
         }
     }
 }
 /// `Wolf.PREY_SELECTOR`: sheep, rabbits and foxes.
+#[inline]
 fn wolf_prey(s: &super::Seen) -> bool {
     matches!(s.species, Species::Sheep | Species::Rabbit | Species::Fox)
 }
+#[inline]
 fn baby_turtle_on_land(s: &super::Seen) -> bool {
     s.species == Species::Turtle && s.baby
 }
@@ -155,11 +153,13 @@ fn baby_turtle_on_land(s: &super::Seen) -> bool {
 /// `universal_anger` rule on and no anger target left, any player. Creative and
 /// spectator players are dropped first (`isValidPlayerTarget`), by the goal's
 /// `can_target_player`.
+#[inline]
 pub(super) fn angry_at_player(m: &Mob, w: &MobWorld) -> bool {
     m.extra.angry_at == Some(Who::Player)
-        || (w.universal_anger && m.extra.anger > 0 && m.extra.angry_at.is_none())
+        || (m.extra.anger > 0 && w.universal_anger && m.extra.angry_at.is_none())
 }
 /// `Wolf.isAngry`.
+#[inline]
 pub fn angry(m: &Mob) -> bool {
     m.extra.anger > 0
 }
@@ -175,6 +175,7 @@ pub fn set_tame(m: &mut Mob, tame: bool) {
 }
 /// `TamableAnimal.getOwner`: the player the saved owner UUID names, when it
 /// is the one this mob sees; anyone else nearby is not its owner.
+#[inline]
 fn owner_view<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a PlayerView> {
     if !m.extra.tame {
         return None;
@@ -183,25 +184,16 @@ fn owner_view<'a>(m: &Mob, w: &'a MobWorld) -> Option<&'a PlayerView> {
     (m.extra.owner == Some(p.uuid)).then_some(p)
 }
 /// The owner's position, eye height and spectator flag when tame.
+#[inline]
 fn owner(m: &Mob, w: &MobWorld) -> Option<(Vec3, f64, bool)> {
     let p = owner_view(m, w)?;
     Some((p.position, p.eye[1], p.spectator))
 }
-/// Whether the player the mob sees is the one saved as its owner (with
-/// guests on, that player is whoever stands nearest).
-fn is_owner(m: &Mob, w: &MobWorld) -> bool {
-    w.player
-        .as_ref()
-        .is_some_and(|p| owned_by(m.extra.owner, p.uuid))
-}
 /// Whether `uuid` is the saved owner. A host with no UUID yet owns what it
 /// tamed under the placeholder `[0, 0, 0, 1]`.
+#[inline]
 pub fn owned_by(owner: Option<[i32; 4]>, uuid: [i32; 4]) -> bool {
     owner.is_some_and(|o| o == uuid || (o == [0, 0, 0, 1] && uuid == [0; 4]))
-}
-/// `TamableAnimal.unableToMoveToOwner`.
-fn unable_to_move_to_owner(m: &Mob, w: &MobWorld) -> bool {
-    m.extra.sitting || owner_view(m, w).is_some_and(|p| p.spectator)
 }
 /// `TamableAnimal.tryToTeleportToOwner`: ten tries around the owner.
 fn teleport_to_owner(m: &mut Mob, w: &MobWorld) {
@@ -237,8 +229,9 @@ fn teleport_to_owner(m: &mut Mob, w: &MobWorld) {
 /// fly, `Parrot.canFlyToOwner`), no collision.
 fn can_teleport_to(m: &Mob, w: &MobWorld, p: [i32; 3]) -> bool {
     let below = w.facts.get(w.world.block(p[0], p[1] - 1, p[2]));
-    let flies = m.species() == Species::Parrot;
-    if !below.full_collision || (!flies && below.name.ends_with("_leaves")) {
+    if !below.full_collision
+        || (m.species() != Species::Parrot && below.name.ends_with("_leaves"))
+    {
         return false;
     }
     let here = w.facts.get(w.world.block(p[0], p[1], p[2]));
@@ -256,10 +249,6 @@ fn can_teleport_to(m: &Mob, w: &MobWorld, p: [i32; 3]) -> bool {
         Vec3::new(x + half, y + f64::from(m.height()), z + half),
     ))
 }
-fn owner_distance_sqr(m: &Mob, w: &MobWorld) -> Option<f64> {
-    owner(m, w).map(|(at, _, _)| m.distance_sqr(at))
-}
-
 /// `TamableAnimal.TamableAnimalPanicGoal`: panic from fire and freezing,
 /// teleporting to a far owner.
 #[derive(Clone, Debug)]
@@ -283,8 +272,10 @@ impl Goal for TamePanic {
         self.0.stop(m, cx)
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if !unable_to_move_to_owner(m, cx.w)
-            && owner_distance_sqr(m, cx.w).is_some_and(|d| d >= 144.0)
+        if !m.extra.sitting
+            && let Some(p) = owner_view(m, cx.w)
+            && !p.spectator
+            && m.distance_sqr(p.position) >= 144.0
         {
             teleport_to_owner(m, cx.w);
         }
@@ -306,11 +297,10 @@ impl Goal for SitWhenOrdered {
         if m.fluids.in_water || !m.on_ground {
             return false;
         }
-        match owner_distance_sqr(m, cx.w) {
+        match owner_view(m, cx.w) {
             None => true,
-            Some(d) => {
-                let attacked = owner_view(m, cx.w).is_some_and(|p| p.hurt_by.is_some());
-                !(d < 144.0 && attacked) && m.extra.sitting
+            Some(p) => {
+                m.extra.sitting && !(p.hurt_by.is_some() && m.distance_sqr(p.position) < 144.0)
             }
         }
     }
@@ -347,7 +337,7 @@ impl Goal for AvoidLlamas {
         self.0.flags()
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !self.0.can_use(m, cx) {
+        if !self.0.can_use(m, cx) || m.extra.tame {
             return false;
         }
         // Seen.profession is the llama's strength (`variant2`).
@@ -359,7 +349,7 @@ impl Goal for AvoidLlamas {
         else {
             return false;
         };
-        !m.extra.tame && i32::from(strength) >= m.random.next_int_bound(5).unwrap_or(0)
+        i32::from(strength) >= m.random.next_int_bound(5).unwrap_or(0)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         self.0.can_continue(m, cx)
@@ -380,16 +370,16 @@ impl Goal for AvoidLlamas {
 #[derive(Clone, Debug)]
 struct FollowOwner {
     speed: f64,
-    start: f64,
-    stop: f64,
+    start_sqr: f64,
+    stop_sqr: f64,
     recalc: i32,
 }
 impl FollowOwner {
     fn new(speed: f64, start: f64, stop: f64) -> Self {
         Self {
             speed,
-            start,
-            stop,
+            start_sqr: start * start,
+            stop_sqr: stop * stop,
             recalc: 0,
         }
     }
@@ -400,16 +390,22 @@ impl Goal for FollowOwner {
         MOVE | LOOK
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let Some(d) = owner_distance_sqr(m, cx.w) else {
-            return false;
-        };
-        !unable_to_move_to_owner(m, cx.w) && d >= self.start * self.start
-    }
-    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if m.ai.nav.is_done() || unable_to_move_to_owner(m, cx.w) {
+        if m.extra.sitting {
             return false;
         }
-        owner_distance_sqr(m, cx.w).is_some_and(|d| d > self.stop * self.stop)
+        let Some(p) = owner_view(m, cx.w) else {
+            return false;
+        };
+        !p.spectator && m.distance_sqr(p.position) >= self.start_sqr
+    }
+    fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if m.extra.sitting || m.ai.nav.is_done() {
+            return false;
+        }
+        let Some(p) = owner_view(m, cx.w) else {
+            return false;
+        };
+        !p.spectator && m.distance_sqr(p.position) > self.stop_sqr
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         self.recalc = 0;
@@ -513,6 +509,7 @@ impl Goal for OwnerHurt {
 }
 /// `Wolf.wantsToAttack`: never creepers, ghasts, tame cats and parrots, or a
 /// tame wolf of the same owner.
+#[inline]
 fn wants_to_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
     let Who::Mob(id) = who else {
         return false;
@@ -538,16 +535,14 @@ struct Beg {
     ticks: i32,
 }
 impl Beg {
-    fn interesting(&self, w: &MobWorld) -> bool {
-        let Some(p) = &w.player else {
-            return false;
-        };
+    #[inline]
+    fn holding_interesting(&self, p: &PlayerView) -> bool {
         let held = |i: &Option<std::sync::Arc<str>>| {
             // `BegGoal.playerHoldingInteresting`: a bone or food, tame or not.
             i.as_deref()
                 .is_some_and(|i| i == "minecraft:bone" || self.food.iter().any(|f| f == i))
         };
-        p.alive && !p.spectator && (held(&p.main_hand) || held(&p.off_hand))
+        held(&p.main_hand) || held(&p.off_hand)
     }
 }
 impl Goal for Beg {
@@ -556,17 +551,21 @@ impl Goal for Beg {
         LOOK
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        cx.w.player
-            .as_ref()
-            .is_some_and(|p| m.distance_sqr(p.position) <= 64.0)
-            && self.interesting(cx.w)
+        cx.w.player.as_ref().is_some_and(|p| {
+            p.alive
+                && !p.spectator
+                && m.distance_sqr(p.position) <= 64.0
+                && self.holding_interesting(p)
+        })
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        cx.w.player
-            .as_ref()
-            .is_some_and(|p| p.alive && m.distance_sqr(p.position) <= 64.0)
-            && self.ticks > 0
-            && self.interesting(cx.w)
+        self.ticks > 0
+            && cx.w.player.as_ref().is_some_and(|p| {
+                p.alive
+                    && !p.spectator
+                    && m.distance_sqr(p.position) <= 64.0
+                    && self.holding_interesting(p)
+            })
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         m.extra.flag = true;
@@ -585,13 +584,15 @@ impl Goal for Beg {
 }
 /// `NeutralMob.isValidPlayerTarget`: a player in survival or adventure, off
 /// peaceful.
+#[inline]
 fn valid_player_target(w: &MobWorld) -> bool {
-    w.player
-        .as_ref()
-        .is_some_and(|p| !p.creative && !p.spectator)
-        && w.difficulty.id != 0
+    w.difficulty.id != 0
+        && w.player
+            .as_ref()
+            .is_some_and(|p| !p.creative && !p.spectator)
 }
 /// `NeutralMob.stopBeingAngry`.
+#[inline]
 fn stop_being_angry(m: &mut Mob) {
     // setLastHurtByMob(null) also stamps the time.
     m.ai.last_hurt_by = None;
@@ -601,6 +602,7 @@ fn stop_being_angry(m: &mut Mob) {
     m.extra.anger = 0;
 }
 /// `NeutralMob.playerDied`: the anger at the player who died ends.
+#[inline]
 pub fn forgive_dead_player(m: &mut Mob) {
     if m.extra.angry_at == Some(Who::Player) {
         stop_being_angry(m);
@@ -615,9 +617,15 @@ pub fn forgive_dead_player(m: &mut Mob) {
 /// time), and anger at a mob ends when that mob dies.
 pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     let angry_at = m.extra.angry_at;
+    if m.ai.target.is_none() && angry_at.is_none() {
+        if m.extra.anger > 0 {
+            m.extra.anger -= 1;
+        }
+        return;
+    }
     if let Some(target @ Who::Mob(id)) = m.ai.target
-        && w.seen(id).is_none_or(|s| !s.alive)
         && angry_at == Some(target)
+        && w.seen(id).is_none_or(|s| !s.alive)
     {
         stop_being_angry(m);
         return;
@@ -636,30 +644,21 @@ pub(super) fn update_persistent_anger(m: &mut Mob, w: &MobWorld) {
     } else if m.extra.anger > 0 {
         m.extra.anger -= 1;
     }
-    if angry_at.is_some()
-        && m.extra.anger == 0
-        && !(target == Some(Who::Player) && valid_player_target(w))
-    {
+    if angry_at.is_some() && m.extra.anger == 0 {
         stop_being_angry(m);
-    }
-    // The anger's target as it was when the tick began, once it is found: a
-    // player who is not here yet (a reloaded wolf ticks before the player
-    // joins) keeps the anger.
-    if angry_at == Some(Who::Player)
-        && w.player
-            .as_ref()
-            .is_some_and(|p| p.creative || p.spectator || w.difficulty.id == 0)
-    {
+    } else if angry_at == Some(Who::Player) && w.player.is_some() && !valid_player_target(w) {
         stop_being_angry(m);
     }
 }
 /// The part of `Wolf.tick` both sides run: `interestedAngle` eases toward 1
 /// while the wolf begs (`isInterested`, `DATA_INTERESTED_ID`), toward 0
 /// otherwise, for `getHeadRollAngle`.
+#[inline]
 pub fn interest_tick(m: &mut Mob) {
     let goal = if m.extra.flag { 1.0 } else { 0.0 };
-    m.anim.vo[INTEREST] = m.anim.v[INTEREST];
-    m.anim.v[INTEREST] += (goal - m.anim.v[INTEREST]) * 0.4;
+    let cur = m.anim.v[INTEREST];
+    m.anim.vo[INTEREST] = cur;
+    m.anim.v[INTEREST] = cur + (goal - cur) * 0.4;
 }
 /// `Wolf.tick` / `aiStep`: anger, begging tilt and shaking off water.
 pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -762,25 +761,28 @@ fn shake_tick(m: &mut Mob, wet: bool, server: bool, events: &mut Vec<MobEvent>) 
         if m.anim.vo[SHAKE] >= 2.0 {
             m.extra.flag2 = false;
             cancel_shake(m);
-        }
-        if m.anim.v[SHAKE] > 0.4 {
+        } else if m.anim.v[SHAKE] > 0.4 {
             // The server draws the offsets too (its addParticle draws nothing).
-            let y = m.position.y as f32 + 0.8;
+            let y = f64::from(m.position.y as f32 + 0.8);
             let count = (((m.anim.v[SHAKE] - 0.4) * PI).msin() * 7.0) as i32;
-            let half = m.width() * 0.5;
-            let v = m.velocity;
-            for _ in 0..count {
-                let dx = (m.random.next_float() * 2.0 - 1.0) * half;
-                let dz = (m.random.next_float() * 2.0 - 1.0) * half;
-                events.push(MobEvent::ParticleAt {
-                    kind: "splash",
-                    at: [
-                        m.position.x + f64::from(dx),
-                        f64::from(y),
-                        m.position.z + f64::from(dz),
-                    ],
-                    velocity: [v.x, v.y, v.z],
-                });
+            if count > 0 {
+                let half = m.width() * 0.5;
+                let v = m.velocity;
+                let vel = [v.x, v.y, v.z];
+                events.reserve(count as usize);
+                for _ in 0..count {
+                    let dx = (m.random.next_float() * 2.0 - 1.0) * half;
+                    let dz = (m.random.next_float() * 2.0 - 1.0) * half;
+                    events.push(MobEvent::ParticleAt {
+                        kind: "splash",
+                        at: [
+                            m.position.x + f64::from(dx),
+                            y,
+                            m.position.z + f64::from(dz),
+                        ],
+                        velocity: vel,
+                    });
+                }
             }
         }
     }
@@ -792,6 +794,7 @@ pub fn stand_when_hurt(m: &mut Mob) {
     m.extra.sitting = false;
 }
 /// `Wolf.getTailAngle`.
+#[inline]
 fn tail_angle(m: &Mob) -> f32 {
     if angry(m) {
         1.539_380_4
@@ -804,6 +807,7 @@ fn tail_angle(m: &Mob) -> f32 {
     }
 }
 /// `WolfRenderState.getBodyRollAngle`.
+#[inline]
 fn body_roll(shake: f32, offset: f32) -> f32 {
     let p = ((shake + offset) / 1.8).clamp(0.0, 1.0);
     (p * PI).msin() * (p * PI * 11.0).msin() * 0.15 * PI
@@ -873,6 +877,7 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     p.xrot("tail", tail_angle(m));
 }
 /// `Wolf.getWetShade` as a vertex colour.
+#[inline]
 pub fn tint(m: &Mob, partial: f32) -> u32 {
     if !m.extra.flag2 {
         return 0xFFFF_FFFF;
@@ -883,6 +888,7 @@ pub fn tint(m: &Mob, partial: f32) -> u32 {
 }
 /// `Wolf.getTexture`.
 pub fn texture(m: &Mob) -> String {
+    const PREFIX: &str = "entity/wolf/";
     let file = WOLF_VARIANTS[(m.extra.variant as usize).min(8)].1;
     let state = if m.extra.tame {
         "_tame"
@@ -892,7 +898,12 @@ pub fn texture(m: &Mob) -> String {
         ""
     };
     let baby = if m.is_baby() { "_baby" } else { "" };
-    format!("entity/wolf/{file}{state}{baby}")
+    let mut out = String::with_capacity(PREFIX.len() + file.len() + state.len() + baby.len());
+    out.push_str(PREFIX);
+    out.push_str(file);
+    out.push_str(state);
+    out.push_str(baby);
+    out
 }
 
 /// Cat variants (`CatVariants`): registry name, texture file.
@@ -1010,6 +1021,7 @@ impl Goal for OcelotTempt {
 }
 impl OcelotTempt {
     /// Runs `f` with the tempt goal's `can_scare` off for a trusting ocelot.
+    #[inline]
     fn scared_unless_trusting<R>(
         &mut self,
         m: &mut Mob,
@@ -1061,6 +1073,7 @@ impl Goal for OcelotAvoid {
     }
 }
 /// `Cat.isInSittingPose`: ordered to sit or sitting on a block.
+#[inline]
 pub fn cat_sitting(m: &Mob) -> bool {
     m.extra.sitting || m.extra.flag2
 }
@@ -1115,19 +1128,19 @@ impl Goal for CatTempt {
         }
     }
 }
+#[inline]
 fn has_tag(w: &MobWorld, p: [i32; 3], tag: &str) -> bool {
-    let name = w.facts.get(w.world.block(p[0], p[1], p[2])).name.clone();
-    w.block_tags.get(tag).is_some_and(|t| t.contains(&*name))
+    let name: &str = &w.facts.get(w.world.block(p[0], p[1], p[2])).name;
+    w.block_tags.get(tag).is_some_and(|t| t.contains(name))
 }
+#[inline]
 fn empty_above(w: &MobWorld, p: [i32; 3]) -> bool {
-    w.facts
-        .get(w.world.block(p[0], p[1] + 1, p[2]))
-        .name
-        .as_ref()
-        == "minecraft:air"
+    let state = w.world.block(p[0], p[1] + 1, p[2]);
+    w.facts.is_air(state) && w.facts.get(state).name.as_ref() == "minecraft:air"
 }
 /// Whether `p` is the player that owns `m` (a cat without a recorded owner
 /// belongs to whoever it sees).
+#[inline]
 pub fn is_owner_of(m: &Mob, p: &super::PlayerView) -> bool {
     m.extra.owner.is_none_or(|o| o == p.uuid)
 }
@@ -1154,16 +1167,20 @@ impl CatRelaxOnOwner {
                 f64::from(g[2]) + 3.0,
             ),
         );
-        w.others.iter().any(|o| {
-            o.species == Species::Cat && o.id != m.id && o.lying && o.bounds.intersects(area)
+        w.others_near(area).any(|o| {
+            o.lying && o.species == Species::Cat && o.id != m.id && o.bounds.intersects(area)
         })
     }
     /// The owner's sleeping state, when this cat may relax on them: the
     /// player it sees has to be its owner (`Cat.getOwner`).
+    #[inline]
     fn sleeping_owner<'w>(m: &Mob, w: &'w MobWorld) -> Option<&'w super::PlayerView> {
+        if !m.extra.tame || m.extra.sitting {
+            return None;
+        }
         w.player
             .as_ref()
-            .filter(|p| m.extra.tame && !m.extra.sitting && p.sleeping && is_owner_of(m, p))
+            .filter(|p| p.sleeping && is_owner_of(m, p))
     }
 }
 impl Goal for CatRelaxOnOwner {
@@ -1201,7 +1218,7 @@ impl Goal for CatRelaxOnOwner {
         !self.occupied(m, w)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        Self::sleeping_owner(m, cx.w).is_some() && self.goal.is_some() && !self.occupied(m, cx.w)
+        self.goal.is_some() && Self::sleeping_owner(m, cx.w).is_some() && !self.occupied(m, cx.w)
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(g) = self.goal {
@@ -1215,22 +1232,23 @@ impl Goal for CatRelaxOnOwner {
     }
     fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         m.extra.flag = false;
-        // The `gameplay/cat_waking_up_gift_chance` of the `day` timeline: 0.7
-        // from tick 23667 of the day to tick 362 of the next, 0 in between.
-        let day = cx.w.day_time.rem_euclid(24000);
-        let chance = if !cx.w.nether && !cx.w.end && !(362..23667).contains(&day) {
-            0.7
-        } else {
-            0.0
-        };
         if cx
             .w
             .player
             .as_ref()
             .is_some_and(|p| is_owner_of(m, p) && p.sleep_timer >= 100)
-            && m.random.next_float() < chance
         {
-            give_morning_gift(m, cx);
+            // The `gameplay/cat_waking_up_gift_chance` of the `day` timeline: 0.7
+            // from tick 23667 of the day to tick 362 of the next, 0 in between.
+            let day = cx.w.day_time.rem_euclid(24000);
+            let chance = if !cx.w.nether && !cx.w.end && !(362..23667).contains(&day) {
+                0.7
+            } else {
+                0.0
+            };
+            if m.random.next_float() < chance {
+                give_morning_gift(m, cx);
+            }
         }
         self.on_bed_ticks = 0;
         m.extra.relax_one = false;
@@ -1273,42 +1291,61 @@ fn give_morning_gift(m: &mut Mob, cx: &mut Cx) {
     let x = at[0] + m.random.next_int_bound(11).unwrap_or(5) - 5;
     let y = at[1] + m.random.next_int_bound(5).unwrap_or(2) - 2;
     let z = at[2] + m.random.next_int_bound(11).unwrap_or(5) - 5;
-    let tagged = |p: [i32; 3], tag| has_tag(w, p, tag);
-    let mut ground = y - 1;
-    while ground > w.world.bottom_y()
-        && !tagged([x, ground, z], "minecraft:entities_can_teleport_to")
+    if w.world.loaded(x, z)
+        && let Some(can_tp) = w.block_tags.get("minecraft:entities_can_teleport_to")
     {
-        ground -= 1;
-    }
-    if w.world.loaded(x, z) && ground > w.world.bottom_y() {
-        let feet = f64::from(ground + 1);
-        let half = f64::from(m.width()) / 2.0;
-        let b = Aabb::new(
-            Vec3::new(f64::from(x) - half, feet, f64::from(z) - half),
-            Vec3::new(
-                f64::from(x) + half,
-                feet + f64::from(m.height()),
-                f64::from(z) + half,
-            ),
-        );
-        let dangerous = |p| tagged(p, "minecraft:dangerous_for_teleportation");
-        let in_box = |f: &dyn Fn([i32; 3]) -> bool| {
-            (b.min(Axis::X).floor() as i32..=b.max(Axis::X).floor() as i32).any(|bx| {
-                (b.min(Axis::Y).floor() as i32..=b.max(Axis::Y).floor() as i32).any(|by| {
-                    (b.min(Axis::Z).floor() as i32..=b.max(Axis::Z).floor() as i32)
-                        .any(|bz| f([bx, by, bz]))
-                })
-            })
-        };
-        let fluids = w.fluids(b, feet);
-        if !dangerous([x, ground, z])
-            && w.no_collision(b)
-            && !(fluids.in_water || fluids.in_lava)
-            && !in_box(&dangerous)
+        let bottom = w.world.bottom_y();
+        let mut ground = y - 1;
+        while ground > bottom
+            && !can_tp.contains(&*w.facts.get(w.world.block(x, ground, z)).name)
         {
-            m.position = Vec3::new(f64::from(x), feet, f64::from(z));
-            m.previous = m.position;
-            m.velocity = Vec3::ZERO;
+            ground -= 1;
+        }
+        if ground > bottom {
+            let feet = f64::from(ground + 1);
+            let half = f64::from(m.width()) / 2.0;
+            let b = Aabb::new(
+                Vec3::new(f64::from(x) - half, feet, f64::from(z) - half),
+                Vec3::new(
+                    f64::from(x) + half,
+                    feet + f64::from(m.height()),
+                    f64::from(z) + half,
+                ),
+            );
+            let dangerous_tag = w.block_tags.get("minecraft:dangerous_for_teleportation");
+            let is_dangerous = |px: i32, py: i32, pz: i32| {
+                dangerous_tag
+                    .is_some_and(|t| t.contains(&*w.facts.get(w.world.block(px, py, pz)).name))
+            };
+            if !is_dangerous(x, ground, z) && w.no_collision(b) {
+                let fluids = w.fluids(b, feet);
+                if !(fluids.in_water || fluids.in_lava) {
+                    let mut danger_in_box = false;
+                    if dangerous_tag.is_some() {
+                        let (x0, x1) =
+                            (b.min(Axis::X).floor() as i32, b.max(Axis::X).floor() as i32);
+                        let (y0, y1) =
+                            (b.min(Axis::Y).floor() as i32, b.max(Axis::Y).floor() as i32);
+                        let (z0, z1) =
+                            (b.min(Axis::Z).floor() as i32, b.max(Axis::Z).floor() as i32);
+                        'box_scan: for bx in x0..=x1 {
+                            for by in y0..=y1 {
+                                for bz in z0..=z1 {
+                                    if is_dangerous(bx, by, bz) {
+                                        danger_in_box = true;
+                                        break 'box_scan;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !danger_in_box {
+                        m.position = Vec3::new(f64::from(x), feet, f64::from(z));
+                        m.previous = m.position;
+                        m.velocity = Vec3::ZERO;
+                    }
+                }
+            }
         }
     }
     let yaw = m.body_yaw * (PI / 180.0);
@@ -1325,8 +1362,9 @@ fn give_morning_gift(m: &mut Mob, cx: &mut Cx) {
 /// `CatLieOnBlockGoal`: tame cats lie on beds and other warm blocks.
 #[derive(Clone, Debug)]
 struct CatLieOnBlock(super::goals::MoveToBlock);
+#[inline]
 fn can_lie_on(w: &MobWorld, p: [i32; 3]) -> bool {
-    empty_above(w, p) && has_tag(w, p, "minecraft:cats_can_lie_on")
+    has_tag(w, p, "minecraft:cats_can_lie_on") && empty_above(w, p)
 }
 impl Goal for CatLieOnBlock {
     goal_clone!();
@@ -1362,11 +1400,15 @@ impl Goal for CatLieOnBlock {
 #[derive(Clone, Debug)]
 struct CatSitOnBlock(super::goals::MoveToBlock);
 fn can_sit_on(w: &MobWorld, p: [i32; 3]) -> bool {
-    if !empty_above(w, p) || !has_tag(w, p, "minecraft:cats_can_sit_on") {
+    let Some(tag) = w.block_tags.get("minecraft:cats_can_sit_on") else {
+        return false;
+    };
+    let f = w.facts.get(w.world.block(p[0], p[1], p[2]));
+    let name: &str = &f.name;
+    if !tag.contains(name) || !empty_above(w, p) {
         return false;
     }
-    let f = w.facts.get(w.world.block(p[0], p[1], p[2]));
-    match f.name.as_ref() {
+    match name {
         // The lit state is the only light source a furnace has.
         "minecraft:furnace" => f.emission > 0,
         // `ChestBlockEntity.getOpenCount(level, pos) < 1`: players' openers
@@ -1433,9 +1475,7 @@ impl Goal for OcelotAttack {
         let Some(t) = m.ai.target.and_then(|t| cx.w.target_info(t)) else {
             return false;
         };
-        t.alive
-            && m.distance_sqr(t.position) <= 225.0
-            && (!m.ai.nav.is_done() || m.ai.target.is_some())
+        t.alive && m.distance_sqr(t.position) <= 225.0
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         m.nav_stop();
@@ -1480,6 +1520,7 @@ pub fn cat_ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
 }
 /// The lying and relaxing amounts of `Cat.tick` (also a client's, from the
 /// synched flags).
+#[inline]
 pub fn cat_amounts(m: &mut Mob) {
     let lying = m.extra.flag;
     let relaxing = m.extra.relax_one;
@@ -1503,27 +1544,37 @@ pub fn cat_variant(m: &mut Mob, w_moon_full: bool) -> u8 {
     m.random.next_int_bound(n).unwrap_or(0) as u8
 }
 pub fn cat_texture(m: &Mob) -> String {
+    const PREFIX: &str = "entity/cat/cat_";
     let v = CAT_VARIANTS[(m.extra.variant as usize).min(10)];
     let baby = if m.is_baby() { "_baby" } else { "" };
-    format!("entity/cat/cat_{v}{baby}")
+    let mut out = String::with_capacity(PREFIX.len() + v.len() + baby.len());
+    out.push_str(PREFIX);
+    out.push_str(v);
+    out.push_str(baby);
+    out
 }
 /// `CatRenderer.setupRotations`: lying cats roll onto their side.
+#[inline]
 pub fn cat_rotations(m: &Mob, partial: f32) -> glam::Mat4 {
     let lie = m.anim.lerp(LIE, partial);
     if lie <= 0.0 {
         return glam::Mat4::IDENTITY;
     }
-    let on_top = if m.extra.on_sleeper { 0.15 * lie } else { 0.0 };
-    glam::Mat4::from_translation(glam::Vec3::new(0.4 * lie, 0.15 * lie, 0.1 * lie))
-        * glam::Mat4::from_rotation_z((90.0 * lie).to_radians())
-        * glam::Mat4::from_translation(glam::Vec3::new(on_top, 0.0, 0.0))
+    let base = glam::Mat4::from_translation(glam::Vec3::new(0.4 * lie, 0.15 * lie, 0.1 * lie))
+        * glam::Mat4::from_rotation_z((90.0 * lie).to_radians());
+    if m.extra.on_sleeper {
+        base * glam::Mat4::from_translation(glam::Vec3::new(0.15 * lie, 0.0, 0.0))
+    } else {
+        base
+    }
 }
 /// `Cat.handleLieDown`'s `isLyingOnTopOfSleepingPlayer`: a lying cat with a
 /// sleeping player within two blocks of its block (`sleepers` are their
 /// bounding boxes).
+#[inline]
 pub fn cat_lying_on_sleeper(m: &mut Mob, sleepers: &[horizon_core::geometry::Aabb]) {
     m.extra.on_sleeper = false;
-    if !m.extra.flag {
+    if !m.extra.flag || sleepers.is_empty() {
         return;
     }
     let (x, y, z) = (
@@ -1538,6 +1589,7 @@ pub fn cat_lying_on_sleeper(m: &mut Mob, sleepers: &[horizon_core::geometry::Aab
     m.extra.on_sleeper = sleepers.iter().any(|b| b.intersects(area));
 }
 /// `Mth.rotLerp`: degrees-wrapping, applied by the feline models to radians.
+#[inline]
 fn rot_lerp(t: f32, from: f32, to: f32) -> f32 {
     from + t * super::living::wrap(to - from)
 }
@@ -1555,16 +1607,23 @@ pub struct Feline {
 /// stalking (the move control's 0.6), sprint while dashing (1.33). Sprinting
 /// adds `LivingEntity.SPEED_MODIFIER_SPRINTING` (`Mob::movement_speed`) to the
 /// move control's tick that follows.
+#[inline]
 pub fn feline_server_ai_step(m: &mut Mob) {
-    let speed = m.ai.mov.has_wanted().then_some(m.ai.mov.speed_modifier);
-    m.extra.pose = if speed == Some(0.6) {
-        super::sync::CROUCHING
+    if m.ai.mov.has_wanted() {
+        let speed = m.ai.mov.speed_modifier;
+        m.extra.pose = if speed == 0.6 {
+            super::sync::CROUCHING
+        } else {
+            super::sync::STANDING
+        };
+        m.extra.sprinting = speed == 1.33;
     } else {
-        super::sync::STANDING
-    };
-    m.extra.sprinting = speed == Some(1.33);
+        m.extra.pose = super::sync::STANDING;
+        m.extra.sprinting = false;
+    }
 }
 /// `AdultFelineModel` / `BabyFelineModel.setupAnim` for cats and ocelots.
+#[inline]
 pub fn cat_anim(m: &Mob, s: &State, p: &mut Poses) {
     // FelineRenderState: Entity.isCrouching (the pose) and isSprinting.
     let st = Feline {
@@ -1581,118 +1640,159 @@ pub fn feline(p: &mut Poses, s: &State, st: &Feline) {
     let baby = s.baby;
     let age = if baby { 0.5 } else { 1.0 };
     let (crouching, sprinting, sitting) = (st.crouching, st.sprinting, st.sitting);
-    let add = |p: &mut Poses, part: &str, x: f32, y: f32, z: f32| {
-        let v = p.get(part);
-        v[0] += x;
-        v[1] += y;
-        v[2] += z;
-    };
     if crouching {
-        add(p, "body", 0.0, age, 0.0);
-        add(p, "head", 0.0, 2.0 * age, 0.0);
-        add(p, "tail1", 0.0, age, 0.0);
-        add(p, "tail2", 0.0, -4.0 * age, 2.0 * age);
-        p.xrot("tail1", PI / 2.0);
-        p.xrot("tail2", PI / 2.0);
+        p.get("body")[1] += age;
+        p.get("head")[1] += 2.0 * age;
+        let t1 = p.get("tail1");
+        t1[1] += age;
+        t1[3] = PI / 2.0;
+        let t2 = p.get("tail2");
+        t2[1] += -4.0 * age;
+        t2[2] += 2.0 * age;
+        t2[3] = PI / 2.0;
     } else if sprinting {
-        let y1 = p.get("tail1")[1];
-        p.get("tail2")[1] = y1;
-        add(p, "tail2", 0.0, 0.0, 2.0 * age);
-        p.xrot("tail1", PI / 2.0);
-        p.xrot("tail2", PI / 2.0);
+        let t1 = p.get("tail1");
+        let y1 = t1[1];
+        t1[3] = PI / 2.0;
+        let t2 = p.get("tail2");
+        t2[1] = y1;
+        t2[2] += 2.0 * age;
+        t2[3] = PI / 2.0;
     }
-    p.xrot("head", s.x_rot.to_radians());
-    p.yrot("head", s.y_rot.to_radians());
+    {
+        let h = p.get("head");
+        h[3] = s.x_rot.to_radians();
+        h[4] = s.y_rot.to_radians();
+    }
     let (pos, sp) = (s.pos, s.speed);
     if !sitting {
         if !baby {
             p.xrot("body", PI / 2.0);
         }
+        let phase = pos * 0.6662;
         if sprinting {
-            p.xrot("left_hind_leg", (pos * 0.6662).mcos() * sp);
-            p.xrot("right_hind_leg", (pos * 0.6662 + 0.3).mcos() * sp);
-            p.xrot("left_front_leg", (pos * 0.6662 + PI + 0.3).mcos() * sp);
-            p.xrot("right_front_leg", (pos * 0.6662 + PI).mcos() * sp);
+            p.xrot("left_hind_leg", phase.mcos() * sp);
+            p.xrot("right_hind_leg", (phase + 0.3).mcos() * sp);
+            p.xrot("left_front_leg", (phase + PI + 0.3).mcos() * sp);
+            p.xrot("right_front_leg", (phase + PI).mcos() * sp);
             p.xrot("tail2", 1.727_876_1 + PI / 10.0 * pos.mcos() * sp);
         } else {
-            p.xrot("left_hind_leg", (pos * 0.6662).mcos() * sp);
-            p.xrot("right_hind_leg", (pos * 0.6662 + PI).mcos() * sp);
-            p.xrot("left_front_leg", (pos * 0.6662 + PI).mcos() * sp);
-            p.xrot("right_front_leg", (pos * 0.6662).mcos() * sp);
+            let swing_a = phase.mcos() * sp;
+            let swing_b = (phase + PI).mcos() * sp;
+            p.xrot("left_hind_leg", swing_a);
+            p.xrot("right_hind_leg", swing_b);
+            p.xrot("left_front_leg", swing_b);
+            p.xrot("right_front_leg", swing_a);
             let swing = if crouching { 0.471_238_94 } else { PI / 4.0 };
             p.xrot("tail2", 1.727_876_1 + swing * pos.mcos() * sp);
         }
     } else if baby {
-        let x = p.get("body")[3] - 0.436_332_32;
-        p.xrot("body", x);
-        add(p, "body", 0.0, 1.25, 0.0);
-        add(p, "head", 0.0, 0.0, 0.75);
-        let t = p.get("tail1")[3] + 0.545_415_4;
-        p.xrot("tail1", t);
-        add(p, "tail1", 0.0, 4.0, -0.9);
-        add(p, "left_hind_leg", 0.0, 0.0, -0.9);
-        add(p, "right_hind_leg", 0.0, 0.0, -0.9);
+        let body = p.get("body");
+        body[3] -= 0.436_332_32;
+        body[1] += 1.25;
+        p.get("head")[2] += 0.75;
+        let t1 = p.get("tail1");
+        t1[3] += 0.545_415_4;
+        t1[1] += 4.0;
+        t1[2] += -0.9;
+        p.get("left_hind_leg")[2] += -0.9;
+        p.get("right_hind_leg")[2] += -0.9;
     } else {
-        p.xrot("body", PI / 4.0);
-        add(p, "body", 0.0, -4.0 * age, 5.0 * age);
-        add(p, "head", 0.0, -3.3 * age, age);
-        add(p, "tail1", 0.0, 8.0 * age, -2.0 * age);
-        add(p, "tail2", 0.0, 2.0 * age, -0.8 * age);
-        p.xrot("tail1", 1.727_876_1);
-        p.xrot("tail2", 2.670_354);
-        p.xrot("left_front_leg", -PI / 20.0);
-        add(p, "left_front_leg", 0.0, 2.0 * age, -2.0 * age);
-        p.xrot("right_front_leg", -PI / 20.0);
-        add(p, "right_front_leg", 0.0, 2.0 * age, -2.0 * age);
-        p.xrot("left_hind_leg", -PI / 2.0);
-        add(p, "left_hind_leg", 0.0, 3.0 * age, -4.0 * age);
-        p.xrot("right_hind_leg", -PI / 2.0);
-        add(p, "right_hind_leg", 0.0, 3.0 * age, -4.0 * age);
+        let body = p.get("body");
+        body[3] = PI / 4.0;
+        body[1] += -4.0;
+        body[2] += 5.0;
+        let head = p.get("head");
+        head[1] += -3.3;
+        head[2] += 1.0;
+        let t1 = p.get("tail1");
+        t1[1] += 8.0;
+        t1[2] += -2.0;
+        t1[3] = 1.727_876_1;
+        let t2 = p.get("tail2");
+        t2[1] += 2.0;
+        t2[2] += -0.8;
+        t2[3] = 2.670_354;
+        let lfl = p.get("left_front_leg");
+        lfl[3] = -PI / 20.0;
+        lfl[1] += 2.0;
+        lfl[2] += -2.0;
+        let rfl = p.get("right_front_leg");
+        rfl[3] = -PI / 20.0;
+        rfl[1] += 2.0;
+        rfl[2] += -2.0;
+        let lhl = p.get("left_hind_leg");
+        lhl[3] = -PI / 2.0;
+        lhl[1] += 3.0;
+        lhl[2] += -4.0;
+        let rhl = p.get("right_hind_leg");
+        rhl[3] = -PI / 2.0;
+        rhl[1] += 3.0;
+        rhl[2] += -4.0;
     }
     let lie = st.lie_down;
-    let lie_tail = st.lie_down_tail;
-    if lie > 0.0 && baby {
-        add(p, "body", 1.0, 0.0, 0.0);
-        let hx = p.get("head")[3];
-        p.xrot("head", rot_lerp(lie, hx, PI / 18.0));
-        let hz = p.get("head")[5];
-        p.zrot("head", rot_lerp(lie, hz, -PI * 5.0 / 12.0));
-        add(p, "head", 1.5, 0.75, -0.5);
-        p.xrot("right_front_leg", -PI / 4.0);
-        add(p, "right_front_leg", 3.5, -0.5, 0.0);
-        p.xrot("left_front_leg", -PI / 2.0);
-        add(p, "left_front_leg", 1.5, -1.0, -2.0);
-        p.xrot("right_hind_leg", PI * 2.0 / 9.0);
-        p.yrot("right_hind_leg", PI / 9.0);
-        p.zrot("right_hind_leg", -PI / 9.0);
-        add(p, "right_hind_leg", 2.5, -0.25, 0.5);
-        add(p, "left_hind_leg", 1.5, 0.0, -1.0);
-        let t = p.get("tail1");
-        let (tx, ty, tz) = (t[3], t[4], t[5]);
-        p.xrot("tail1", tx + rot_lerp(lie_tail, tx, -PI / 6.0));
-        p.yrot("tail1", ty + rot_lerp(lie_tail, ty, 0.0));
-        p.zrot("tail1", tz + rot_lerp(lie_tail, tz, -PI / 18.0));
-        add(p, "tail1", 1.0, 0.5, -0.25);
-    } else if lie > 0.0 {
-        let (hz, hy) = (p.get("head")[5], p.get("head")[4]);
-        p.zrot("head", rot_lerp(lie, hz, -1.270_796_3));
-        p.yrot("head", rot_lerp(lie, hy, 1.270_796_3));
-        p.xrot("left_front_leg", -1.270_796_3);
-        p.xrot("right_front_leg", -0.470_796_35);
-        p.zrot("right_front_leg", -0.2);
-        add(p, "right_front_leg", age, 0.0, 0.0);
-        p.xrot("left_hind_leg", -0.4);
-        p.xrot("right_hind_leg", 0.5);
-        p.zrot("right_hind_leg", -0.5);
-        add(p, "right_hind_leg", 0.8 * age, 2.0 * age, 0.0);
-        let (t1, t2) = (p.get("tail1")[3], p.get("tail2")[3]);
-        p.xrot("tail1", rot_lerp(lie_tail, t1, 0.8));
-        p.xrot("tail2", rot_lerp(lie_tail, t2, -0.4));
+    if lie > 0.0 {
+        let lie_tail = st.lie_down_tail;
+        if baby {
+            p.get("body")[0] += 1.0;
+            let h = p.get("head");
+            h[3] = rot_lerp(lie, h[3], PI / 18.0);
+            h[5] = rot_lerp(lie, h[5], -PI * 5.0 / 12.0);
+            h[0] += 1.5;
+            h[1] += 0.75;
+            h[2] += -0.5;
+            let rfl = p.get("right_front_leg");
+            rfl[3] = -PI / 4.0;
+            rfl[0] += 3.5;
+            rfl[1] += -0.5;
+            let lfl = p.get("left_front_leg");
+            lfl[3] = -PI / 2.0;
+            lfl[0] += 1.5;
+            lfl[1] += -1.0;
+            lfl[2] += -2.0;
+            let rhl = p.get("right_hind_leg");
+            rhl[3] = PI * 2.0 / 9.0;
+            rhl[4] = PI / 9.0;
+            rhl[5] = -PI / 9.0;
+            rhl[0] += 2.5;
+            rhl[1] += -0.25;
+            rhl[2] += 0.5;
+            let lhl = p.get("left_hind_leg");
+            lhl[0] += 1.5;
+            lhl[2] += -1.0;
+            let t = p.get("tail1");
+            let (tx, ty, tz) = (t[3], t[4], t[5]);
+            t[3] = tx + rot_lerp(lie_tail, tx, -PI / 6.0);
+            t[4] = ty + rot_lerp(lie_tail, ty, 0.0);
+            t[5] = tz + rot_lerp(lie_tail, tz, -PI / 18.0);
+            t[0] += 1.0;
+            t[1] += 0.5;
+            t[2] += -0.25;
+        } else {
+            let h = p.get("head");
+            h[5] = rot_lerp(lie, h[5], -1.270_796_3);
+            h[4] = rot_lerp(lie, h[4], 1.270_796_3);
+            p.xrot("left_front_leg", -1.270_796_3);
+            let rfl = p.get("right_front_leg");
+            rfl[3] = -0.470_796_35;
+            rfl[5] = -0.2;
+            rfl[0] += 1.0;
+            p.xrot("left_hind_leg", -0.4);
+            let rhl = p.get("right_hind_leg");
+            rhl[3] = 0.5;
+            rhl[5] = -0.5;
+            rhl[0] += 0.8;
+            rhl[1] += 2.0;
+            let t1 = p.get("tail1");
+            t1[3] = rot_lerp(lie_tail, t1[3], 0.8);
+            let t2 = p.get("tail2");
+            t2[3] = rot_lerp(lie_tail, t2[3], -0.4);
+        }
     }
     let relax = st.relax_one;
     if relax > 0.0 {
-        let hx = p.get("head")[3];
-        p.xrot("head", rot_lerp(relax, hx, -0.581_776_44));
+        let h = p.get("head");
+        h[3] = rot_lerp(relax, h[3], -0.581_776_44);
     }
 }
 

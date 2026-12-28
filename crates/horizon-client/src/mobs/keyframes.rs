@@ -77,9 +77,12 @@ impl Animation {
             seconds %= self.length;
         }
         for (bone, channels) in &self.bones {
+            if channels.is_empty() {
+                continue;
+            }
+            let p = poses.get(bone);
             for c in channels {
                 let v = sample(&c.keyframes, seconds, scale);
-                let p = poses.get(bone);
                 match c.target {
                     // ModelPart.offsetPos / offsetRotation / offsetScale.
                     Target::Position => {
@@ -102,6 +105,7 @@ impl Animation {
         }
     }
     /// KeyframeAnimation.applyWalk(pos, speed, speedFactor, scaleFactor).
+    #[inline]
     pub fn apply_walk(
         &self,
         pos: f32,
@@ -115,6 +119,7 @@ impl Animation {
         self.apply(time, scale, poses);
     }
 }
+#[inline(always)]
 fn catmullrom(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
     0.5 * (2.0 * p1
         + (p2 - p0) * t
@@ -122,12 +127,17 @@ fn catmullrom(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
         + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t)
 }
 /// KeyframeAnimation.Entry.apply interpolation.
+#[inline]
 fn sample(k: &[Keyframe], seconds: f32, scale: f32) -> [f32; 3] {
     if k.is_empty() {
         return [0.0; 3];
     }
     // Mth.binarySearch(0, len, i -> seconds <= k[i].time) - 1
-    let first = k.iter().position(|f| seconds <= f.time).unwrap_or(k.len());
+    let first = if k.len() > 8 {
+        k.partition_point(|f| !(seconds <= f.time))
+    } else {
+        k.iter().position(|f| seconds <= f.time).unwrap_or(k.len())
+    };
     let prev = first.saturating_sub(1);
     let next = (prev + 1).min(k.len() - 1);
     let delta = seconds - k[prev].time;
@@ -141,11 +151,19 @@ fn sample(k: &[Keyframe], seconds: f32, scale: f32) -> [f32; 3] {
         let p1 = k[prev].post;
         let p2 = k[next].post;
         let p3 = k[(next + 1).min(k.len() - 1)].post;
-        std::array::from_fn(|i| catmullrom(alpha, p0[i], p1[i], p2[i], p3[i]) * scale)
+        [
+            catmullrom(alpha, p0[0], p1[0], p2[0], p3[0]) * scale,
+            catmullrom(alpha, p0[1], p1[1], p2[1], p3[1]) * scale,
+            catmullrom(alpha, p0[2], p1[2], p2[2], p3[2]) * scale,
+        ]
     } else {
         let a = k[prev].post;
         let b = k[next].pre;
-        std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * alpha) * scale)
+        [
+            (a[0] + (b[0] - a[0]) * alpha) * scale,
+            (a[1] + (b[1] - a[1]) * alpha) * scale,
+            (a[2] + (b[2] - a[2]) * alpha) * scale,
+        ]
     }
 }
 /// AnimationState: a start time in ticks while started.
@@ -154,23 +172,28 @@ pub struct AnimationState {
     pub started: Option<f32>,
 }
 impl AnimationState {
+    #[inline]
     pub fn start(&mut self, age: f32) {
         self.started = Some(age);
     }
+    #[inline]
     pub fn start_if_stopped(&mut self, age: f32) {
         if self.started.is_none() {
             self.started = Some(age);
         }
     }
+    #[inline]
     pub fn stop(&mut self) {
         self.started = None;
     }
     /// `AnimationState.fastForward`: the animation is `ticks` further on.
+    #[inline]
     pub fn fast_forward(&mut self, ticks: i32) {
         if let Some(s) = &mut self.started {
             *s -= ticks as f32;
         }
     }
+    #[inline]
     pub fn animate_when(&mut self, condition: bool, age: f32) {
         if condition {
             self.start_if_stopped(age)
@@ -179,6 +202,7 @@ impl AnimationState {
         }
     }
     /// Milliseconds since the start at render time `age` (ticks + partial).
+    #[inline]
     pub fn millis(&self, age: f32) -> Option<i64> {
         self.started.map(|s| ((age - s) * 50.0) as i64)
     }

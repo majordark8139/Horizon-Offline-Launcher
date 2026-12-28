@@ -1,6 +1,6 @@
 //! Version-pinned tag codecs, resource-stack merging and dependency resolution.
 use super::{DecodeError, Object, optional, required};
-use horizon_core::random::java_string_hash;
+use horizon_core::{fast_hash::FxHashSet, random::java_string_hash};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -180,7 +180,7 @@ impl TagDefinitions {
             .into_iter()
             .map(|(key, children)| Ok((key, java_bucket_order(children, 4)?)))
             .collect::<Result<BTreeMap<_, _>, TagBuildError>>()?;
-        let mut visited = BTreeSet::new();
+        let mut visited = FxHashSet::default();
         let mut sorted = Vec::new();
         for name in order {
             visit(name, &edges, &mut visited, &mut sorted, 0)?;
@@ -201,7 +201,8 @@ impl TagDefinitions {
                 if entry.tag {
                     if let Some(children) = result.tags.get(&entry.id) {
                         for value in children {
-                            if seen.insert(value.clone()) {
+                            if !seen.contains(value) {
+                                seen.insert(value.clone());
                                 values.push(value.clone());
                             }
                         }
@@ -249,7 +250,7 @@ fn reaches(
 fn visit<'a>(
     name: &'a str,
     edges: &BTreeMap<&'a str, Vec<&'a str>>,
-    visited: &mut BTreeSet<&'a str>,
+    visited: &mut FxHashSet<&'a str>,
     sorted: &mut Vec<&'a str>,
     depth: usize,
 ) -> Result<(), TagBuildError> {
@@ -279,12 +280,14 @@ fn java_bucket_order<'a>(
     initial: usize,
 ) -> Result<Vec<&'a str>, TagBuildError> {
     let names: Vec<_> = names.into_iter().collect();
+    let hashes: Vec<u32> = names.iter().map(|n| hash(n)).collect();
     let mut capacity = initial;
     for count in 1..=names.len() {
-        let bucket = hash(names[count - 1]) as usize & (capacity - 1);
-        let collisions = names[..count]
+        let mask = capacity - 1;
+        let bucket = hashes[count - 1] as usize & mask;
+        let collisions = hashes[..count]
             .iter()
-            .filter(|name| hash(name) as usize & (capacity - 1) == bucket)
+            .filter(|&&h| h as usize & mask == bucket)
             .count();
         if collisions >= 9 {
             if capacity < 64 {
@@ -297,9 +300,10 @@ fn java_bucket_order<'a>(
             capacity *= 2;
         }
     }
-    let mut ordered = names;
-    ordered.sort_by_key(|name| hash(name) as usize & (capacity - 1));
-    Ok(ordered)
+    let mask = capacity - 1;
+    let mut indices: Vec<usize> = (0..names.len()).collect();
+    indices.sort_by_key(|&i| hashes[i] as usize & mask);
+    Ok(indices.into_iter().map(|i| names[i]).collect())
 }
 
 #[cfg(test)]

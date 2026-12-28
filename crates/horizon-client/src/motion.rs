@@ -119,10 +119,11 @@ impl MotionResources {
                 .cloned()
                 .collect())
         };
+        let climbable = tag("minecraft:climbable")?;
         let climbing = ClimbingRegistry::new(
             assets.registry,
             &tag("minecraft:trapdoors")?,
-            &tag("minecraft:climbable")?,
+            &climbable,
             &tag("minecraft:can_glide_through")?,
         )?;
         Ok(Self {
@@ -135,7 +136,7 @@ impl MotionResources {
                 walls: tag("minecraft:walls")?,
                 suppresses_bounce: tag("minecraft:suppresses_bounce")?,
             })?,
-            climbable: tag("minecraft:climbable")?,
+            climbable,
             causes_suffocation: tag("minecraft:causes_suffocation")?,
             soul_speed_blocks: tag("minecraft:soul_speed_blocks")?,
             climbing,
@@ -639,6 +640,7 @@ impl PlayerMotion {
         })
     }
     /// LivingEntity.aiStep: speeds too small to matter stop.
+    #[inline]
     fn drop_tiny_velocity(&mut self) {
         let v = &mut self.velocity;
         if v.x * v.x + v.z * v.z < 9.0e-6 {
@@ -651,19 +653,23 @@ impl PlayerMotion {
     /// `Entity.getTicksRequiredToFreeze`.
     pub const TICKS_REQUIRED_TO_FREEZE: i32 = 140;
     /// `Entity.getPercentFrozen`.
+    #[inline]
     pub fn percent_frozen(&self) -> f32 {
         self.ticks_frozen.min(Self::TICKS_REQUIRED_TO_FREEZE) as f32
             / Self::TICKS_REQUIRED_TO_FREEZE as f32
     }
     /// `Entity.isFullyFrozen`.
+    #[inline]
     pub fn is_fully_frozen(&self) -> bool {
         self.ticks_frozen >= Self::TICKS_REQUIRED_TO_FREEZE
     }
     /// `LivingEntity.canFreeze`: not a spectator, no freeze-immune armor.
+    #[inline]
     pub fn can_freeze(&self) -> bool {
         !self.spectator && !self.freeze_immune
     }
     /// What powder snow's contextual collision asks of the player.
+    #[inline]
     pub fn powder_snow_subject(&self) -> crate::collisions::PowderSnowSubject {
         crate::collisions::PowderSnowSubject {
             fall_distance: self.fall_distance,
@@ -895,20 +901,26 @@ impl PlayerMotion {
             .get_instance(Some(key))
             .map_err(attribute_error)?
             .ok_or("player has no movement speed")?;
-        let modifier = Modifier::new(
-            "minecraft:sprinting",
-            f64::from(0.3_f32),
-            Operation::AddMultipliedTotal,
-        )?;
-        self.attributes
-            .edit(&handle, |value, observer| {
-                value.remove(modifier.id(), observer)?;
-                if sprinting {
-                    value.add_transient(modifier, observer)?;
-                }
-                Ok(())
-            })
-            .map_err(attribute_error)?;
+        if sprinting {
+            let modifier = Modifier::new(
+                "minecraft:sprinting",
+                f64::from(0.3_f32),
+                Operation::AddMultipliedTotal,
+            )?;
+            self.attributes
+                .edit(&handle, |value, observer| {
+                    value.remove(modifier.id(), observer)?;
+                    value.add_transient(modifier, observer)
+                })
+                .map_err(attribute_error)?;
+        } else {
+            self.attributes
+                .edit(&handle, |value, observer| {
+                    value.remove("minecraft:sprinting", observer)?;
+                    Ok(())
+                })
+                .map_err(attribute_error)?;
+        }
         Ok(())
     }
     /// Whether the movement speed has the `minecraft:sprinting` modifier.
@@ -1031,6 +1043,7 @@ enum TickInput {
     PreparedLocal { direction: [f32; 2], jumping: bool },
 }
 impl MotionWorld<'_, '_, '_> {
+    #[inline]
     fn context(&self) -> CollisionContext<'static> {
         CollisionContext::for_entity(
             CollisionEntity {
@@ -1042,6 +1055,7 @@ impl MotionWorld<'_, '_, '_> {
             false,
         )
     }
+    #[inline]
     fn collisions(&self) -> SceneCollisions<'_, '_> {
         SceneCollisions {
             world: self.scene,
@@ -1049,6 +1063,7 @@ impl MotionWorld<'_, '_, '_> {
             subject: Some(self.player.powder_snow_subject()),
         }
     }
+    #[inline]
     fn movement_collisions(
         &self,
     ) -> crate::collisions::EntityCollisions<'_, SceneCollisions<'_, '_>> {
@@ -1072,6 +1087,7 @@ impl MotionWorld<'_, '_, '_> {
             },
         )?)
     }
+    #[inline]
     fn block(&self, p: BlockPos) -> BlockStateId {
         self.scene.block(p.x, p.y, p.z)
     }
@@ -1088,6 +1104,7 @@ impl MotionWorld<'_, '_, '_> {
             offset,
         )?)
     }
+    #[inline]
     fn location(&self) -> MovementLocation {
         MovementLocation {
             position: self.player.position,
@@ -1378,14 +1395,16 @@ impl MotionWorld<'_, '_, '_> {
             self.player.ticks_frozen = (self.player.ticks_frozen - 2).max(0);
         }
         self.player.remove_frost()?;
-        let on = self.support(movement_support::LEGACY_SUPPORT_OFFSET)?;
-        let on_air = self.assets.registry.state(self.block(on)).is_none_or(|s| {
-            matches!(
-                s.name.as_str(),
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-            )
-        });
-        self.player.try_add_frost(on_air)?;
+        if self.player.ticks_frozen > 0 {
+            let on = self.support(movement_support::LEGACY_SUPPORT_OFFSET)?;
+            let on_air = self.assets.registry.state(self.block(on)).is_none_or(|s| {
+                matches!(
+                    s.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                )
+            });
+            self.player.try_add_frost(on_air)?;
+        }
         self.update_soul_speed_block()?;
         if self.player.health.tick_count % 40 == 0
             && self.player.is_fully_frozen()
@@ -1475,13 +1494,13 @@ impl MotionWorld<'_, '_, '_> {
         (p.position, p.ground, p.collision) = (position, ground, collision);
         (p.history, p.fall_distance, p.steps) = (history, fall_distance, steps);
         // The wall hit is the server's own: its sound and damage events stay.
-        let kept: Vec<_> = p
-            .wall_hit_events
-            .take()
-            .map(|span| p.events.drain(span).collect())
-            .unwrap_or_default();
-        p.events.truncate(events);
-        p.events.extend(kept);
+        if let Some(span) = p.wall_hit_events.take() {
+            let kept: Vec<_> = p.events.drain(span).collect();
+            p.events.truncate(events);
+            p.events.extend(kept);
+        } else {
+            p.events.truncate(events);
+        }
         travelled
     }
     /// `LivingEntity.checkAutoSpinAttack`: the first living entity in the
@@ -1546,18 +1565,37 @@ impl MotionWorld<'_, '_, '_> {
     }
     fn effects_from_blocks(&mut self, damage_only: bool) -> Result<()> {
         use horizon_world::entity_move::MovementRecord;
-        let mut movements: Vec<MovementRecord> =
-            self.player.history.records().iter().copied().collect();
+        // isAffectedByBlocks: no physics for spectators (still clears history).
+        if self.player.spectator {
+            self.player.history.clear();
+            return Ok(());
+        }
+        #[derive(Default)]
+        struct BlockEffectScratch {
+            movements: Vec<MovementRecord>,
+            visited: crate::fast_hash::FxHashSet<i64>,
+            entered: Vec<(i32, BlockPos)>,
+            hits: Vec<(i32, BlockPos, BlockStateId)>,
+        }
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<BlockEffectScratch> =
+                std::cell::RefCell::new(BlockEffectScratch::default());
+        }
+        let mut scratch = SCRATCH.with_borrow_mut(std::mem::take);
+        scratch.movements.clear();
+        scratch
+            .movements
+            .extend(self.player.history.records().iter().copied());
         self.player.history.clear();
         let position = self.player.position;
-        match movements.last() {
-            None => movements.push(MovementRecord {
+        match scratch.movements.last() {
+            None => scratch.movements.push(MovementRecord {
                 from: self.player.old_position,
                 to: position,
                 original: None,
             }),
             Some(last) if last.to.distance_squared(position) > f64::from(9.999_999_4e-11_f32) => {
-                movements.push(MovementRecord {
+                scratch.movements.push(MovementRecord {
                     from: last.to,
                     to: position,
                     original: None,
@@ -1565,141 +1603,167 @@ impl MotionWorld<'_, '_, '_> {
             }
             _ => {}
         }
-        // isAffectedByBlocks: no physics for spectators.
-        if self.player.spectator {
-            return Ok(());
-        }
-        // Block.stepOn for the block under an entity on the ground:
-        // MagmaBlock's hot floor hurts unless it steps carefully (sneaks).
-        if self.player.ground.on_ground {
-            let on = self.legacy_on_position()?;
-            let under = self.assets.registry.state(self.block(on));
-            if let Some(block) = under {
-                crate::block_contact::emit(crate::block_contact::Event::StepOn(
-                    crate::block_contact::Contact {
-                        entity: self.player.entity_id,
-                        kind: "minecraft:player",
-                        block: &block.name,
-                        state: self.block(on),
-                        position: on,
-                    },
-                ));
-            }
-            let magma = under.is_some_and(|s| s.name == "minecraft:magma_block");
-            let slime = under.is_some_and(|s| s.name == "minecraft:slime_block");
-            if magma && !self.player.shift_key_down {
-                self.environment_hurt("minecraft:hot_floor", 1.0)?;
-            }
-            // TurtleEggBlock.stepOn: a step that is not careful may break an egg.
-            if !self.player.shift_key_down {
+        let result = (|| -> Result<()> {
+            // Block.stepOn for the block under an entity on the ground:
+            // MagmaBlock's hot floor hurts unless it steps carefully (sneaks).
+            if self.player.ground.on_ground {
+                let on = self.legacy_on_position()?;
                 let state = self.block(on);
-                self.resources
-                    .landing
-                    .step_on(
-                        self,
-                        state,
-                        on,
-                        horizon_world::block_landing::LandingEntityKind::Player,
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-            // SlimeBlock.stepOn: a slow walk on slime drags the horizontal
-            // speed (the client moves its own player, so not the server's copy).
-            if slime && !damage_only && !self.player.shift_key_down {
-                let abs_delta_y = self.player.velocity.y.abs();
-                if abs_delta_y < 0.1 {
-                    let scale = 0.4 + abs_delta_y * 0.2;
-                    self.player.velocity.x *= scale;
-                    self.player.velocity.z *= scale;
+                let under = self.assets.registry.state(state);
+                if let Some(block) = under {
+                    crate::block_contact::emit(crate::block_contact::Event::StepOn(
+                        crate::block_contact::Contact {
+                            entity: self.player.entity_id,
+                            kind: "minecraft:player",
+                            block: &block.name,
+                            state,
+                            position: on,
+                        },
+                    ));
                 }
-            }
-        }
-        let mut visited = crate::fast_hash::FxHashSet::default();
-        let mut entered = Vec::new();
-        for movement in &movements {
-            let mut from = movement.from;
-            let delta = movement.to.subtract(movement.from);
-            let mut budget = 16;
-            match movement.original {
-                Some(original) if delta.length_squared() > 0.0 => {
-                    for axis in Axis::step_order(original) {
-                        let step = delta.component(axis);
-                        if step != 0.0 {
-                            let to = from.relative(
-                                match axis {
-                                    Axis::X => Direction::East,
-                                    Axis::Y => Direction::Up,
-                                    Axis::Z => Direction::South,
-                                },
-                                step,
-                            );
-                            budget -= self.check_inside_blocks(
-                                from,
-                                to,
-                                &mut visited,
-                                &mut entered,
-                                budget,
-                                damage_only,
-                            )?;
-                            from = to;
-                        }
+                let magma = under.is_some_and(|s| s.name == "minecraft:magma_block");
+                let slime = under.is_some_and(|s| s.name == "minecraft:slime_block");
+                if magma && !self.player.shift_key_down {
+                    self.environment_hurt("minecraft:hot_floor", 1.0)?;
+                }
+                // TurtleEggBlock.stepOn: a step that is not careful may break an egg.
+                if !self.player.shift_key_down {
+                    self.resources
+                        .landing
+                        .step_on(
+                            self,
+                            state,
+                            on,
+                            horizon_world::block_landing::LandingEntityKind::Player,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                // SlimeBlock.stepOn: a slow walk on slime drags the horizontal
+                // speed (the client moves its own player, so not the server's copy).
+                if slime && !damage_only && !self.player.shift_key_down {
+                    let abs_delta_y = self.player.velocity.y.abs();
+                    if abs_delta_y < 0.1 {
+                        let scale = 0.4 + abs_delta_y * 0.2;
+                        self.player.velocity.x *= scale;
+                        self.player.velocity.z *= scale;
                     }
                 }
-                _ => {
-                    budget -= self.check_inside_blocks(
-                        movement.from,
+            }
+            scratch.visited.clear();
+            scratch.entered.clear();
+            for idx in 0..scratch.movements.len() {
+                let movement = scratch.movements[idx];
+                let mut from = movement.from;
+                let delta = movement.to.subtract(movement.from);
+                let mut budget = 16;
+                match movement.original {
+                    Some(original) if delta.length_squared() > 0.0 => {
+                        for axis in Axis::step_order(original) {
+                            let step = delta.component(axis);
+                            if step != 0.0 {
+                                let to = from.relative(
+                                    match axis {
+                                        Axis::X => Direction::East,
+                                        Axis::Y => Direction::Up,
+                                        Axis::Z => Direction::South,
+                                    },
+                                    step,
+                                );
+                                budget -= self.check_inside_blocks(
+                                    from,
+                                    to,
+                                    &mut scratch.visited,
+                                    &mut scratch.entered,
+                                    &mut scratch.hits,
+                                    budget,
+                                    damage_only,
+                                )?;
+                                from = to;
+                            }
+                        }
+                    }
+                    _ => {
+                        budget -= self.check_inside_blocks(
+                            movement.from,
+                            movement.to,
+                            &mut scratch.visited,
+                            &mut scratch.entered,
+                            &mut scratch.hits,
+                            16,
+                            damage_only,
+                        )?;
+                    }
+                }
+                if budget <= 0 {
+                    self.check_inside_blocks(
                         movement.to,
-                        &mut visited,
-                        &mut entered,
-                        16,
+                        movement.to,
+                        &mut scratch.visited,
+                        &mut scratch.entered,
+                        &mut scratch.hits,
+                        1,
                         damage_only,
                     )?;
                 }
             }
-            if budget <= 0 {
-                self.check_inside_blocks(
-                    movement.to,
-                    movement.to,
-                    &mut visited,
-                    &mut entered,
-                    1,
-                    damage_only,
-                )?;
+            // InsideBlockEffectApplier.StepBasedCollector: the blocks entered
+            // at one step (a sweep iteration differing from the last) form a
+            // group whose EXTINGUISH callbacks (the game destroys those blocks if
+            // the player burns), FREEZE and EXTINGUISH apply once, in order.
+            if !scratch.entered.is_empty() {
+                let mut last_step = -1;
+                let mut groups = 0;
+                for (index, &(step, p)) in scratch.entered.iter().enumerate() {
+                    if index == 0 || step != last_step {
+                        groups += 1;
+                        last_step = step;
+                    }
+                    // A later group finds the fire already out.
+                    if groups == 1 && self.player.fire_ticks > 0 && !self.player.spectator {
+                        self.player
+                            .events
+                            .push(MotionEvent::PowderSnowMelt { pos: p });
+                    }
+                }
+                if groups > 0 {
+                    // InsideBlockEffectType.EXTINGUISH: Entity.clearFire.
+                    self.player.fire_ticks = self.player.fire_ticks.min(0);
+                }
+                for _ in 0..groups {
+                    if self.player.health.dead_or_dying() {
+                        break;
+                    }
+                    self.player.in_powder_snow = true;
+                    if self.player.can_freeze() {
+                        self.player.ticks_frozen = (self.player.ticks_frozen + 1)
+                            .min(PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
+                    }
+                }
             }
+            Ok(())
+        })();
+        scratch.movements.clear();
+        scratch.visited.clear();
+        scratch.entered.clear();
+        scratch.hits.clear();
+        if scratch.movements.capacity() > 64 {
+            scratch.movements.shrink_to(64);
         }
-        // InsideBlockEffectApplier.StepBasedCollector: the blocks entered
-        // at one step (a sweep iteration differing from the last) form a
-        // group whose EXTINGUISH callbacks (the game destroys those blocks if
-        // the player burns), FREEZE and EXTINGUISH apply once, in order.
-        let mut last_step = -1;
-        let mut groups = 0;
-        for (index, &(step, p)) in entered.iter().enumerate() {
-            if index == 0 || step != last_step {
-                groups += 1;
-                last_step = step;
-            }
-            // A later group finds the fire already out.
-            if groups == 1 && self.player.fire_ticks > 0 && !self.player.spectator {
-                self.player
-                    .events
-                    .push(MotionEvent::PowderSnowMelt { pos: p });
-            }
+        if scratch.visited.capacity() > 128 {
+            scratch.visited.shrink_to(128);
         }
-        if groups > 0 {
-            // InsideBlockEffectType.EXTINGUISH: Entity.clearFire.
-            self.player.fire_ticks = self.player.fire_ticks.min(0);
+        if scratch.entered.capacity() > 64 {
+            scratch.entered.shrink_to(64);
         }
-        for _ in 0..groups {
-            if self.player.health.dead_or_dying() {
-                break;
-            }
-            self.player.in_powder_snow = true;
-            if self.player.can_freeze() {
-                self.player.ticks_frozen =
-                    (self.player.ticks_frozen + 1).min(PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
-            }
+        if scratch.hits.capacity() > 128 {
+            scratch.hits.shrink_to(128);
         }
-        Ok(())
+        SCRATCH.with_borrow_mut(|slot| {
+            if scratch.visited.capacity() >= slot.visited.capacity() {
+                *slot = scratch;
+            }
+        });
+        result
     }
     /// The block effects and the frost of a window's own player while a vehicle carries it. Its
     /// client does not travel (`passenger_pose_tick` is all it runs), but `LivingEntity.aiStep`
@@ -1723,12 +1787,14 @@ impl MotionWorld<'_, '_, '_> {
     }
     /// `Entity.checkInsideBlocks(from, to, ...)`: the blocks the box at `to`
     /// sweeps through from `from`; returns the iterations used plus one.
+    #[allow(clippy::too_many_arguments)]
     fn check_inside_blocks(
         &mut self,
         from: Vec3,
         to: Vec3,
         visited: &mut crate::fast_hash::FxHashSet<i64>,
         entered: &mut Vec<(i32, BlockPos)>,
+        hits: &mut Vec<(i32, BlockPos, BlockStateId)>,
         max_iterations: i32,
         damage_only: bool,
     ) -> Result<i32> {
@@ -1741,13 +1807,14 @@ impl MotionWorld<'_, '_, '_> {
         // crosses as precise.
         let far = 0.999_990_000_000_252_6_f64;
         let moved_far = from.distance_squared(to) > far * far;
-        let mut hits = Vec::new();
+        hits.clear();
         let mut iterations = 0;
         let alive = !self.player.health.dead_or_dying();
         // Nothing below changes a block, so each is read once, as the sweep
         // visits it, and air (`state.isAir()`, the most of a path) is
         // passed over there instead of being kept for the loop.
         let (scene, registry) = (&*self.scene, self.assets.registry);
+        let mut last_air: Option<BlockStateId> = None;
         horizon_core::geometry::sweep_intersected_blocks(
             from,
             to,
@@ -1759,20 +1826,34 @@ impl MotionWorld<'_, '_, '_> {
                 }
                 iterations = iteration;
                 let state = scene.block(p.x, p.y, p.z);
-                let air = registry.state(state).is_none_or(|d| {
-                    matches!(
-                        d.name.as_str(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    )
-                });
-                if !air {
-                    hits.push((iteration, p, state));
+                if last_air != Some(state) {
+                    let air = registry.state(state).is_none_or(|d| {
+                        matches!(
+                            d.name.as_str(),
+                            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                        )
+                    });
+                    if air {
+                        last_air = Some(state);
+                    } else {
+                        hits.push((iteration, p, state));
+                    }
                 }
                 true
             },
         )
         .map_err(|e| format!("block sweep: {e:?}"))?;
-        for (step, p, state) in hits {
+        if hits.is_empty() {
+            return Ok(iterations + 1);
+        }
+        thread_local! {
+            static FULL_BLOCK_SHAPE: VoxelShape = VoxelShape::block();
+        }
+        for &(step, p, state) in hits.iter() {
+            let packed = p.pack();
+            if visited.contains(&packed) {
+                continue;
+            }
             let Some(definition) = self.assets.registry.state(state) else {
                 continue;
             };
@@ -1784,11 +1865,9 @@ impl MotionWorld<'_, '_, '_> {
             let content_top = match name {
                 "minecraft:lava_cauldron" => Some(15.0 / 16.0),
                 "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => {
-                    let level = self
-                        .assets
-                        .registry
-                        .state(state)
-                        .and_then(|s| s.properties.get("level"))
+                    let level = definition
+                        .properties
+                        .get("level")
                         .and_then(|l| l.parse::<u8>().ok())
                         .unwrap_or(1);
                     Some((6.0 + 3.0 * f64::from(level)) / 16.0)
@@ -1811,7 +1890,9 @@ impl MotionWorld<'_, '_, '_> {
                     p,
                     &context,
                 )?;
-                powder_snow && (shape.is_empty() || shape.boxes() == VoxelShape::block().boxes())
+                (powder_snow
+                    && (shape.is_empty()
+                        || FULL_BLOCK_SHAPE.with(|b| shape.boxes() == b.boxes())))
                     || {
                         let offset = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
                         let mut boxes: Vec<_> = shape.moved(offset).boxes().to_vec();
@@ -1829,7 +1910,8 @@ impl MotionWorld<'_, '_, '_> {
                             .collided_along_vector(to.subtract(from), &boxes)
                     }
             };
-            if inside && visited.insert(p.pack()) {
+            if inside {
+                visited.insert(packed);
                 crate::block_contact::emit(crate::block_contact::Event::Inside(
                     crate::block_contact::Contact {
                         entity: self.player.entity_id,
@@ -1852,11 +1934,9 @@ impl MotionWorld<'_, '_, '_> {
                         self.player.events.push(MotionEvent::InsideWitherRose);
                     }
                     "minecraft:campfire" | "minecraft:soul_campfire" => {
-                        let lit = self
-                            .assets
-                            .registry
-                            .state(state)
-                            .and_then(|s| s.properties.get("lit"))
+                        let lit = definition
+                            .properties
+                            .get("lit")
                             .is_some_and(|v| v == "true");
                         let damage = if name == "minecraft:campfire" {
                             1.0
@@ -2239,24 +2319,30 @@ impl MotionWorld<'_, '_, '_> {
 }
 impl ClimbingWorld for MotionWorld<'_, '_, '_> {
     type Error = std::convert::Infallible;
+    #[inline]
     fn is_spectator(&mut self) -> std::result::Result<bool, Self::Error> {
         Ok(self.player.spectator)
     }
+    #[inline]
     fn block_position(&mut self) -> std::result::Result<BlockPos, Self::Error> {
         Ok(BlockPos::containing(self.player.position))
     }
+    #[inline]
     fn in_block_state(&mut self) -> std::result::Result<BlockStateId, Self::Error> {
         Ok(self.block(BlockPos::containing(self.player.position)))
     }
+    #[inline]
     fn is_fall_flying(&mut self) -> std::result::Result<bool, Self::Error> {
         Ok(self.player.fall_flying)
     }
+    #[inline]
     fn block_state(
         &mut self,
         position: BlockPos,
     ) -> std::result::Result<BlockStateId, Self::Error> {
         Ok(self.block(position))
     }
+    #[inline]
     fn set_last_climbable_position(&mut self, position: BlockPos) {
         self.player.last_climbable = Some(position);
     }
@@ -2272,13 +2358,15 @@ impl crate::auto_jump::AutoJumpWorld for MotionWorld<'_, '_, '_> {
     fn collision_boxes(&mut self, bounds: Aabb) -> Result<Vec<Aabb>> {
         // EntityGetter.getEntityCollisions queries with a small inflation, and
         // CollisionGetter.getCollisions returns these before block shapes.
-        let query = bounds.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-        let mut boxes: Vec<_> = self
-            .entities
-            .iter()
-            .copied()
-            .filter(|b| b.intersects(query))
-            .collect();
+        let mut boxes = Vec::new();
+        if !self.entities.is_empty() {
+            let query = bounds.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+            for &b in self.entities {
+                if b.intersects(query) {
+                    boxes.push(b);
+                }
+            }
+        }
         let context = self.context();
         let mut scene = self.collisions();
         for hit in horizon_world::block_collision_scan::BlockCollisionScan::new(
@@ -2294,33 +2382,43 @@ impl crate::auto_jump::AutoJumpWorld for MotionWorld<'_, '_, '_> {
 // are supplied by their eventual runtime bindings.
 impl MovementStatisticsWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
+    #[inline]
     fn passenger(&mut self) -> Result<bool> {
         Ok(false)
     }
+    #[inline]
     fn swimming(&mut self) -> Result<bool> {
         Ok(self.player.swimming)
     }
+    #[inline]
     fn eyes_in_water(&mut self) -> Result<bool> {
         Ok(self.player.is_eye_in_fluid(WATER))
     }
+    #[inline]
     fn in_water(&mut self) -> Result<bool> {
         Ok(self.player.fluids.was_touching_water)
     }
+    #[inline]
     fn on_climbable(&mut self) -> Result<bool> {
         self.climbable()
     }
+    #[inline]
     fn on_ground(&mut self) -> Result<bool> {
         Ok(self.player.ground.on_ground)
     }
+    #[inline]
     fn sprinting(&mut self) -> Result<bool> {
         Ok(self.player.sprinting)
     }
+    #[inline]
     fn crouching(&mut self) -> Result<bool> {
         Ok(self.player.pose == crate::pose::Pose::Crouching)
     }
+    #[inline]
     fn fall_flying(&mut self) -> Result<bool> {
         Ok(false)
     }
+    #[inline]
     fn award(&mut self, stat: MovementStat, amount: i32) -> Result<()> {
         self.player
             .events
@@ -2330,6 +2428,7 @@ impl MovementStatisticsWorld for MotionWorld<'_, '_, '_> {
             }));
         Ok(())
     }
+    #[inline]
     fn exhaust(&mut self, amount: f32) -> Result<()> {
         self.player.cause_food_exhaustion(amount);
         Ok(())
@@ -2337,46 +2436,57 @@ impl MovementStatisticsWorld for MotionWorld<'_, '_, '_> {
 }
 impl MovementBlockProvider for MotionWorld<'_, '_, '_> {
     type Error = io::Error;
+    #[inline]
     fn movement_block_state(&mut self, p: BlockPos) -> io::Result<BlockStateId> {
         Ok(self.block(p))
     }
 }
 impl EdgeBackoffWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
+    #[inline]
     fn max_up_step(&mut self) -> Result<f32> {
         Ok(self.player.attribute("minecraft:step_height")? as f32)
     }
+    #[inline]
     fn staying_on_ground_surface(&mut self) -> Result<bool> {
         Ok(self.player.shift_key_down)
     }
+    #[inline]
     fn on_ground(&mut self) -> Result<bool> {
         Ok(self.player.ground.on_ground)
     }
+    #[inline]
     fn no_collision(&mut self, bounds: Aabb) -> Result<bool> {
         self.no_player_collision(bounds)
     }
 }
 impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
+    #[inline]
     fn no_physics(&self) -> bool {
         self.player.spectator
     }
+    #[inline]
     fn position(&self) -> Vec3 {
         self.player.position
     }
+    #[inline]
     fn set_position(&mut self, p: Vec3) -> Result<()> {
         self.player.position = p;
         Ok(())
     }
+    #[inline]
     fn record_movement(&mut self, mover: MoverType, movement: Vec3) -> Result<()> {
         self.player
             .events
             .push(MotionEvent::Recorded { mover, movement });
         Ok(())
     }
+    #[inline]
     fn collision_flags(&self) -> CollisionFlags {
         self.player.collision
     }
+    #[inline]
     fn set_collision_flags(&mut self, value: CollisionFlags) {
         self.player.collision = value;
     }
@@ -2389,15 +2499,19 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
             .piston
             .limit(movement, || Ok::<i64, Box<dyn std::error::Error>>(time))
     }
+    #[inline]
     fn stuck_multiplier(&self) -> Vec3 {
         self.player.stuck_multiplier
     }
+    #[inline]
     fn set_stuck_multiplier(&mut self, value: Vec3) {
         self.player.stuck_multiplier = value;
     }
+    #[inline]
     fn velocity(&mut self) -> Result<Vec3> {
         Ok(self.player.velocity)
     }
+    #[inline]
     fn set_velocity(&mut self, value: Vec3) -> Result<()> {
         self.player.velocity = value;
         Ok(())
@@ -2430,6 +2544,7 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
             },
         )?)
     }
+    #[inline]
     fn fall_distance(&self) -> f64 {
         self.player.fall_distance
     }
@@ -2438,25 +2553,44 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         // block, not their collider; ClipContext.Fluid.WATER: the water's shape.
         // Both shapes are queried for every visited block (the water's first
         // query fixes its cached shape), either one hitting ends the ray.
+        thread_local! {
+            static FULL_BLOCK: VoxelShape = VoxelShape::block();
+        }
+        let mut last_non_reset: Option<BlockStateId> = None;
         let hit = traverse_blocks(from, to, 1_000_000, |p| {
             let water = match self.water_clip(from, to, p) {
                 Ok(hit) => hit,
                 Err(e) => return Some(Err(e)),
             };
-            let name = &self.assets.registry.state(self.block(p)).unwrap().name;
-            let reset = self.resources.fall_reset.contains(name)
-                && VoxelShape::block().clip(from, to, p).is_some();
-            (water || reset).then_some(Ok(()))
+            if water {
+                return Some(Ok(()));
+            }
+            let state = self.block(p);
+            if last_non_reset == Some(state) {
+                return None;
+            }
+            let name = &self.assets.registry.state(state).unwrap().name;
+            if self.resources.fall_reset.contains(name) {
+                if FULL_BLOCK.with(|b| b.clip(from, to, p).is_some()) {
+                    return Some(Ok(()));
+                }
+            } else {
+                last_non_reset = Some(state);
+            }
+            None
         })?;
         hit.transpose().map(|h| h.is_some())
     }
+    #[inline]
     fn reset_fall_distance(&mut self) -> Result<()> {
         self.player.fall_distance = 0.0;
         Ok(())
     }
+    #[inline]
     fn movement_history(&mut self) -> &mut MovementHistory {
         &mut self.player.history
     }
+    #[inline]
     fn locally_authoritative(&mut self) -> Result<bool> {
         Ok(!self.player.server_copy)
     }
@@ -2485,6 +2619,7 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     }
     /// `LocalPlayer.isHorizontalCollisionMinor`: the move that hit a wall was
     /// within 8 degrees of the direction the input asked for.
+    #[inline]
     fn minor_horizontal_collision(&mut self, movement: Vec3) -> Result<bool> {
         Ok(horizontal_collision_minor(
             self.player.yaw,
@@ -2492,12 +2627,15 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
             movement,
         ))
     }
+    #[inline]
     fn legacy_on_position(&mut self) -> Result<BlockPos> {
         self.support(movement_support::LEGACY_SUPPORT_OFFSET)
     }
+    #[inline]
     fn block_state(&mut self, p: BlockPos) -> Result<BlockStateId> {
         Ok(self.block(p))
     }
+    #[inline]
     fn on_ground(&mut self) -> Result<bool> {
         Ok(self.player.ground.on_ground)
     }
@@ -2534,9 +2672,11 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         });
         horizon_world::living_landing::check_living_fall_damage(self, dy, grounded, state, position)
     }
+    #[inline]
     fn removed(&mut self) -> Result<bool> {
         Ok(false)
     }
+    #[inline]
     fn can_simulate(&mut self) -> Result<bool> {
         Ok(true)
     }
@@ -2553,12 +2693,15 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
         };
         movement_restitution::restitute_movement(self, input)
     }
+    #[inline]
     fn client_side(&mut self) -> Result<bool> {
         Ok(false)
     }
+    #[inline]
     fn movement_emission(&mut self) -> Result<MovementEmission> {
         <Self as MovementEmissionWorld>::movement_emission(self)
     }
+    #[inline]
     fn passenger(&mut self) -> Result<bool> {
         Ok(false)
     }
@@ -2566,6 +2709,7 @@ impl EntityMoveWorld for MotionWorld<'_, '_, '_> {
     /// only once the walked distance passes `nextStep`. Emitting on every
     /// move played a step sound each tick, even standing still on the
     /// ground (gravity moves the player every tick), as an endless loop.
+    #[inline]
     fn apply_movement_emission(
         &mut self,
         kind: MovementEmission,
@@ -2677,22 +2821,27 @@ impl MovementEmissionWorld for MotionWorld<'_, '_, '_> {
                 .state(above_state)
                 .ok_or("missing scene state")?
                 .name;
-            let combination = self.resources.combination_step_sound.contains(name);
-            if combination || self.resources.inside_step_sound.contains(name) {
-                self.player.events.push(MotionEvent::Emission {
-                    position: above,
-                    state: above_state,
-                    muffled: false,
-                });
-                if combination {
-                    // Entity.playCombinationStepSounds.
+            if !matches!(
+                name.as_str(),
+                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+            ) {
+                let combination = self.resources.combination_step_sound.contains(name);
+                if combination || self.resources.inside_step_sound.contains(name) {
                     self.player.events.push(MotionEvent::Emission {
-                        position,
-                        state,
-                        muffled: true,
+                        position: above,
+                        state: above_state,
+                        muffled: false,
                     });
+                    if combination {
+                        // Entity.playCombinationStepSounds.
+                        self.player.events.push(MotionEvent::Emission {
+                            position,
+                            state,
+                            muffled: true,
+                        });
+                    }
+                    stepped = true;
                 }
-                stepped = true;
             }
         }
         if !stepped {
@@ -2711,8 +2860,8 @@ impl MovementEmissionWorld for MotionWorld<'_, '_, '_> {
             .ok_or("missing scene state")?
             .name;
         let tick = self.player.health.tick_count;
-        if self.resources.crystal_sound.contains(name)
-            && tick >= self.player.last_crystal_sound_play_tick + 20
+        if tick >= self.player.last_crystal_sound_play_tick + 20
+            && self.resources.crystal_sound.contains(name)
         {
             // Entity.playAmethystStepSound (the level random stands in for
             // the entity's).
@@ -3005,6 +3154,10 @@ impl LivingMotionWorld for MotionWorld<'_, '_, '_> {
 
 /// `LocalPlayer.isHorizontalCollisionMinor` for the input `[xxa, zza]`.
 fn horizontal_collision_minor(yaw: f32, input: [f32; 2], movement: Vec3) -> bool {
+    let m_len = movement.x * movement.x + movement.z * movement.z;
+    if m_len < f64::from(1.0e-5_f32) || (input[0] == 0.0 && input[1] == 0.0) {
+        return false;
+    }
     let rad = yaw * (std::f32::consts::PI / 180.0);
     let sin = f64::from(horizon_core::geometry::trig::sin(f64::from(rad)));
     let cos = f64::from(horizon_core::geometry::trig::cos(f64::from(rad)));
@@ -3012,8 +3165,7 @@ fn horizontal_collision_minor(yaw: f32, input: [f32; 2], movement: Vec3) -> bool
     let global_x = xxa * cos - zza * sin;
     let global_z = zza * cos + xxa * sin;
     let a_len = global_x * global_x + global_z * global_z;
-    let m_len = movement.x * movement.x + movement.z * movement.z;
-    if a_len < f64::from(1.0e-5_f32) || m_len < f64::from(1.0e-5_f32) {
+    if a_len < f64::from(1.0e-5_f32) {
         return false;
     }
     let dot = global_x * movement.x + global_z * movement.z;

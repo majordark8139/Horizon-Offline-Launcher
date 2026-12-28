@@ -118,6 +118,7 @@ impl GoalSelector {
             .iter()
             .any(|g| g.running && g.goal.name() == name)
     }
+    #[inline]
     fn stop(&mut self, i: usize, m: &mut Mob, cx: &mut Cx) {
         if self.goals[i].running {
             self.goals[i].running = false;
@@ -126,9 +127,14 @@ impl GoalSelector {
     }
     /// GoalSelector.tick
     pub fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        for i in 0..self.goals.len() {
+        let len = self.goals.len();
+        if len == 0 {
+            return;
+        }
+        let disabled = self.disabled;
+        for i in 0..len {
             if self.goals[i].running
-                && (self.goals[i].goal.flags() & self.disabled != 0
+                && ((disabled != 0 && self.goals[i].goal.flags() & disabled != 0)
                     || !self.goals[i].goal.can_continue(m, cx))
             {
                 self.stop(i, m, cx);
@@ -139,31 +145,44 @@ impl GoalSelector {
                 *slot = None;
             }
         }
-        for i in 0..self.goals.len() {
+        for i in 0..len {
+            if self.goals[i].running {
+                continue;
+            }
             let flags = self.goals[i].goal.flags();
-            if self.goals[i].running || flags & self.disabled != 0 {
+            if disabled != 0 && flags & disabled != 0 {
                 continue;
             }
-            let replaceable =
-                (0..4)
-                    .filter(|b| flags & (1 << b) != 0)
-                    .all(|b| match self.locked[b] {
-                        None => true,
-                        Some(j) => {
-                            self.goals[j].goal.interruptable()
-                                && self.goals[i].priority < self.goals[j].priority
-                        }
-                    });
-            if !replaceable || !self.goals[i].goal.can_use(m, cx) {
-                continue;
-            }
-            for b in 0..4 {
-                if flags & (1 << b) != 0 {
-                    if let Some(j) = self.locked[b] {
-                        self.stop(j, m, cx);
+            let flag_bits = flags & 0x0F;
+            if flag_bits != 0 {
+                let mut replaceable = true;
+                let mut bits = flag_bits;
+                let prio = self.goals[i].priority;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if let Some(j) = self.locked[b]
+                        && (prio >= self.goals[j].priority || !self.goals[j].goal.interruptable())
+                    {
+                        replaceable = false;
+                        break;
                     }
-                    self.locked[b] = Some(i);
                 }
+                if !replaceable {
+                    continue;
+                }
+            }
+            if !self.goals[i].goal.can_use(m, cx) {
+                continue;
+            }
+            let mut bits = flag_bits;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(j) = self.locked[b] {
+                    self.stop(j, m, cx);
+                }
+                self.locked[b] = Some(i);
             }
             if !self.goals[i].running {
                 self.goals[i].running = true;
@@ -172,6 +191,7 @@ impl GoalSelector {
         }
         self.tick_running(m, cx, true);
     }
+    #[inline]
     pub fn tick_running(&mut self, m: &mut Mob, cx: &mut Cx, force: bool) {
         for g in &mut self.goals {
             if g.running && (force || g.goal.every_tick()) {
@@ -192,17 +212,22 @@ impl GoalSelector {
 /// RandomPos.moveUpToAboveSolid: out of the solid blocks, then up to
 /// `above` more blocks of air.
 fn move_up_to_above_solid(w: &MobWorld, mut p: [i32; 3], above: i32) -> [i32; 3] {
-    if !w.solid(p[0], p[1], p[2]) {
+    let Some(chunk) = w.world.chunks.get(&(p[0] >> 4, p[2] >> 4)) else {
+        return p;
+    };
+    let is_solid = |y: i32| w.data.state(chunk.block(p[0], y, p[2])).flags & super::data::SOLID != 0;
+    if !is_solid(p[1]) {
         return p;
     }
+    let top = w.world.top_y();
     p[1] += 1;
-    while p[1] < w.world.top_y() && w.solid(p[0], p[1], p[2]) {
+    while p[1] < top && is_solid(p[1]) {
         p[1] += 1;
     }
     let first = p[1];
-    while p[1] < w.world.top_y() && p[1] - first < above {
+    while p[1] < top && p[1] - first < above {
         p[1] += 1;
-        if w.solid(p[0], p[1], p[2]) {
+        if is_solid(p[1]) {
             p[1] -= 1;
             break;
         }
@@ -210,10 +235,13 @@ fn move_up_to_above_solid(w: &MobWorld, mut p: [i32; 3], above: i32) -> [i32; 3]
     p
 }
 /// `Mob.isWithinHome(BlockPos)`.
+#[inline]
 pub fn within_home(c: [i32; 3], r: i32, p: [i32; 3]) -> bool {
-    let d = |i: usize| i64::from(c[i] - p[i]);
+    let dx = i64::from(c[0] - p[0]);
+    let dy = i64::from(c[1] - p[1]);
+    let dz = i64::from(c[2] - p[2]);
     let r = i64::from(r);
-    d(0) * d(0) + d(1) * d(1) + d(2) * d(2) < r * r
+    dx * dx + dy * dy + dz * dz < r * r
 }
 
 impl Mob {
@@ -277,21 +305,16 @@ impl Mob {
     }
     /// `GoalUtils.isRestricted(mobRestricted(mob, h), mob, pos)`: a mob
     /// near its home keeps the positions it picks within it.
+    #[inline]
     pub fn restricted(&self, h: f64, p: [i32; 3]) -> bool {
         let Some((c, r)) = self.ai.home else {
             return false;
         };
-        let near = {
-            let d = |i: usize, v: f64| f64::from(c[i]) + 0.5 - v;
-            let (x, y, z) = (
-                d(0, self.position.x),
-                d(1, self.position.y),
-                d(2, self.position.z),
-            );
-            let reach = f64::from(r) + h + 1.0;
-            x * x + y * y + z * z < reach * reach
-        };
-        near && !within_home(c, r, p)
+        let x = f64::from(c[0]) + 0.5 - self.position.x;
+        let y = f64::from(c[1]) + 0.5 - self.position.y;
+        let z = f64::from(c[2]) + 0.5 - self.position.z;
+        let reach = f64::from(r) + h + 1.0;
+        x * x + y * y + z * z < reach * reach && !within_home(c, r, p)
     }
     fn default_check(&self, w: &MobWorld, h: f64, p: [i32; 3]) -> bool {
         p[1] >= w.world.bottom_y()
@@ -372,14 +395,27 @@ impl Mob {
         })
     }
     fn land_up_out_of_solid(&self, w: &MobWorld, mut p: [i32; 3]) -> Option<[i32; 3]> {
-        if w.solid(p[0], p[1], p[2]) {
-            p[1] += 1;
-            while p[1] < w.world.top_y() && w.solid(p[0], p[1], p[2]) {
+        if let Some(chunk) = w.world.chunks.get(&(p[0] >> 4, p[2] >> 4)) {
+            let top = w.world.top_y();
+            let mut state = chunk.block(p[0], p[1], p[2]);
+            if w.data.state(state).flags & super::data::SOLID != 0 {
                 p[1] += 1;
+                while p[1] < top {
+                    state = chunk.block(p[0], p[1], p[2]);
+                    if w.data.state(state).flags & super::data::SOLID == 0 {
+                        break;
+                    }
+                    p[1] += 1;
+                }
+                if p[1] >= top {
+                    state = chunk.block(p[0], p[1], p[2]);
+                }
+            }
+            if w.facts.get(state).fluid == crate::blocks::Fluid::Water {
+                return None;
             }
         }
-        let water = w.fluid(p[0], p[1], p[2]) == crate::blocks::Fluid::Water;
-        (!water && self.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0).then_some(p)
+        (self.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0).then_some(p)
     }
     /// `Entity.getViewVector(0)`: `calculateViewVector(xRotO, yHeadRotO)`.
     pub fn view_vector(&self) -> [f64; 3] {
@@ -440,15 +476,19 @@ impl Mob {
     ) -> Option<[i32; 3]> {
         let d = self.random_direction_within(0.0, f64::from(h), v, fly_height, xd, zd, max_rad)?;
         let mut p = self.toward(f64::from(h), d);
-        if p[1] < w.world.bottom_y() || p[1] >= w.world.top_y() || self.restricted(f64::from(h), p)
-        {
+        let top = w.world.top_y();
+        if p[1] < w.world.bottom_y() || p[1] >= top || self.restricted(f64::from(h), p) {
             return None;
         }
         // RandomPos.moveUpOutOfSolid
-        if w.solid(p[0], p[1], p[2]) {
-            p[1] += 1;
-            while p[1] < w.world.top_y() && w.solid(p[0], p[1], p[2]) {
+        if let Some(chunk) = w.world.chunks.get(&(p[0] >> 4, p[2] >> 4)) {
+            let is_solid =
+                |y: i32| w.data.state(chunk.block(p[0], y, p[2])).flags & super::data::SOLID != 0;
+            if is_solid(p[1]) {
                 p[1] += 1;
+                while p[1] < top && is_solid(p[1]) {
+                    p[1] += 1;
+                }
             }
         }
         (self.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0).then_some(p)
@@ -680,8 +720,16 @@ impl Mob {
             Some((max, min)) => (f64::from(max), f64::from(min)),
             None => (2.04f32.sqrt() as f64 - 0.6, 0.0),
         };
-        let reaches = |range: f64| self.attack_box(range, vehicle).intersects(target);
-        reaches(max) && (min <= 0.0 || !reaches(min))
+        let b = self.bounds();
+        let (mut lo, mut hi) = (b.min_position(), b.max_position());
+        if let Some(vehicle) = vehicle.filter(|_| self.extra.mount.is_some()) {
+            let (vlo, vhi) = (vehicle.min_position(), vehicle.max_position());
+            lo = Vec3::new(lo.x.min(vlo.x), lo.y, lo.z.min(vlo.z));
+            hi = Vec3::new(hi.x.max(vhi.x), hi.y, hi.z.max(vhi.z));
+        }
+        let base = Aabb::new(lo, hi);
+        base.inflate(Vec3::new(max, 0.0, max)).intersects(target)
+            && (min <= 0.0 || !base.inflate(Vec3::new(min, 0.0, min)).intersects(target))
     }
     /// The active item's `attack_range` for a mob: `effectiveMaxRange` and
     /// `effectiveMinRange` (`max_reach` and `min_reach` times `mob_factor`).
@@ -771,36 +819,39 @@ impl Mob {
     }
     /// TargetingConditions.forCombat().test for the player: alive, not
     /// creative, within range scaled by visibility, optionally visible.
+    #[inline]
     pub fn can_target_player(&mut self, w: &MobWorld, range: f64, check_sight: bool) -> bool {
         let Some(p) = &w.player else { return false };
-        if self.spares_players(w) {
+        if !p.alive || p.spectator || p.creative {
             return false;
         }
-        // TargetingConditions.isCombat: never an ally.
-        if p.creative || p.allies.contains(&self.id) {
+        if self.spares_players(w) || (!p.allies.is_empty() && p.allies.contains(&self.id)) {
             return false;
         }
         self.player_in_range(w, range, check_sight, true)
     }
     /// forCombat().ignoreInvisibilityTesting() for the player: the check for
     /// a target the mob already has, which ignores the visibility scaling.
+    #[inline]
     pub fn can_keep_target_player(&mut self, w: &MobWorld, range: f64) -> bool {
         let Some(p) = &w.player else { return false };
-        if self.spares_players(w) {
+        if !p.alive || p.spectator || p.creative {
             return false;
         }
-        if p.creative || p.allies.contains(&self.id) {
+        if self.spares_players(w) || (!p.allies.is_empty() && p.allies.contains(&self.id)) {
             return false;
         }
         self.player_in_range(w, range, true, false)
     }
     /// TargetingConditions.forNonCombat().range(range).test for the player
     /// (seen by anyone, within range scaled by visibility, in sight).
+    #[inline]
     pub fn can_see_player(&mut self, w: &MobWorld, range: f64) -> bool {
         self.player_in_range(w, range, true, true)
     }
     /// `TargetingConditions.forNonCombat().range(range).ignoreLineOfSight()`
     /// for the player (still scaled by visibility).
+    #[inline]
     pub fn can_see_player_through_walls(&mut self, w: &MobWorld, range: f64) -> bool {
         self.player_in_range(w, range, false, true)
     }
@@ -879,8 +930,10 @@ impl Goal for ClimbOnTopOfPowderSnow {
             m.position.y.floor() as i32 + 1,
             m.position.z.floor() as i32,
         ];
-        cx.w.block_name(above[0], above[1], above[2]) == "minecraft:powder_snow"
-            || cx.w.collision_bounds(above).is_none()
+        let state = cx.w.world.block(above[0], above[1], above[2]);
+        cx.w.facts.is_air(state)
+            || &*cx.w.facts.get(state).name == "minecraft:powder_snow"
+            || cx.w.collision_bounds_of(state, above).is_none()
     }
     fn every_tick(&self) -> bool {
         true
@@ -948,14 +1001,37 @@ impl Goal for Panic {
             if cx.w.data.state(cx.w.world.block(bx, by, bz)).top == 0.0 {
                 // findBlocksInBoxByManhattanDistance(pos, range, 1) for water.
                 let mut best: Option<([i32; 3], i32)> = None;
+                let mut cached_chunk = None;
                 for dy in -1i32..=1 {
+                    let y = by + dy;
+                    let ady = dy.abs();
                     for dx in -range..=range {
+                        let adxy = ady + dx.abs();
+                        if best.is_some_and(|b| adxy >= b.1) {
+                            continue;
+                        }
+                        let x = bx + dx;
+                        let cx_k = x >> 4;
                         for dz in -range..=range {
-                            let d = dx.abs() + dy.abs() + dz.abs();
-                            if cx.w.fluid(bx + dx, by + dy, bz + dz) == crate::blocks::Fluid::Water
-                                && best.is_none_or(|b| d < b.1)
-                            {
-                                best = Some(([bx + dx, by + dy, bz + dz], d));
+                            let d = adxy + dz.abs();
+                            if best.is_some_and(|b| d >= b.1) {
+                                continue;
+                            }
+                            let z = bz + dz;
+                            let ck = (cx_k, z >> 4);
+                            let chunk = match cached_chunk {
+                                Some((k, c)) if k == ck => c,
+                                _ => {
+                                    let c = cx.w.world.chunks.get(&ck);
+                                    cached_chunk = Some((ck, c));
+                                    c
+                                }
+                            };
+                            let state = chunk.map_or(cx.w.world.air, |c| {
+                                c.block(x & 15, y, z & 15)
+                            });
+                            if cx.w.facts.get(state).fluid == crate::blocks::Fluid::Water {
+                                best = Some(([x, y, z], d));
                             }
                         }
                     }
@@ -1254,21 +1330,26 @@ impl Goal for LookAtPlayer {
         let area = m.bounds().inflate(Vec3::new(range, 3.0, range));
         let (id, only) = (m.id, self.only);
         let at = Vec3::new(m.position.x, m.eye_y(), m.position.z);
-        let candidates: Vec<(u32, Vec3)> =
-            cx.w.others_near(area)
-                .filter(|s| s.id != id && s.alive && s.bounds.intersects(area))
-                .filter(|s| only.is_none_or(|o| s.species == o))
-                .map(|s| (s.id, s.position))
-                .collect();
+        let reach = range.max(2.0);
+        let reach_sq = reach * reach;
         let mut best: Option<(u32, f64)> = None;
-        for (cid, pos) in candidates {
-            let reach = range.max(2.0);
-            if m.distance_sqr(pos) > reach * reach || !m.sees(cx.w, Who::Mob(cid)) {
+        for s in cx.w.others_near(area) {
+            if s.id == id
+                || !s.alive
+                || !only.is_none_or(|o| s.species == o)
+                || !s.bounds.intersects(area)
+            {
                 continue;
             }
-            let d = pos.distance_squared(at);
-            if best.is_none_or(|(_, b)| d < b) {
-                best = Some((cid, d));
+            if m.distance_sqr(s.position) > reach_sq {
+                continue;
+            }
+            let d = s.position.distance_squared(at);
+            if best.is_some_and(|(_, b)| d >= b) {
+                continue;
+            }
+            if m.sees(cx.w, Who::Mob(s.id)) {
+                best = Some((s.id, d));
             }
         }
         self.look_at = best.map(|(cid, _)| Who::Mob(cid));
@@ -1454,26 +1535,25 @@ impl Goal for MeleeAttack {
         };
         m.look_at_speed([t.position.x, t.eye_y, t.position.z], 30.0, 30.0);
         self.recalc = (self.recalc - 1).max(0);
-        let moved = (t.position.x - self.path_target[0]).powi(2)
-            + (t.position.y - self.path_target[1]).powi(2)
-            + (t.position.z - self.path_target[2]).powi(2)
-            >= 1.0;
-        if (self.follow_unseen || m.sees(cx.w, who))
-            && self.recalc <= 0
-            && (self.path_target == [0.0; 3] || moved || m.random.next_float() < 0.05)
-        {
-            self.path_target = [t.position.x, t.position.y, t.position.z];
-            self.recalc = 4 + m.random.next_int_bound(7).unwrap_or(0);
-            let d = m.distance_sqr(t.position);
-            if d > 1024.0 {
-                self.recalc += 10;
-            } else if d > 256.0 {
-                self.recalc += 5;
+        if self.recalc <= 0 && (self.follow_unseen || m.sees(cx.w, who)) {
+            let dx = t.position.x - self.path_target[0];
+            let dy = t.position.y - self.path_target[1];
+            let dz = t.position.z - self.path_target[2];
+            let moved = dx * dx + dy * dy + dz * dz >= 1.0;
+            if self.path_target == [0.0; 3] || moved || m.random.next_float() < 0.05 {
+                self.path_target = [t.position.x, t.position.y, t.position.z];
+                self.recalc = 4 + m.random.next_int_bound(7).unwrap_or(0);
+                let d = m.distance_sqr(t.position);
+                if d > 1024.0 {
+                    self.recalc += 10;
+                } else if d > 256.0 {
+                    self.recalc += 5;
+                }
+                if !m.nav_move_to_entity(cx.w, self.path_target, 0, self.speed) {
+                    self.recalc += 15;
+                }
+                self.recalc = adjusted(true, self.recalc);
             }
-            if !m.nav_move_to_entity(cx.w, self.path_target, 0, self.speed) {
-                self.recalc += 15;
-            }
-            self.recalc = adjusted(true, self.recalc);
         }
         self.until_attack = (self.until_attack - 1).max(0);
         if self.polar_bear {
@@ -1525,11 +1605,14 @@ impl Goal for LeapAtTarget {
         JUMP | MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if !m.on_ground {
+            return false;
+        }
         let Some(t) = m.target_info(cx.w) else {
             return false;
         };
         let d = m.distance_sqr(t.position);
-        if !(4.0..=16.0).contains(&d) || !m.on_ground {
+        if !(4.0..=16.0).contains(&d) {
             return false;
         }
         self.target = [t.position.x, t.position.y, t.position.z];
@@ -1739,34 +1822,34 @@ impl Goal for NearestTarget {
                 }
             }
             prey => {
+                if cx.w.others.is_empty() {
+                    return false;
+                }
                 let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
+                let feet = m.position;
+                let range_sq = range * range;
+                let beyond_sqr = self.beyond_sqr;
                 let id = m.id;
                 let attacker = m.species();
-                let candidates: Vec<(u32, Vec3)> =
-                    cx.w.nearby(pos, range, move |s| {
-                        s.id != id
-                            && !s.playing_dead
-                            && !illager_spares(attacker, s)
-                            && match prey {
-                                Prey::Species(list) => list.contains(&s.species),
-                                Prey::Filter(f) => f(s),
-                                Prey::Player => false,
-                            }
-                    })
-                    .map(|s| (s.id, s.position))
-                    .collect();
-                for (cid, cpos) in candidates {
-                    if m.distance_sqr(cpos) > range * range {
-                        continue;
+                for s in cx.w.nearby(pos, range, move |s| {
+                    if s.id == id || s.playing_dead || illager_spares(attacker, s) {
+                        return false;
                     }
-                    if self.beyond_sqr.is_some_and(|d| m.distance_sqr(cpos) <= d) {
-                        continue;
+                    let matches = match prey {
+                        Prey::Species(list) => list.contains(&s.species),
+                        Prey::Filter(f) => f(s),
+                        Prey::Player => false,
+                    };
+                    if !matches {
+                        return false;
                     }
-                    if !m.sees(cx.w, Who::Mob(cid)) {
-                        continue;
+                    let d = s.position.distance_squared(feet);
+                    d <= range_sq && beyond_sqr.is_none_or(|b| d > b)
+                }) {
+                    if m.sees(cx.w, Who::Mob(s.id)) {
+                        self.found = Some(Who::Mob(s.id));
+                        break;
                     }
-                    self.found = Some(Who::Mob(cid));
-                    break;
                 }
             }
         }
@@ -1898,6 +1981,7 @@ impl Goal for HurtByTarget {
         let cub = self.polar_bear && m.is_baby();
         if (self.alert || cub)
             && let Some(by) = m.ai.target
+            && !cx.w.others.is_empty()
         {
             let range = m.attrs.follow_range;
             let species = m.species();
@@ -1908,44 +1992,49 @@ impl Goal for HurtByTarget {
             let tamable = m.is_tamable_animal();
             let owner = m.extra.tame.then_some(m.extra.owner).flatten();
             let player = cx.w.player.as_ref().map(|p| p.uuid);
-            let ids: Vec<u32> =
-                cx.w.others
-                    .iter()
-                    .filter(|s| {
-                        s.id != id
-                            && s.alive
-                            && s.species == species
-                            && s.target.is_none()
-                            && (s.position.x - pos.x).abs() <= range + 1.0
-                            && (s.position.y - pos.y).abs() <= 11.0
-                            && (s.position.z - pos.z).abs() <= range + 1.0
-                    })
-                    .filter(|s| !self.alert_except.contains(&s.species))
-                    .filter(|s| self.alert_if.is_none_or(|f| f(s)))
+            let r = range + 2.0;
+            let area = Aabb::new(
+                Vec3::new(pos.x - r, pos.y - 12.0, pos.z - r),
+                Vec3::new(pos.x + r, pos.y + 12.0, pos.z + r),
+            );
+            let mut bee_checked = false;
+            let w = cx.w;
+            let events = &mut *cx.events;
+            for s in w.others_near(area) {
+                if s.id == id
+                    || !s.alive
+                    || s.species != species
+                    || s.target.is_some()
+                    || (s.position.x - pos.x).abs() > range + 1.0
+                    || (s.position.y - pos.y).abs() > 11.0
+                    || (s.position.z - pos.z).abs() > range + 1.0
+                    || self.alert_except.contains(&s.species)
+                    || self.alert_if.is_some_and(|f| !f(s))
                     // PolarBearHurtByTargetGoal.alertOther: adults only.
-                    .filter(|s| !(self.polar_bear && s.baby))
-                    .filter(|s| Who::Mob(s.id) != by)
+                    || (self.polar_bear && s.baby)
+                    || Who::Mob(s.id) == by
                     // HurtByTargetGoal.alertOthers: a pet is only called by a
                     // pet with the same owner.
-                    .filter(|s| !tamable || s.tame.then_some(s.owner).flatten() == owner)
+                    || (tamable && s.tame.then_some(s.owner).flatten() != owner)
                     // TamableAnimal.considersEntityAsAlly: a pet tamed by the
                     // player who hurt it is allied with them, so it is not called.
-                    .filter(|s| {
-                        !(tamable
-                            && by == Who::Player
-                            && s.tame
-                            && s.owner.is_some()
-                            && s.owner == player)
-                    })
-                    .map(|s| s.id)
-                    .collect();
-            // Bee.BeeHurtByOtherGoal.alertOther: only with the attacker in sight.
-            if self.bee && !ids.is_empty() && !m.sees(cx.w, by) {
-                return;
-            }
-            for other in ids {
-                cx.events.push(MobEvent::SetTarget {
-                    mob: other,
+                    || (tamable
+                        && by == Who::Player
+                        && s.tame
+                        && s.owner.is_some()
+                        && s.owner == player)
+                {
+                    continue;
+                }
+                // Bee.BeeHurtByOtherGoal.alertOther: only with the attacker in sight.
+                if self.bee && !bee_checked {
+                    bee_checked = true;
+                    if !m.sees(w, by) {
+                        return;
+                    }
+                }
+                events.push(MobEvent::SetTarget {
+                    mob: s.id,
                     target: by,
                 });
             }
@@ -2192,18 +2281,15 @@ impl Goal for Tempt {
         self.calm_down = reduced(100);
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = cx.w.player.clone() else { return };
+        let Some((eye, pos)) = cx.w.player.as_ref().map(|p| (p.eye, p.position)) else {
+            return;
+        };
         let (y, x) = (m.kind.max_head_y_rot + 20.0, m.max_head_x_rot());
-        m.look_at_speed(p.eye, y, x);
-        if m.distance_sqr(p.position) < self.stop_distance * self.stop_distance {
+        m.look_at_speed(eye, y, x);
+        if m.distance_sqr(pos) < self.stop_distance * self.stop_distance {
             m.nav_stop();
         } else {
-            m.nav_move_to_entity(
-                cx.w,
-                [p.position.x, p.position.y, p.position.z],
-                1,
-                self.speed,
-            );
+            m.nav_move_to_entity(cx.w, [pos.x, pos.y, pos.z], 1, self.speed);
         }
     }
 }
@@ -2305,24 +2391,20 @@ impl Goal for Breed {
         self.love_time = 0;
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = self.partner.and_then(|p| cx.w.seen(p)).cloned() else {
+        let Some(p) = self.partner.and_then(|p| cx.w.seen(p)) else {
             return;
         };
+        let (pid, ppos, peye) = (p.id, p.position, p.eye_y);
         let x = m.max_head_x_rot();
-        m.look_at_speed([p.position.x, p.eye_y, p.position.z], 10.0, x);
-        m.nav_move_to_entity(
-            cx.w,
-            [p.position.x, p.position.y, p.position.z],
-            1,
-            self.speed,
-        );
+        m.look_at_speed([ppos.x, peye, ppos.z], 10.0, x);
+        m.nav_move_to_entity(cx.w, [ppos.x, ppos.y, ppos.z], 1, self.speed);
         self.love_time += 1;
-        if self.love_time >= reduced(60) && m.distance_sqr(p.position) < 9.0 {
+        if self.love_time >= reduced(60) && m.distance_sqr(ppos) < 9.0 {
             // Llama.getBreedOffspring and finalizeSpawnChildFromBreeding's
             // experience, from the parent's random: vanilla draws it only
             // inside the `mob_drops` check.
             let llama = super::llama::is_llama(m.species()).then(|| {
-                let o = super::llama::breed_offspring(m, &p);
+                let o = super::llama::breed_offspring(m, p);
                 if cx.w.mob_drops {
                     let xp = 1 + m.random.next_int_bound(7).unwrap_or(0);
                     cx.events.push(MobEvent::Experience {
@@ -2344,7 +2426,7 @@ impl Goal for Breed {
             }
             cx.events.push(MobEvent::Breed {
                 parent: m.id,
-                partner: p.id,
+                partner: pid,
                 llama,
             });
         }
@@ -2651,8 +2733,11 @@ impl Goal for EatBlock {
             m.position.y.floor() as i32,
             m.position.z.floor() as i32,
         );
-        let here = cx.w.block_name(x, y, z).to_owned();
-        cx.w.has_tag("minecraft:edible_for_sheep", &here)
+        let here = cx.w.world.block(x, y, z);
+        (!cx.w.facts.is_air(here)
+            && cx
+                .w
+                .has_tag("minecraft:edible_for_sheep", &cx.w.facts.get(here).name))
             || cx.w.block_name(x, y - 1, z) == "minecraft:grass_block"
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -2682,11 +2767,15 @@ impl Goal for EatBlock {
                 m.position.y.floor() as i32,
                 m.position.z.floor() as i32,
             );
-            let here = cx.w.block_name(x, y, z).to_owned();
+            let here = cx.w.world.block(x, y, z);
             // EatBlockGoal.tick: both halves of the world change sit behind
             // MOB_GRIEFING (`ifeq 89`, `ifeq 182` in the bytecode); `Mob.ate`
             // runs either way, so a sheep still sheds its wool and ages up.
-            if cx.w.has_tag("minecraft:edible_for_sheep", &here) {
+            if !cx.w.facts.is_air(here)
+                && cx
+                    .w
+                    .has_tag("minecraft:edible_for_sheep", &cx.w.facts.get(here).name)
+            {
                 if cx.w.mob_griefing {
                     cx.events.push(MobEvent::BreakBlock {
                         pos: [x, y, z],
@@ -2721,9 +2810,10 @@ impl BreathAir {
             m.position.y.floor() as i32,
             m.position.z.floor() as i32,
         );
+        let chunk = cx.w.world.chunks.get(&(x >> 4, z >> 4));
         let mut dest = None;
         for yy in y..=y + 8 {
-            let s = cx.w.world.block(x, yy, z);
+            let s = chunk.map_or(cx.w.world.air, |c| c.block(x & 15, yy, z & 15));
             let f = cx.w.facts.get(s);
             if (f.fluid == crate::blocks::Fluid::None || &*f.name == "minecraft:bubble_column")
                 && cx.w.data.state(s).flags & super::data::LAND != 0
@@ -2763,9 +2853,7 @@ impl Goal for BreathAir {
             f64::from(m.ai.zza),
         );
         m.move_relative(0.02, input);
-        let mut ev = Vec::new();
-        m.do_move(cx.w, &mut ev);
-        cx.events.extend(ev);
+        m.do_move(cx.w, cx.events);
     }
 }
 /// TryFindLiquidGoal (water): head for nearby water when stranded on land.

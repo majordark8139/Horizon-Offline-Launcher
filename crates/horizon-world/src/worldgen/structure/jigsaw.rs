@@ -80,6 +80,7 @@ pub struct Jigsaw<'a> {
     pub placement_priority: i32,
     pub selection_priority: i32,
 }
+#[inline]
 fn direction(name: &str) -> Direction {
     match name {
         "down" => Direction::Down,
@@ -90,6 +91,7 @@ fn direction(name: &str) -> Direction {
         _ => Direction::East,
     }
 }
+#[inline]
 fn opposite(d: Direction) -> Direction {
     match d {
         Direction::Down => Direction::Up,
@@ -100,6 +102,7 @@ fn opposite(d: Direction) -> Direction {
         Direction::East => Direction::West,
     }
 }
+#[inline]
 pub(super) fn step(d: Direction) -> [i32; 3] {
     let n = d.normal();
     [n[0], n[1], n[2]]
@@ -385,6 +388,7 @@ fn template_jigsaws<'a>(
         })
         .collect()
 }
+#[inline]
 pub(super) fn can_attach(source: &Jigsaw, target: &Jigsaw) -> bool {
     source.front == opposite(target.front)
         && (source.rollable || source.top == target.top)
@@ -426,7 +430,10 @@ impl Pool {
     fn shuffled(&self, random: &mut impl RandomSource) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.templates.len()).collect();
         shuffle(&mut order, random);
-        order.into_iter().map(|i| self.entries[i]).collect()
+        for slot in &mut order {
+            *slot = self.entries[*slot];
+        }
+        order
     }
     /// YUNG's API's pick: `nextInt` of the entries' total weight, walked in
     /// `order` (indices into `raw`); the entry that takes it below zero.
@@ -520,7 +527,7 @@ impl Limit {
 /// Lazily decoded template pools.
 pub struct Pools {
     raw: BTreeMap<String, String>,
-    decoded: RwLock<HashMap<String, Option<Arc<Pool>>>>,
+    decoded: RwLock<horizon_core::fast_hash::FxHashMap<String, Option<Arc<Pool>>>>,
 }
 impl std::fmt::Debug for Pools {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -531,7 +538,7 @@ impl Pools {
     pub fn new(raw: BTreeMap<String, String>) -> Self {
         Self {
             raw,
-            decoded: RwLock::new(HashMap::new()),
+            decoded: RwLock::new(horizon_core::fast_hash::FxHashMap::default()),
         }
     }
     pub fn get(

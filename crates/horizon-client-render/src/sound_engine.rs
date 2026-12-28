@@ -9,7 +9,10 @@
 //! The executor is modelled as running every channel task immediately (the
 //! sound thread keeps up between ticks); a channel's own end is reported by the
 //! backend through `stopped`.
-use crate::sound_events::{INTENTIONALLY_EMPTY, Sentinel, Sound, SoundRegistry};
+use crate::{
+    fast_hash::FxHashMap,
+    sound_events::{INTENTIONALLY_EMPTY, Sentinel, Sound, SoundRegistry},
+};
 use horizon_core::random::LegacyRandom;
 use std::{
     collections::HashMap,
@@ -588,6 +591,7 @@ impl SoundInstance {
         s.ticking = Ticking::Elytra { time: 0 };
         s
     }
+    #[inline]
     pub fn tickable(&self) -> bool {
         self.ticking != Ticking::No
     }
@@ -614,6 +618,7 @@ impl SoundInstance {
         pitch * sample
     }
     /// `AbstractTickableSoundInstance.stop`.
+    #[inline]
     fn stop(&mut self) {
         self.stopped = true;
         self.looping = false;
@@ -911,13 +916,13 @@ pub struct SoundEngine {
     /// `loaded`: the library opened.
     pub loaded: bool,
     tick_count: i32,
-    instances: HashMap<InstanceId, SoundInstance>,
+    instances: FxHashMap<InstanceId, SoundInstance>,
     /// Instances their owner still refers to.
-    retained: HashMap<InstanceId, ()>,
+    retained: FxHashMap<InstanceId, ()>,
     next_instance: InstanceId,
     /// `instanceToChannel` (insertion order).
     instance_to_channel: Vec<(InstanceId, u64)>,
-    handles: HashMap<u64, Handle>,
+    handles: FxHashMap<u64, Handle>,
     next_handle: u64,
     /// `instanceBySource`.
     instance_by_source: Vec<(usize, InstanceId)>,
@@ -925,7 +930,7 @@ pub struct SoundEngine {
     ticking: Vec<InstanceId>,
     /// `queuedSounds` (insertion order).
     queued: Vec<(InstanceId, i32)>,
-    delete_time: HashMap<InstanceId, i32>,
+    delete_time: FxHashMap<InstanceId, i32>,
     queued_tickable: Vec<InstanceId>,
     used: [usize; 2],
     pub limits: [usize; 2],
@@ -938,6 +943,7 @@ pub struct SoundEngine {
     pub listener_reserve: usize,
     pub notifications: Vec<Notification>,
 }
+#[inline]
 fn handle_channel(h: &Handle) -> Option<ChannelId> {
     h.channel
 }
@@ -948,17 +954,17 @@ impl SoundEngine {
             playback_hook: PLAYBACK_HOOK.get().copied(),
             loaded: true,
             tick_count: 0,
-            instances: HashMap::new(),
-            retained: HashMap::new(),
+            instances: FxHashMap::default(),
+            retained: FxHashMap::default(),
             next_instance: 1,
             instance_to_channel: Vec::new(),
-            handles: HashMap::new(),
+            handles: FxHashMap::default(),
             next_handle: 1,
             instance_by_source: Vec::new(),
             gain_by_source: [1.0; 11],
             ticking: Vec::new(),
             queued: Vec::new(),
-            delete_time: HashMap::new(),
+            delete_time: FxHashMap::default(),
             queued_tickable: Vec::new(),
             used: [0, 0],
             limits: [STATIC_CHANNELS, STREAMING_CHANNELS],
@@ -1064,6 +1070,7 @@ impl SoundEngine {
         self.tick_count
     }
     /// `Options.getFinalSoundSourceVolume`.
+    #[inline]
     pub fn final_source_volume(&self, source: usize) -> f32 {
         if source == MASTER {
             self.source_volumes[MASTER]
@@ -1072,15 +1079,18 @@ impl SoundEngine {
         }
     }
     /// `calculateVolume(volume, source)`.
+    #[inline]
     pub fn calculate_volume(&self, volume: f32, source: usize) -> f32 {
         volume.clamp(0.0, 1.0)
             * self.final_source_volume(source).clamp(0.0, 1.0)
             * self.gain_by_source[source]
     }
     /// `calculatePitch`.
+    #[inline]
     pub fn calculate_pitch(pitch: f32) -> f32 {
         pitch.clamp(0.5, 2.0)
     }
+    #[inline]
     fn channel_of(&self, id: InstanceId) -> Option<u64> {
         self.instance_to_channel
             .iter()
@@ -1092,7 +1102,8 @@ impl SoundEngine {
         if !self.loaded {
             return;
         }
-        for (id, handle) in self.instance_to_channel.clone() {
+        for i in 0..self.instance_to_channel.len() {
+            let (id, handle) = self.instance_to_channel[i];
             let Some(instance) = self.instances.get_mut(&id) else {
                 continue;
             };
@@ -1106,14 +1117,18 @@ impl SoundEngine {
                 let (v, s) = (instance.volume_with(base_volume), instance.source);
                 let pitch_edited = base_pitch.to_bits() != original_pitch.to_bits();
                 // Restore a prior edit, but an always-no-op hook samples exactly as before.
-                let restore_pitch = self.handles.get(&handle).is_some_and(|h| h.pitch_edited);
+                let (restore_pitch, channel) = match self.handles.get_mut(&handle) {
+                    Some(h) => {
+                        let prev = h.pitch_edited;
+                        h.pitch_edited = pitch_edited;
+                        (prev, h.channel)
+                    }
+                    None => (false, None),
+                };
                 let pitch = (pitch_edited || restore_pitch)
                     .then(|| Self::calculate_pitch(instance.pitch_with(base_pitch)));
                 let volume = self.calculate_volume(v, s);
-                if let Some(h) = self.handles.get_mut(&handle) {
-                    h.pitch_edited = pitch_edited;
-                }
-                if let Some(c) = self.handles.get(&handle).and_then(handle_channel) {
+                if let Some(c) = channel {
                     backend.set_volume(c, volume);
                     if let Some(pitch) = pitch {
                         backend.set_pitch(c, pitch);
@@ -1279,10 +1294,12 @@ impl SoundEngine {
         (id, self.play(id, backend))
     }
     fn play_inner(&mut self, id: InstanceId, backend: &mut impl Backend) -> PlayResult {
-        if !self.loaded || !self.instances.contains_key(&id) {
-            return PlayResult::NotStarted;
-        }
-        if !self.instances[&id].can_play_sound() {
+        if !self.loaded
+            || !self
+                .instances
+                .get(&id)
+                .is_some_and(SoundInstance::can_play_sound)
+        {
             return PlayResult::NotStarted;
         }
         self.resolve(id);
@@ -1298,6 +1315,7 @@ impl SoundEngine {
             return PlayResult::NotStarted;
         };
         let instance = self.instances.get_mut(&id).expect("present");
+        let orig_pitch_bits = instance.pitch.to_bits();
         let instance_volume = instance.volume_with(base_volume);
         let attenuation_distance = sound.attenuation_distance(instance_volume);
         if self.listening {
@@ -1342,7 +1360,7 @@ impl SoundEngine {
                 channel: Some(channel),
                 streaming,
                 stopped: false,
-                pitch_edited: base_pitch.to_bits() != self.instances[&id].pitch.to_bits(),
+                pitch_edited: base_pitch.to_bits() != orig_pitch_bits,
             },
         );
         self.delete_time.insert(id, self.tick_count + 20);
@@ -1404,30 +1422,46 @@ impl SoundEngine {
         self.schedule_tick(backend);
     }
     fn schedule_tick(&mut self, backend: &mut impl Backend) {
-        let live: Vec<(u64, ChannelId)> = self
-            .handles
-            .iter()
-            .filter_map(|(h, handle)| handle.channel.map(|c| (*h, c)))
-            .collect();
-        for (h, c) in live {
-            if backend.stopped(c) {
+        if self.handles.is_empty() {
+            return;
+        }
+        let mut dead = Vec::new();
+        let mut released_any = false;
+        for (&h, handle) in &self.handles {
+            if let Some(c) = handle.channel {
+                if backend.stopped(c) {
+                    dead.push(h);
+                }
+            } else {
+                released_any = true;
+            }
+        }
+        if !dead.is_empty() {
+            released_any = true;
+            for h in dead {
                 self.release_handle(h, backend);
             }
         }
-        // Released handles nobody maps any more.
-        let mapped: Vec<u64> = self.instance_to_channel.iter().map(|(_, h)| *h).collect();
-        self.handles
-            .retain(|h, handle| handle.channel.is_some() || mapped.contains(h));
+        if released_any {
+            // Released handles nobody maps any more.
+            let mapped = &self.instance_to_channel;
+            self.handles
+                .retain(|h, handle| handle.channel.is_some() || mapped.iter().any(|(_, mh)| mh == h));
+        }
     }
+    #[inline]
     fn handle_stopped(&self, handle: u64) -> bool {
         self.handles.get(&handle).is_none_or(|h| h.stopped)
     }
     fn tick_in_game(&mut self, ctx: &TickContext, backend: &mut impl Backend) {
         self.tick_count += 1;
-        for id in std::mem::take(&mut self.queued_tickable) {
-            self.play(id, backend);
+        if !self.queued_tickable.is_empty() {
+            for id in std::mem::take(&mut self.queued_tickable) {
+                self.play(id, backend);
+            }
         }
-        for id in self.ticking.clone() {
+        for idx in 0..self.ticking.len() {
+            let id = self.ticking[idx];
             let Some(instance) = self.instances.get(&id) else {
                 continue;
             };
@@ -1456,22 +1490,29 @@ impl SoundEngine {
             };
             if let Some(h) = self.handles.get_mut(&handle) {
                 h.pitch_edited = pitch_edited;
-            }
-            if let Some(c) = self.handles.get(&handle).and_then(handle_channel) {
-                backend.set_volume(c, volume);
-                backend.set_pitch(c, pitch);
-                backend.set_position(c, position);
+                if let Some(c) = h.channel {
+                    backend.set_volume(c, volume);
+                    backend.set_pitch(c, pitch);
+                    backend.set_position(c, position);
+                }
             }
             let instance = self.instances.get_mut(&id).expect("present");
             if instance.looping
                 && self.tick_count % 10 == 0
                 && volume > 0.0
                 && self.listening
-                && let (Some(sound), Some(subtitle)) =
-                    (instance.sound.clone(), instance.event.clone())
             {
-                let distance = sound.attenuation_distance(instance.volume_with(base_volume));
-                self.notify(id, subtitle, distance);
+                let notify_args =
+                    if let (Some(sound), Some(subtitle)) = (&instance.sound, &instance.event) {
+                        let sample = sound.volume.sample(&mut instance.random);
+                        let distance = sound.attenuation_distance(base_volume * sample);
+                        Some((subtitle.clone(), distance))
+                    } else {
+                        None
+                    };
+                if let Some((subtitle, distance)) = notify_args {
+                    self.notify(id, subtitle, distance);
+                }
             }
         }
         let mut removed = Vec::new();
@@ -1547,7 +1588,8 @@ impl SoundEngine {
         if !self.loaded {
             return;
         }
-        for (id, handle) in self.instance_to_channel.clone() {
+        for i in 0..self.instance_to_channel.len() {
+            let (id, handle) = self.instance_to_channel[i];
             let source = self.instances.get(&id).map_or(MASTER, |i| i.source);
             if !sources.contains(&source)
                 && let Some(c) = self.handles.get(&handle).and_then(handle_channel)
@@ -1561,9 +1603,10 @@ impl SoundEngine {
         if !self.loaded {
             return;
         }
-        let channels: Vec<ChannelId> = self.handles.values().filter_map(handle_channel).collect();
-        for c in channels {
-            backend.unpause(c);
+        for handle in self.handles.values() {
+            if let Some(c) = handle.channel {
+                backend.unpause(c);
+            }
         }
     }
     /// Channels in use (static, streaming).

@@ -79,9 +79,14 @@ pub(super) const FADE: Duration = Duration::from_millis(600);
 /// (terrain.wgsl's `faded`). It is drawn a hair toward the camera, the newest
 /// most, over the solid tiles it replaces, which stay until it is whole
 /// (`upload_lods`): no pixel fought over, no hole. None: nothing to draw yet.
+#[inline]
 pub(super) fn fade_code(shown: Option<Instant>, level: u8, now: Instant) -> Option<u32> {
-    let faded = now.saturating_duration_since(shown?).as_secs_f32() / FADE.as_secs_f32();
-    let shown = (faded * 64.0) as u32 + 1;
+    let elapsed = now.saturating_duration_since(shown?);
+    if elapsed >= FADE {
+        return Some(0);
+    }
+    let faded = elapsed.as_secs_f32() * (64.0 / 0.6);
+    let shown = faded as u32 + 1;
     Some(if shown >= 64 {
         0
     } else {
@@ -94,9 +99,14 @@ pub(super) fn fade_code(shown: Option<Instant>, level: u8, now: Instant) -> Opti
 pub(super) const HELD: u32 = 1 + 64;
 /// `fade_code` for one leaving since `since`, chunk by chunk as it came, over
 /// what stays behind it; once `FADE` has passed it draws nothing.
+#[inline]
 pub(super) fn fade_out_code(since: Instant, level: u8, now: Instant) -> u32 {
-    let faded = now.saturating_duration_since(since).as_secs_f32() / FADE.as_secs_f32();
-    1 + u32::from(level) * 129 + 64 + ((faded * 64.0) as u32 + 1).min(64)
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed >= FADE {
+        return 1 + u32::from(level) * 129 + 128;
+    }
+    let faded = elapsed.as_secs_f32() * (64.0 / 0.6);
+    1 + u32::from(level) * 129 + 64 + (faded as u32 + 1).min(64)
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +124,7 @@ impl Bounds {
     /// In view: the plan alone decides which tiles are in range (a circle),
     /// so a tile leaving it fades out (`upload_lods`). Cut here at the range,
     /// tiles popped out as the player moved, before the plan dropped them.
+    #[inline]
     fn visible(self, origin: DVec3, frustum: &Frustum) -> Option<u64> {
         let min = origin + self.min.as_dvec3();
         let max = origin + self.max.as_dvec3();
@@ -127,16 +138,17 @@ impl Bounds {
 /// A tile's instance: like a section's, with the UV step of merged faces.
 /// A fading tile's step is negated past its `fade_code`, which the shaders
 /// read back as the whole part (they take the step as `fract(abs(w))`).
+#[inline]
 pub(super) fn instance(origin: [f32; 3], fade: u32) -> [f32; 4] {
-    let step = 1.0 / crate::mesher::TILED_UV_STEPS;
+    const STEP: f32 = 1.0 / crate::mesher::TILED_UV_STEPS;
     [
         origin[0],
         origin[1],
         origin[2],
         if fade == 0 {
-            step
+            STEP
         } else {
-            -(fade as f32 + step)
+            -(fade as f32 + STEP)
         },
     ]
 }
@@ -154,9 +166,11 @@ pub(super) struct Visible {
 
 impl Tile {
     /// The mesh drawn this frame: the previous one while it stands in.
+    #[inline]
     pub fn drawn(&self) -> &SectionGpu {
         self.previous.as_ref().map_or(&self.mesh, |(mesh, _)| mesh)
     }
+    #[inline]
     pub fn drawn_mut(&mut self) -> &mut SectionGpu {
         match &mut self.previous {
             Some((mesh, _)) => mesh,
@@ -167,6 +181,7 @@ impl Tile {
     /// mesh's bounds grown by a block, while that mesh is the one drawn
     /// whole (no stand-in, no fade). A fading tile's dither moves its depth
     /// toward the camera (terrain.wgsl's `fade_depth`), out of the box.
+    #[inline]
     pub fn cull_bounds(&self, fade: u32) -> Option<[[f32; 3]; 2]> {
         (fade == 0 && self.previous.is_none()).then(|| {
             [
@@ -179,6 +194,7 @@ impl Tile {
     pub fn meshes_mut(&mut self) -> impl Iterator<Item = &mut SectionGpu> {
         std::iter::once(&mut self.mesh).chain(self.previous.as_mut().map(|(mesh, _)| mesh))
     }
+    #[inline]
     pub fn visible(
         &self,
         key: TileKey,
@@ -190,7 +206,8 @@ impl Tile {
             Some(since) if self.alone => fade_out_code(since, key.level, now),
             _ => fade_code(self.shown, key.level, now)?,
         };
-        let origin = DVec3::from(key.origin().map(f64::from)) - camera;
+        let [ox, _, oz] = key.origin();
+        let origin = DVec3::new(f64::from(ox) - camera.x, -camera.y, f64::from(oz) - camera.z);
         Some(Visible {
             key,
             distance: self.bounds.visible(origin, frustum)?,
@@ -210,24 +227,27 @@ impl Renderer {
         if let Some(copies) = &mut self.capture_copies {
             copies.tile(key, mesh);
         }
-        let old_slot = self.lods.get(&key).map(|tile| tile.cull_slot);
-        let (shown, previous) = match self.lods.remove(&key) {
-            Some(old) if old.dying.is_none() => match old.previous {
-                Some(previous) => {
-                    self.release_mesh(old.mesh);
-                    (old.shown, Some(previous))
+        let (old_slot, shown, previous) = match self.lods.remove(&key) {
+            Some(old) if old.dying.is_none() => {
+                let slot = old.cull_slot;
+                match old.previous {
+                    Some(previous) => {
+                        self.release_mesh(old.mesh);
+                        (Some(slot), old.shown, Some(previous))
+                    }
+                    None if keep => (Some(slot), old.shown, Some((old.mesh, None))),
+                    None => {
+                        self.release_mesh(old.mesh);
+                        (Some(slot), old.shown, None)
+                    }
                 }
-                None if keep => (old.shown, Some((old.mesh, None))),
-                None => {
-                    self.release_mesh(old.mesh);
-                    (old.shown, None)
-                }
-            },
-            Some(old) => {
-                self.release_tile(old);
-                (None, None)
             }
-            None => (None, None),
+            Some(old) => {
+                let slot = old.cull_slot;
+                self.release_tile(old);
+                (Some(slot), None, None)
+            }
+            None => (None, None, None),
         };
         match Bounds::mesh(mesh).zip(self.upload_mesh(mesh)) {
             Some((bounds, mesh)) => {
@@ -325,54 +345,64 @@ impl Renderer {
             self.shrink_gate.wait(start, super::SHRINK_SETTLE);
         }
         self.release_left(start);
-        let faded: Vec<_> = self
-            .lods
-            .iter()
-            .filter(|(_, tile)| tile.dying.is_some_and(|d| start - d >= FADE))
-            .map(|(&key, _)| key)
-            .collect();
-        for key in faded {
-            self.remove_lod(key);
+        if !self.lods.is_empty() {
+            let mut faded = Vec::new();
+            let mut stood_in = Vec::new();
+            for (&key, tile) in &mut self.lods {
+                if tile
+                    .dying
+                    .is_some_and(|d| start.saturating_duration_since(d) >= FADE)
+                {
+                    faded.push(key);
+                } else if let Some((_, Some(since))) = tile.previous
+                    && start.saturating_duration_since(since) >= FADE
+                    && let Some((previous, _)) = tile.previous.take()
+                {
+                    stood_in.push(previous);
+                }
+            }
+            for key in faded {
+                self.remove_lod(key);
+            }
+            for previous in stood_in {
+                self.release_mesh(previous);
+            }
         }
-        let stood_in: Vec<_> = self
-            .lods
-            .values_mut()
-            .filter_map(|tile| match tile.previous {
-                Some((_, Some(since))) if start - since >= FADE => tile.previous.take(),
-                _ => None,
-            })
-            .collect();
-        for (previous, _) in stood_in {
-            self.release_mesh(previous);
-        }
+        let Some(has_meshes) = self.lod_pending.as_ref().map(|p| !p.meshes.is_empty()) else {
+            return;
+        };
         // The columns near chunks take in this job, and the tiles holding the
         // job's new finer ones: a tile meshed again around them keeps its
         // old mesh until they are in, so no hole shows through them.
         let mut around_new = FxHashSet::default();
-        let new = self
-            .lod_pending
-            .iter()
-            .flat_map(|pending| pending.meshes.keys())
-            .filter(|key| !self.lods.contains_key(key))
-            .chain(
-                self.lods
-                    .iter()
-                    .filter(|(_, tile)| tile.shown.is_none())
-                    .map(|(key, _)| key),
-            );
-        for &key in new {
-            let mut key = key;
-            while key.level < MAX_LEVEL && around_new.insert(key.parent()) {
-                key = key.parent();
+        let mut taken = Vec::new();
+        if has_meshes {
+            let pending = self.lod_pending.as_ref().expect("pending tiles");
+            for &key in pending
+                .meshes
+                .keys()
+                .filter(|key| !self.lods.contains_key(key))
+                .chain(
+                    self.lods
+                        .iter()
+                        .filter(|(_, tile)| tile.shown.is_none())
+                        .map(|(key, _)| key),
+                )
+            {
+                let mut key = key;
+                while key.level < MAX_LEVEL && around_new.insert(key.parent()) {
+                    key = key.parent();
+                }
+            }
+            if let Some(cutout) = &pending.cutout {
+                taken.extend(
+                    cutout
+                        .iter()
+                        .filter(|column| !self.lod_cutout.contains(column))
+                        .copied(),
+                );
             }
         }
-        let taken: Vec<_> = self
-            .lod_pending
-            .iter()
-            .flat_map(|pending| pending.cutout.iter().flatten())
-            .filter(|column| !self.lod_cutout.contains(column))
-            .copied()
-            .collect();
         while let Some(pending) = &mut self.lod_pending {
             // Keys meshed again keep their place; removed ones are skipped.
             let next = std::iter::from_fn(|| pending.order.pop_front())
@@ -396,6 +426,9 @@ impl Renderer {
                     }
                 }
                 let over_replaced = |key: TileKey| {
+                    if replaced.is_empty() {
+                        return false;
+                    }
                     let mut ancestor = key;
                     replaced.contains(&key)
                         || above_replaced.contains(&key)
@@ -486,6 +519,9 @@ impl Renderer {
     /// Removed sections they no longer leave out are released.
     pub fn set_lod_cutout(&mut self, cutout: crate::fast_hash::FxHashSet<(i32, i32)>) {
         self.lod_cutout = cutout;
+        if self.lod_retiring.is_empty() {
+            return;
+        }
         let released: Vec<_> = self
             .lod_retiring
             .iter()

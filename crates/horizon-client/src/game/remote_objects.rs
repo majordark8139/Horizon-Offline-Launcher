@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 /// `Mth.rotLerp(alpha, from, to)`: `from` turned `alpha` of the way to `to` by
 /// the shorter arc (`wrapDegrees` of the difference).
+#[inline]
 pub(super) fn rot_lerp(alpha: f32, from: f32, to: f32) -> f32 {
     let mut d = (to - from) % 360.0;
     if d >= 180.0 {
@@ -25,6 +26,7 @@ pub(super) fn rot_lerp(alpha: f32, from: f32, to: f32) -> f32 {
 
 /// One `LinearInterpolationHandler` step of a yaw with `steps` ticks left:
 /// a `1 / steps` share of the way to `target`, so the last step lands on it.
+#[inline]
 pub(super) fn lerp_yaw_step(yaw: f32, target: f32, steps: u32) -> f32 {
     if steps == 0 {
         yaw
@@ -186,22 +188,22 @@ impl Game<'_> {
         let id = id as u32;
         for (index, _, value) in values {
             if let (8, Value::Item(stack)) = (index, value)
-                && self.ominous_spawners.iter().any(|s| s.id == id)
+                && let Some(pos) = self.ominous_spawners.iter().position(|s| s.id == id)
             {
                 // OminousItemSpawner.DATA_ITEM.
                 if let (Some(item), Some(s)) = (
                     self.to_stack(stack),
-                    self.ominous_spawners.iter_mut().find(|s| s.id == id),
+                    self.ominous_spawners.get_mut(pos),
                 ) {
                     s.item = item;
                 }
-            } else if self.item_frames.iter().any(|f| f.id == id) {
+            } else if let Some(pos) = self.item_frames.iter().position(|f| f.id == id) {
                 // HangingEntity.DATA_DIRECTION, ItemFrame.DATA_ITEM and DATA_ROTATION.
                 let item = match (index, value) {
                     (9, Value::Item(stack)) => Some(self.to_stack(stack)),
                     _ => None,
                 };
-                let Some(f) = self.item_frames.iter_mut().find(|f| f.id == id) else {
+                let Some(f) = self.item_frames.get_mut(pos) else {
                     continue;
                 };
                 match (index, value) {
@@ -213,11 +215,11 @@ impl Game<'_> {
                 if let Some(item) = item {
                     f.item = item;
                 }
-            } else if self.paintings.iter().any(|p| p.id == id) {
+            } else if let Some(pos) = self.paintings.iter().position(|p| p.id == id) {
                 // Painting.DATA_PAINTING_VARIANT_ID: a registry holder (id + 1).
                 if let (9, Value::Id(holder)) = (index, value)
                     && let Some(v) = self.remote_painting_variant(holder - 1)
-                    && let Some(p) = self.paintings.iter_mut().find(|p| p.id == id)
+                    && let Some(p) = self.paintings.get_mut(pos)
                 {
                     p.variant = v.id;
                     p.width = v.width;
@@ -312,14 +314,14 @@ impl Game<'_> {
         id: i32,
         slots: &[(u8, Option<horizon_protocol::item::Stack>)],
     ) {
-        if !self.armor_stands.iter().any(|a| a.id == id as u32) {
+        let Some(pos) = self.armor_stands.iter().position(|a| a.id == id as u32) else {
             return;
-        }
+        };
         let items: Vec<_> = slots
             .iter()
             .map(|(slot, stack)| (usize::from(*slot), self.to_stack(stack)))
             .collect();
-        if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id as u32) {
+        if let Some(a) = self.armor_stands.get_mut(pos) {
             for (slot, item) in items {
                 if let Some(s) = a.equipment.get_mut(slot) {
                     *s = item;

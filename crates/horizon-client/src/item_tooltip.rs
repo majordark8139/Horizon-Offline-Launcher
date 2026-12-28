@@ -157,11 +157,9 @@ pub fn attribute_lines(
             }
             if std::mem::take(&mut first) {
                 lines.push((String::new(), u32::MAX));
-                lines.push((
-                    translate(&format!("item.modifiers.{group}"))
-                        .unwrap_or_else(|| format!("item.modifiers.{group}")),
-                    rgba(170, 170, 170, 255),
-                ));
+                let key = format!("item.modifiers.{group}");
+                let label = translate(&key).unwrap_or(key);
+                lines.push((label, rgba(170, 170, 170, 255)));
             }
             let id = match operation.as_str() {
                 "add_multiplied_base" => 1,
@@ -195,6 +193,7 @@ pub fn attribute_lines(
 
 /// The attribute modifiers a mob effect adds per amplifier level
 /// (`MobEffects`): attribute, amount, operation id.
+#[inline]
 fn effect_modifier(effect: &str) -> Option<(&'static str, f64, usize)> {
     Some(match effect {
         "speed" => ("movement_speed", 0.2, 2),
@@ -208,6 +207,7 @@ fn effect_modifier(effect: &str) -> Option<(&'static str, f64, usize)> {
     })
 }
 
+#[inline]
 fn is_potion_item(item: &str) -> bool {
     item.ends_with("potion") || item == "minecraft:tipped_arrow"
 }
@@ -277,11 +277,18 @@ pub fn name_line(stack: &ItemStack, translate: &dyn Fn(&str) -> Option<String>) 
     } else {
         None
     };
+    if let Some(name) = key.and_then(|k| translate(&k)) {
+        return name;
+    }
     // `Item.getDescriptionId`: `Util.makeDescriptionId("item", id)`, or the
     // block's for a block item, in the item's own namespace.
-    let id = format!("{namespace}.{}", path.replace('/', "."));
-    key.and_then(|k| translate(&k))
-        .or_else(|| translate(&format!("item.{id}")))
+    let dot_path = if path.contains('/') {
+        std::borrow::Cow::Owned(path.replace('/', "."))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let id = format!("{namespace}.{dot_path}");
+    translate(&format!("item.{id}"))
         .or_else(|| translate(&format!("block.{id}")))
         .unwrap_or_else(|| path.replace('_', " "))
 }
@@ -920,7 +927,7 @@ pub fn detail_lines(
     lines.extend(jukebox_line(stack, info, &display, translate));
     // Trim.addToTooltip.
     if let Some((material, pattern)) = data.and_then(|d| d.trim.as_ref()) {
-        let short = |s: &str| s.trim_start_matches("minecraft:").to_owned();
+        let short = |s: &str| s.trim_start_matches("minecraft:");
         lines.push(text("item.minecraft.smithing_template.upgrade"));
         lines.push(format!(
             " {}",

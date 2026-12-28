@@ -68,14 +68,20 @@ pub fn position_from_path(path: &Path) -> io::Result<ChunkPos> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| invalid("invalid region filename"))?;
-    let parts: Vec<_> = name.split('.').collect();
-    if parts.len() != 4 || parts[0] != "r" || parts[3] != "mca" {
+    let mut parts = name.split('.');
+    let (Some("r"), Some(xs), Some(zs), Some("mca"), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
         return Err(invalid("expected r.<x>.<z>.mca"));
-    }
-    let x: i32 = parts[1]
+    };
+    let x: i32 = xs
         .parse()
         .map_err(|_| invalid("invalid region x coordinate"))?;
-    let z: i32 = parts[2]
+    let z: i32 = zs
         .parse()
         .map_err(|_| invalid("invalid region z coordinate"))?;
     // Regions outside this range cannot be addressed with signed chunk coordinates.
@@ -85,6 +91,7 @@ pub fn position_from_path(path: &Path) -> io::Result<ChunkPos> {
     Ok(ChunkPos::new(x, z))
 }
 
+#[inline]
 fn slot(region: ChunkPos, chunk: ChunkPos) -> io::Result<usize> {
     if chunk.region() != region {
         return Err(invalid("chunk does not belong to this region"));
@@ -92,6 +99,7 @@ fn slot(region: ChunkPos, chunk: ChunkPos) -> io::Result<usize> {
     let (x, z) = chunk.region_local();
     Ok(usize::from(x) + usize::from(z) * 32)
 }
+#[inline]
 fn position(region: ChunkPos, index: usize) -> ChunkPos {
     ChunkPos::new(
         region.x * 32 + (index % 32) as i32,
@@ -109,6 +117,7 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 }
 
 impl RegionFile {
+    #[inline]
     pub fn position(&self) -> ChunkPos {
         self.position
     }
@@ -147,12 +156,20 @@ impl RegionFile {
         let mut offsets = [0; 1024];
         let mut timestamps = [0; 1024];
         for i in 0..1024 {
-            offsets[i] = u32::from_be_bytes(header[i * 4..i * 4 + 4].try_into().unwrap());
-            timestamps[i] = u32::from_be_bytes(
-                header[SECTOR + i * 4..SECTOR + i * 4 + 4]
-                    .try_into()
-                    .unwrap(),
-            );
+            let base = i * 4;
+            let tbase = SECTOR + base;
+            offsets[i] = u32::from_be_bytes([
+                header[base],
+                header[base + 1],
+                header[base + 2],
+                header[base + 3],
+            ]);
+            timestamps[i] = u32::from_be_bytes([
+                header[tbase],
+                header[tbase + 1],
+                header[tbase + 2],
+                header[tbase + 3],
+            ]);
             if offsets[i] == 0 {
                 continue;
             }
@@ -228,10 +245,10 @@ impl RegionFile {
             self.free(start, sectors);
             return Err(invalid("region sector address limit exceeded"));
         }
-        let directory = self.path.parent().unwrap_or(Path::new(".")).to_owned();
-        let external_file = external_path(&directory, chunk);
         let mut data = Vec::with_capacity(sectors * SECTOR);
         if external {
+            let directory = self.path.parent().unwrap_or(Path::new("."));
+            let external_file = external_path(directory, chunk);
             let temporary = directory.join(format!(".c.{}.{}.mcc.tmp", chunk.x, chunk.z));
             let written = File::create(&temporary)
                 .and_then(|mut f| {
@@ -266,7 +283,8 @@ impl RegionFile {
         self.timestamps[i] = record.timestamp;
         self.write_header()?;
         if !external {
-            remove_if_exists(&external_file)?;
+            let directory = self.path.parent().unwrap_or(Path::new("."));
+            remove_if_exists(&external_path(directory, chunk))?;
         }
         if old != 0 {
             self.free((old >> 8) as usize, (old & 255) as usize);
@@ -368,7 +386,7 @@ impl RegionFile {
         if position_from_path(destination)? != self.position {
             return Err(invalid("export region coordinates differ"));
         }
-        let mut replacements = BTreeChanges::new();
+        let mut replacements = horizon_core::fast_hash::FxHashMap::default();
         for (chunk, record) in changes {
             let i = slot(self.position, *chunk)?;
             if replacements.insert(i, record.as_ref()).is_some() {
@@ -389,7 +407,7 @@ impl RegionFile {
         writer.finish()
     }
 }
-type BTreeChanges<'a> = std::collections::BTreeMap<usize, Option<&'a ChunkRecord>>;
+
 
 static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
 
@@ -515,13 +533,15 @@ impl RegionWriter {
         }
         self.file
             .set_len(u64::from(self.next_sector) * SECTOR as u64)?;
+        let mut header = [0u8; HEADER];
+        for i in 0..1024 {
+            let base = i * 4;
+            header[base..base + 4].copy_from_slice(&self.offsets[i].to_be_bytes());
+            header[SECTOR + base..SECTOR + base + 4]
+                .copy_from_slice(&self.timestamps[i].to_be_bytes());
+        }
         self.file.seek(SeekFrom::Start(0))?;
-        for value in self.offsets {
-            self.file.write_all(&value.to_be_bytes())?;
-        }
-        for value in self.timestamps {
-            self.file.write_all(&value.to_be_bytes())?;
-        }
+        self.file.write_all(&header)?;
         self.file.sync_all()?;
         // Hard-link publication fails atomically if another writer won the name.
         fs::hard_link(&self.temporary, &self.destination)?;

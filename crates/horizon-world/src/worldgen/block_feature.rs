@@ -93,6 +93,7 @@ impl<'r> FeatureBlockBindings<'r> {
         let blocks = Arc::new(super::tree_blocks::TreeBlocks::build(self)?);
         Ok(self.tree_blocks.get_or_init(|| blocks).clone())
     }
+    #[inline]
     pub fn registry(&self) -> &'r BlockRegistry {
         self.registry
     }
@@ -180,10 +181,12 @@ impl<'r> FeatureBlockBindings<'r> {
         let mut blocks = BTreeMap::<String, BTreeSet<BlockStateId>>::new();
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
-            blocks
-                .entry(registry.state(id).unwrap().name.clone())
-                .or_default()
-                .insert(id);
+            let name = &registry.state(id).unwrap().name;
+            if let Some(set) = blocks.get_mut(name.as_str()) {
+                set.insert(id);
+            } else {
+                blocks.entry(name.clone()).or_default().insert(id);
+            }
         }
         let mut bound_tags = BTreeMap::new();
         for (name, entries) in tags {

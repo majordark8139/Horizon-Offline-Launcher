@@ -361,6 +361,21 @@ pub(super) fn baby_index(species: Species) -> Option<u8> {
 /// The variant and look entries of `mob_meta`'s mobs (registry holders, the
 /// fish's, the bee's, the copper golem's weathering...), in a match of their
 /// own: `mob_meta`'s arms hold these mobs' other entries.
+#[inline]
+fn mc_registry_id(hub: &Hub, registry: &str, name: &str) -> Option<i32> {
+    const PREFIX: &[u8] = b"minecraft:";
+    let total = PREFIX.len() + name.len();
+    if total <= 64 {
+        let mut buf = [0u8; 64];
+        buf[..PREFIX.len()].copy_from_slice(PREFIX);
+        buf[PREFIX.len()..total].copy_from_slice(name.as_bytes());
+        if let Ok(full) = std::str::from_utf8(&buf[..total]) {
+            return hub.registry_id(registry, full);
+        }
+    }
+    hub.registry_id(registry, &format!("minecraft:{name}"))
+}
+
 fn mob_variant_meta(
     m: &Mob,
     hub: &Hub,
@@ -368,7 +383,7 @@ fn mob_variant_meta(
     defaults: &mut Vec<(u8, i32, Value)>,
 ) {
     let (kind, e) = (m.kind.id.as_str(), &m.extra);
-    let id = |registry: &str, name: &str| hub.registry_id(registry, &format!("minecraft:{name}"));
+    let id = |registry: &str, name: &str| mc_registry_id(hub, registry, name);
     match kind {
         // Axolotl.DATA_VARIANT (after AgeableMob's two).
         "minecraft:axolotl" => {
@@ -510,13 +525,14 @@ pub(super) fn mob_meta(
     // The entries are the class's: a content mod's living type has its
     // template's.
     let kind = m.kind.class_id();
+    let species = m.species();
     // Entity.DATA_SHARED_FLAGS_ID: on fire 0x01, sprinting 0x08 (a dashing
     // cat or ocelot), swimming 0x10 (a drowned under water,
     // `Drowned.setSwimming`), invisible 0x20 (the effect's flag) and glowing
     // 0x40 (LivingEntity.updateGlowingStatus).
     let shared = i8::from(m.is_on_fire())
         | i8::from(m.extra.sprinting) << 3
-        | i8::from(m.species() == Species::Drowned && m.extra.flag) << 4
+        | i8::from(species == Species::Drowned && m.extra.flag) << 4
         | i8::from(m.invisible || horizon_client::mobs::trader::is_invisible(m)) << 5
         | i8::from(m.is_currently_glowing()) << 6;
     if shared != 0 {
@@ -557,13 +573,15 @@ pub(super) fn mob_meta(
     defaults.push((9, serializer::FLOAT, Value::Float(1.0)));
     // LivingEntity.DATA_EFFECT_PARTICLES and DATA_EFFECT_AMBIENCE_ID: the
     // swirls of its effects (the ones a mob has are visible, not ambient).
-    meta.extend(
-        hub.effect_meta(
-            (m.extra.effects.iter())
-                .filter(|e| !m.extra.hidden_effects.contains(&e.0))
-                .map(|e| (e.0, m.extra.ambient_effects.contains(&e.0))),
-        ),
-    );
+    if !m.extra.effects.is_empty() {
+        meta.extend(
+            hub.effect_meta(
+                (m.extra.effects.iter())
+                    .filter(|e| !m.extra.hidden_effects.contains(&e.0))
+                    .map(|e| (e.0, m.extra.ambient_effects.contains(&e.0))),
+            ),
+        );
+    }
     defaults.push((10, serializer::PARTICLES, Value::Particles(Vec::new())));
     defaults.push((11, serializer::BOOLEAN, Value::Bool(false)));
     // Mob.DATA_MOB_FLAGS_ID: no AI 1, left-handed 2, aggressive 4 (what
@@ -576,13 +594,13 @@ pub(super) fn mob_meta(
     }
     defaults.push((15, serializer::BYTE, Value::Byte(0)));
     // AgeableMob.DATA_BABY_ID (and Zombie's, Zoglin's, Piglin's).
-    if let Some(index) = baby_index(m.species()) {
+    if let Some(index) = baby_index(species) {
         if m.is_baby() {
             meta.push((index, serializer::BOOLEAN, Value::Bool(true)));
         }
         defaults.push((index, serializer::BOOLEAN, Value::Bool(false)));
         // AgeableMob.AGE_LOCKED, the entry after it (not Zombie's or Piglin's).
-        if index == 16 && horizon_client::mobs::finalize::ageable(m.species()) {
+        if index == 16 && horizon_client::mobs::finalize::ageable(species) {
             if m.extra.age_locked {
                 meta.push((17, serializer::BOOLEAN, Value::Bool(true)));
             }
@@ -590,7 +608,7 @@ pub(super) fn mob_meta(
         }
     }
     let e = &m.extra;
-    let id = |registry: &str, name: &str| hub.registry_id(registry, &format!("minecraft:{name}"));
+    let id = |registry: &str, name: &str| mc_registry_id(hub, registry, name);
     // Pig.DATA_BOOST_TIME and Strider.DATA_BOOST_TIME (18, the first entry
     // after AgeableMob's two). The total `boost()` stored in `counter2`.
     // The default 0 is not registered: vanilla never writes it back, and the

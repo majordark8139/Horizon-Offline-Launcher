@@ -12,7 +12,8 @@ use crate::{
     Error, Result,
     buf::{Reader, Writer},
 };
-use std::sync::OnceLock;
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
+use std::{fmt::Write as _, sync::OnceLock};
 
 /// The custom payload channel, both ways.
 pub const CHANNEL: &str = "horizon:mod_list";
@@ -35,6 +36,7 @@ pub enum Side {
 }
 
 impl Side {
+    #[inline]
     fn code(self) -> u8 {
         match self {
             Side::Both => 0,
@@ -43,6 +45,7 @@ impl Side {
         }
     }
 
+    #[inline]
     fn from_code(code: u8) -> Result<Self> {
         match code {
             0 => Ok(Side::Both),
@@ -78,6 +81,7 @@ pub fn set_local(mut entries: Vec<Entry>) -> bool {
 
 /// Whether `set_local` has run: a pack reload then skips reading and hashing
 /// the mods' files again, since the first list stays.
+#[inline]
 pub fn is_set() -> bool {
     LOCAL.get().is_some()
 }
@@ -99,13 +103,13 @@ pub fn shared(entries: &[Entry]) -> Vec<Entry> {
 
 /// A list as a payload.
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
-    let cut = |s: &str| -> String { s.chars().take(MAX_TEXT).collect() };
+    let cut = |s: &str| -> &str { s.char_indices().nth(MAX_TEXT).map_or(s, |(i, _)| &s[..i]) };
     let entries = &entries[..entries.len().min(MAX_ENTRIES)];
     let mut w = Writer::new();
     w.varint(entries.len() as i32);
     for e in entries {
-        w.string(&cut(&e.id));
-        w.string(&cut(&e.version));
+        w.string(cut(&e.id));
+        w.string(cut(&e.version));
         w.u8(e.side.code());
         match &e.sha256 {
             Some(hash) => {
@@ -161,6 +165,7 @@ pub struct Difference {
 }
 
 impl Difference {
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.missing.is_empty() && self.extra.is_empty() && self.changed.is_empty()
     }
@@ -178,7 +183,7 @@ impl Difference {
             }
             let mut text = names[..names.len().min(SHOWN)].join(", ");
             if names.len() > SHOWN {
-                text.push_str(&format!(" and {} more", names.len() - SHOWN));
+                let _ = write!(text, " and {} more", names.len() - SHOWN);
             }
             parts.push(format!("{label}: {text}"));
         }
@@ -191,8 +196,13 @@ impl Difference {
 /// player's.
 pub fn compare(server: &[Entry], client: &[Entry]) -> Difference {
     let mut difference = Difference::default();
+    let client_by_id: FxHashMap<&str, &Entry> = client
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    let server_ids: FxHashSet<&str> = server.iter().map(|s| s.id.as_str()).collect();
     for s in server.iter().filter(|s| s.side == Side::Both) {
-        match client.iter().find(|c| c.id == s.id) {
+        match client_by_id.get(s.id.as_str()).copied() {
             None => difference.missing.push(format!("{} {}", s.id, s.version)),
             Some(c) => {
                 let other_file = matches!((s.sha256, c.sha256), (Some(a), Some(b)) if a != b);
@@ -210,7 +220,7 @@ pub fn compare(server: &[Entry], client: &[Entry]) -> Difference {
         }
     }
     for c in client.iter().filter(|c| c.side == Side::Both) {
-        if !server.iter().any(|s| s.id == c.id) {
+        if !server_ids.contains(c.id.as_str()) {
             difference.extra.push(format!("{} {}", c.id, c.version));
         }
     }

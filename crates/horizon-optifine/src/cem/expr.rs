@@ -76,6 +76,7 @@ enum Bin {
     Ne,
 }
 impl Bin {
+    #[inline]
     fn apply(self, a: f32, b: f32) -> f32 {
         let t = |c: bool| if c { 1.0 } else { 0.0 };
         match self {
@@ -138,6 +139,7 @@ funcs! {
 
 const PI: f32 = std::f32::consts::PI;
 
+#[inline]
 fn wrap(x: f32, turn: f32) -> f32 {
     let r = x % turn;
     if r >= turn / 2.0 {
@@ -166,6 +168,7 @@ fn random_start() -> u64 {
     now ^ THREADS.fetch_add(1, Ordering::Relaxed).wrapping_mul(GOLDEN)
 }
 
+#[inline]
 fn random(seed: Option<f32>) -> f32 {
     let mut x = match seed {
         Some(s) => u64::from(s.to_bits()).wrapping_mul(GOLDEN) ^ 0xD1B5_4A32_D192_ED03,
@@ -184,6 +187,7 @@ fn random(seed: Option<f32>) -> f32 {
 
 impl Func {
     /// Whether two calls with the same arguments may give different results.
+    #[inline]
     fn varies(self, argc: usize) -> bool {
         matches!(self, Func::Random | Func::Randomb) && argc == 0
     }
@@ -334,7 +338,10 @@ impl<'a> Parser<'a, '_> {
             let two = self.src.get(start..start + 2);
             let len = match two {
                 Some("&&" | "||" | "<=" | ">=" | "==" | "!=") => 2,
-                _ if b"+-*/%!<>(),".contains(&c) => 1,
+                _ if matches!(
+                    c,
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'!' | b'<' | b'>' | b'(' | b')' | b','
+                ) => 1,
                 _ => return err(format!("unexpected {:?}", c as char), start),
             };
             self.pos += len;
@@ -548,7 +555,7 @@ fn fold(n: Node) -> Node {
             (a, b) => bin(op, a, b),
         },
         Node::If(args) => {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(args.len());
             let mut args = args.into_iter();
             while args.len() > 1 {
                 let (c, v) = (fold(args.next().unwrap()), args.next().unwrap());
@@ -572,9 +579,11 @@ fn fold(n: Node) -> Node {
         }
         Node::Call(f, args) => {
             let args: Vec<Node> = args.into_iter().map(fold).collect();
-            match args.iter().map(num).collect::<Option<Vec<f32>>>() {
-                Some(values) if !f.varies(values.len()) => Node::Num(f.apply(&values)),
-                _ => Node::Call(f, args),
+            if !f.varies(args.len()) && args.iter().all(|a| matches!(a, Node::Num(_))) {
+                let values: Vec<f32> = args.iter().filter_map(num).collect();
+                Node::Num(f.apply(&values))
+            } else {
+                Node::Call(f, args)
             }
         }
         n => n,
@@ -587,6 +596,7 @@ struct Emit {
     max: usize,
 }
 impl Emit {
+    #[inline]
     fn push(&mut self, op: Op, change: isize) {
         self.code.push(op);
         self.depth = self
@@ -595,9 +605,11 @@ impl Emit {
             .expect("stack underflow");
         self.max = self.max.max(self.depth);
     }
+    #[inline]
     fn here(&self) -> u32 {
         self.code.len() as u32
     }
+    #[inline]
     fn patch(&mut self, at: u32) {
         let to = self.here();
         match &mut self.code[at as usize] {
@@ -619,7 +631,7 @@ impl Emit {
                 self.push(Op::Bin(*op), -1);
             }
             Node::If(args) => {
-                let mut ends = Vec::new();
+                let mut ends = Vec::with_capacity(args.len() / 2);
                 for pair in args.as_chunks::<2>().0 {
                     self.node(&pair[0]);
                     let next = self.here();

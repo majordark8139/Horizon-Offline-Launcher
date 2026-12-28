@@ -25,11 +25,13 @@ struct Parser<'a> {
     depth: usize,
 }
 impl Parser<'_> {
+    #[inline]
     fn ws(&mut self) {
         while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
             self.i += 1;
         }
     }
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
@@ -84,10 +86,16 @@ impl Parser<'_> {
                         {
                             Value::String(word)
                         } else {
-                            match (digits.parse::<i64>(), digits.parse::<f64>()) {
-                                (Ok(n), _) if digits.len() + 1 >= word.len() => Value::from(n),
-                                (_, Ok(f)) if digits.len() + 1 >= word.len() => Value::from(f),
-                                _ => Value::String(word),
+                            if digits.len() + 1 >= word.len() {
+                                if let Ok(n) = digits.parse::<i64>() {
+                                    Value::from(n)
+                                } else if let Ok(f) = digits.parse::<f64>() {
+                                    Value::from(f)
+                                } else {
+                                    Value::String(word)
+                                }
+                            } else {
+                                Value::String(word)
                             }
                         }
                     }
@@ -182,21 +190,32 @@ impl Parser<'_> {
             return Ok(self.unquoted());
         };
         self.i += 1;
-        let mut out = Vec::new();
+        let start = self.i;
+        let mut out: Option<Vec<u8>> = None;
         while let Some(c) = self.peek() {
             self.i += 1;
             match c {
                 b'\\' => {
+                    let buf = out.get_or_insert_with(|| self.s[start..self.i - 1].to_vec());
                     let Some(e) = self.peek() else { break };
                     self.i += 1;
-                    out.push(match e {
+                    buf.push(match e {
                         b'n' => b'\n',
                         b't' => b'\t',
                         other => other,
                     });
                 }
-                c if c == q => return Ok(String::from_utf8_lossy(&out).into_owned()),
-                c => out.push(c),
+                c if c == q => {
+                    return Ok(match out {
+                        Some(buf) => String::from_utf8_lossy(&buf).into_owned(),
+                        None => String::from_utf8_lossy(&self.s[start..self.i - 1]).into_owned(),
+                    });
+                }
+                c => {
+                    if let Some(buf) = out.as_mut() {
+                        buf.push(c);
+                    }
+                }
             }
         }
         Err("unterminated string".into())
@@ -204,6 +223,7 @@ impl Parser<'_> {
 }
 /// `click_event` / `hover_event`, or the pre-datafixer `clickEvent` /
 /// `hoverEvent` names SNBT and older chat JSON still use.
+#[inline]
 fn style_event_object<'a>(
     o: &'a serde_json::Map<String, Value>,
     modern: &str,
@@ -215,6 +235,7 @@ fn style_event_object<'a>(
 }
 
 /// Style flags from JSON bools, or SNBT `1b`/`0b` which parse as numbers.
+#[inline]
 fn style_flag(v: Option<&Value>) -> Option<bool> {
     match v {
         Some(Value::Bool(b)) => Some(*b),
@@ -227,6 +248,7 @@ fn style_flag(v: Option<&Value>) -> Option<bool> {
 /// https only, scheme case-insensitive. Every `open_url` a server sends must
 /// pass it: anything else (`file:`, a UNC path, a custom protocol handler)
 /// could start a program through the system's URL handler.
+#[inline]
 pub fn untrusted_http_url(url: &str) -> bool {
     url.split_once(':').is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")

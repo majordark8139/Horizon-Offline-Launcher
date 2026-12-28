@@ -6,6 +6,7 @@
 //! `models/`) keeps its vanilla id, so it is not packed twice.
 
 use horizon_assets::model::{CuboidModel, TextureSlot};
+use horizon_core::fast_hash::FxHashSet;
 use horizon_optifine::cit::{Kind, Rule};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -42,17 +43,20 @@ fn id(resource: &str, folder: &str, ext: &str) -> Option<String> {
 }
 
 /// The atlas sprite id of a `.png` resource path.
+#[inline]
 pub fn sprite_id(resource: &str) -> Option<String> {
     id(resource, "textures", "png")
 }
 
 /// The model id of a `.json` resource path.
+#[inline]
 pub fn model_id(resource: &str) -> Option<String> {
     id(resource, "models", "json")
 }
 
 /// The resource path of a `horizon_cit` id, with the extension `ext`; `None` for other ids,
 /// and for one that would leave the resource root (a pack model may write any id).
+#[inline]
 pub fn resource(id: &str, ext: &str) -> Option<String> {
     let rest = id.strip_prefix(NAMESPACE)?.strip_prefix(':')?;
     horizon_optifine::paths::valid(rest).then(|| format!("assets/{rest}.{ext}"))
@@ -127,7 +131,7 @@ const MAX_PARENTS: usize = 16;
 /// names it (or a model whose parents reach it) keeps its vanilla model.
 pub fn load_models(root: &Path, rules: &[Rule]) -> BTreeMap<String, CuboidModel> {
     let mut out = BTreeMap::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = FxHashSet::default();
     for rule in rules.iter().filter(|r| r.kind == Kind::Item) {
         let named = rule.models.iter().map(|(_, path)| path);
         for path in rule.model.iter().chain(named) {
@@ -141,7 +145,7 @@ fn load_model(
     root: &Path,
     resource: &str,
     depth: usize,
-    seen: &mut BTreeSet<String>,
+    seen: &mut FxHashSet<String>,
     out: &mut BTreeMap<String, CuboidModel>,
 ) {
     let Some(id) = model_id(resource) else {
@@ -184,12 +188,17 @@ fn load_model(
 
 /// The `horizon_cit` sprites `models` name, which the atlas packs beside [`item_sprites`].
 pub fn model_sprites(models: &BTreeMap<String, CuboidModel>) -> BTreeSet<String> {
-    let prefix = format!("{NAMESPACE}:");
     models
         .values()
         .flat_map(|m| m.textures.values())
         .filter_map(|slot| match slot {
-            TextureSlot::Material(m) if m.sprite.starts_with(&prefix) => Some(m.sprite.clone()),
+            TextureSlot::Material(m)
+                if m.sprite
+                    .strip_prefix(NAMESPACE)
+                    .is_some_and(|r| r.starts_with(':')) =>
+            {
+                Some(m.sprite.clone())
+            }
             _ => None,
         })
         .collect()

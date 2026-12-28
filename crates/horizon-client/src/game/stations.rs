@@ -4,10 +4,12 @@
 //! `AnvilScreen`, `GrindstoneScreen`, `SmithingScreen`, `StonecutterScreen`,
 //! `BrewingStandScreen`); item rules live in `horizon_client::stations`.
 /// Invalid measurements must not reach tooltip positioning or reserve empty space.
+#[inline]
 fn tooltip_component_size(size: Option<[f32; 2]>) -> Option<[f32; 2]> {
     size.filter(|size| size.iter().all(|v| v.is_finite() && *v > 0.0))
 }
 
+#[inline]
 fn tooltip_position(
     (x, y): (f32, f32),
     (width, height): (f32, f32),
@@ -88,7 +90,8 @@ impl EnchantBook {
         self.flip += self.flip_a;
     }
     /// `EnchantmentScreen.extractBook`'s `open` and `flip` at the partial tick.
-    pub(super) fn at(&self, partial: f32) -> (f32, f32) {
+    #[inline]
+pub(super) fn at(&self, partial: f32) -> (f32, f32) {
         (
             self.o_open + (self.open - self.o_open) * partial,
             self.o_flip + (self.flip - self.o_flip) * partial,
@@ -132,7 +135,8 @@ impl Kind {
             _ => return None,
         })
     }
-    pub(super) fn inputs(self) -> usize {
+    #[inline]
+pub(super) fn inputs(self) -> usize {
         match self {
             Self::Smithing | Self::Loom => 3,
             Self::Stonecutter | Self::Beacon => 1,
@@ -190,7 +194,8 @@ impl Kind {
         table[i.min(table.len() - 1)]
     }
     /// Whether the menu has a result slot after its inputs.
-    pub(super) fn has_result(self) -> bool {
+    #[inline]
+pub(super) fn has_result(self) -> bool {
         self.result_pos().is_some()
     }
     fn result_pos(self) -> Option<(f32, f32)> {
@@ -418,6 +423,7 @@ impl Station {
 }
 
 /// `at` is on one of a list's `rows`, with no row further that way.
+#[inline]
 fn off_visible_rows(rows: &[[f32; 4]], at: (f32, f32), up: bool) -> bool {
     let inside =
         |r: &[f32; 4]| at.0 >= r[0] && at.0 < r[0] + r[2] && at.1 >= r[1] && at.1 < r[1] + r[3];
@@ -430,23 +436,28 @@ fn off_visible_rows(rows: &[[f32; 4]], at: (f32, f32), up: bool) -> bool {
 }
 
 /// `StonecutterScreen.getOffscreenRows`: the recipe rows below the 4x3 grid.
+#[inline]
 fn stonecutter_offscreen_rows(recipes: usize) -> i32 {
     recipes.div_ceil(4) as i32 - 3
 }
 /// `startIndex` for a scroller position: the first recipe of the nearest row.
+#[inline]
 fn stonecutter_start(recipes: usize, offs: f32) -> usize {
     ((offs * stonecutter_offscreen_rows(recipes) as f32 + 0.5) as i32).max(0) as usize * 4
 }
 /// `StonecutterScreen.mouseDragged`: the scroller position under the cursor,
 /// `y` relative to the GUI origin (the 54-px track starts at 14).
+#[inline]
 fn stonecutter_drag_offs(y: f32) -> f32 {
     ((y - 14.0 - 7.5) / (54.0 - 15.0)).clamp(0.0, 1.0)
 }
 
 /// The 108x19 enchantment button `i` (relative to the GUI origin).
+#[inline]
 fn enchant_button(i: usize) -> (f32, f32, f32, f32) {
     (60.0, 14.0 + 19.0 * i as f32, 108.0, 19.0)
 }
+#[inline]
 fn inside(p: (f32, f32), x: f32, y: f32, w: f32, h: f32) -> bool {
     p.0 >= x && p.1 >= y && p.0 < x + w && p.1 < y + h
 }
@@ -516,6 +527,7 @@ const WORDS: &[&str] = &[
     "baguette",
 ];
 const GREY: u32 = 0xFF40_4040;
+#[inline]
 fn argb(c: i32) -> u32 {
     let c = c as u32;
     rgba(
@@ -527,6 +539,7 @@ fn argb(c: i32) -> u32 {
 }
 
 /// A text style's `0xRRGGBB` colour from a HUD colour (`rgba`).
+#[inline]
 fn rgb_of(rgba: u32) -> u32 {
     (rgba & 0xFF) << 16 | (rgba >> 8 & 0xFF) << 8 | (rgba >> 16 & 0xFF)
 }
@@ -540,10 +553,12 @@ impl Game<'_> {
     }
     /// `Component.translatable`: the selected language (which `lang` layers
     /// over `en_us`), the caller's English text last.
-    pub(super) fn translate(&self, key: &str, fallback: &str) -> String {
+    #[inline]
+pub(super) fn translate(&self, key: &str, fallback: &str) -> String {
         horizon_client::lang::get_or(key, fallback)
     }
-    fn brewing_open(&self) -> bool {
+    #[inline]
+fn brewing_open(&self) -> bool {
         matches!(self.container_kind(), Some(BlockEntity::Brewing(_)))
     }
     /// Opens a workstation menu for the block; false when it is not one.
@@ -620,7 +635,8 @@ impl Game<'_> {
     }
     /// How many slots `station_slots` lists, counted without building it
     /// (`Game::slot_count` asks every frame): same branches, same order.
-    pub(super) fn station_slot_count(&self) -> Option<usize> {
+    #[inline]
+pub(super) fn station_slot_count(&self) -> Option<usize> {
         if self.brewing_open() {
             return Some(36 + 5);
         }
@@ -896,14 +912,17 @@ impl Game<'_> {
         targets: &[usize],
         reverse: bool,
     ) -> bool {
-        let order: Vec<usize> = if reverse {
-            targets.iter().rev().copied().collect()
-        } else {
-            targets.to_vec()
+        let slot_at = |i: usize| {
+            if reverse {
+                targets[targets.len() - 1 - i]
+            } else {
+                targets[i]
+            }
         };
         let start = stack.count;
         if self.max_stack(stack) > 1 {
-            for &t in &order {
+            for i in 0..targets.len() {
+                let t = slot_at(i);
                 if stack.count == 0 {
                     break;
                 }
@@ -918,7 +937,8 @@ impl Game<'_> {
                 }
             }
         }
-        for &t in &order {
+        for i in 0..targets.len() {
+            let t = slot_at(i);
             if stack.count == 0 {
                 break;
             }
@@ -1468,10 +1488,9 @@ impl Game<'_> {
             return;
         };
         let cell = sheet.w / 16;
-        let (px, py) = (
-            (sheet.u0 * atlas.width as f32) as u32,
-            (sheet.v0 * atlas.height as f32) as u32,
-        );
+        let (aw, ah) = (atlas.width as f32, atlas.height as f32);
+        let (inv_w, inv_h) = (1.0 / aw, 1.0 / ah);
+        let (px, py) = ((sheet.u0 * aw) as u32, (sheet.v0 * ah) as u32);
         let mut cursor = x;
         for ch in text.chars() {
             let advance = if ch == ' ' {
@@ -1489,10 +1508,10 @@ impl Game<'_> {
                     break;
                 }
                 let r = horizon_client::hud::Rect {
-                    u0: cx as f32 / atlas.width as f32,
-                    v0: cy as f32 / atlas.height as f32,
-                    u1: (cx + cell) as f32 / atlas.width as f32,
-                    v1: (cy + cell) as f32 / atlas.height as f32,
+                    u0: cx as f32 * inv_w,
+                    v0: cy as f32 * inv_h,
+                    u1: (cx + cell) as f32 * inv_w,
+                    v1: (cy + cell) as f32 * inv_h,
                     w: cell,
                     h: cell,
                 };
@@ -1529,9 +1548,8 @@ impl Game<'_> {
         // `SmithingScreen.containerTick`: the icons of the empty slots follow the template.
         let (now, partial) = (self.visual_ticks(), self.clock.camera_fraction() as f32);
         if let Some(s) = self.station.as_mut().filter(|s| s.kind == Kind::Smithing) {
-            let template = s.inputs[0].as_ref().map(|t| t.item.clone());
-            let (base, base_len, additions, additions_len) =
-                smithing_slot_icons(template.as_deref());
+            let template = s.inputs[0].as_ref().map(|t| t.item.as_ref());
+            let (base, base_len, additions, additions_len) = smithing_slot_icons(template);
             let lists: [&[&'static str]; 3] = [
                 &EMPTY_TEMPLATE_ICONS,
                 &base[..base_len],
@@ -1626,20 +1644,15 @@ impl Game<'_> {
             );
             batch.text(atlas, &inventory_label, ox + 8.0, oy + 72.0, GREY, false);
             // Empty-slot icons.
-            for (i, icon) in [
-                (300, "potion"),
-                (301, "potion"),
-                (302, "potion"),
-                (304, "brewing_fuel"),
+            for (i, sprite) in [
+                (300, "gui/sprites/container/slot/potion"),
+                (301, "gui/sprites/container/slot/potion"),
+                (302, "gui/sprites/container/slot/potion"),
+                (304, "gui/sprites/container/slot/brewing_fuel"),
             ] {
                 if self.slot_mut(i).is_none() {
                     let (sx, sy) = self.station_slot_position(i).unwrap_or_default();
-                    batch.sprite(
-                        &self.gui.atlas,
-                        &format!("gui/sprites/container/slot/{icon}"),
-                        ox + sx,
-                        oy + sy,
-                    );
+                    batch.sprite(&self.gui.atlas, sprite, ox + sx, oy + sy);
                 }
             }
         } else if let Some(kind) = self.station.as_ref().map(|s| s.kind) {
@@ -1695,6 +1708,17 @@ impl Game<'_> {
                     let gold = s.inputs[1].as_ref().map_or(0, |l| l.count as i32);
                     let level = self.experience.level;
                     let offers = s.offers.clone();
+                    const LEVEL_DISABLED: [&str; 3] = [
+                        "gui/sprites/container/enchanting_table/level_1_disabled",
+                        "gui/sprites/container/enchanting_table/level_2_disabled",
+                        "gui/sprites/container/enchanting_table/level_3_disabled",
+                    ];
+                    const LEVEL_ENABLED: [&str; 3] = [
+                        "gui/sprites/container/enchanting_table/level_1",
+                        "gui/sprites/container/enchanting_table/level_2",
+                        "gui/sprites/container/enchanting_table/level_3",
+                    ];
+                    let mut message = String::with_capacity(48);
                     for i in 0..3 {
                         let (bx, by, bw, bh) = enchant_button(i);
                         let cost = offers.costs[i];
@@ -1713,13 +1737,15 @@ impl Game<'_> {
                         let cost_text = cost.to_string();
                         let text_width = 86.0 - HudBatch::text_width(atlas, &cost_text);
                         let count = names.next_int_bound(2).unwrap_or(0) + 3;
-                        let words: Vec<&str> = (0..count)
-                            .map(|_| {
-                                WORDS
-                                    [names.next_int_bound(WORDS.len() as i32).unwrap_or(0) as usize]
-                            })
-                            .collect();
-                        let message = words.join(" ");
+                        message.clear();
+                        for w in 0..count {
+                            if w > 0 {
+                                message.push(' ');
+                            }
+                            message.push_str(
+                                WORDS[names.next_int_bound(WORDS.len() as i32).unwrap_or(0) as usize],
+                            );
+                        }
                         let disabled = (gold < i as i32 + 1 || level < cost) && !self.creative;
                         let col: i32 = if disabled {
                             batch.sprite_scaled(
@@ -1733,10 +1759,7 @@ impl Game<'_> {
                             );
                             batch.sprite(
                                 atlas,
-                                &format!(
-                                    "gui/sprites/container/enchanting_table/level_{}_disabled",
-                                    i + 1
-                                ),
+                                LEVEL_DISABLED[i],
                                 ox + bx + 1.0,
                                 oy + by + 1.0,
                             );
@@ -1754,13 +1777,13 @@ impl Game<'_> {
                         } else {
                             let hover = inside(local, bx, by, bw, bh);
                             let sprite = if hover {
-                                "enchantment_slot_highlighted"
+                                "gui/sprites/container/enchanting_table/enchantment_slot_highlighted"
                             } else {
-                                "enchantment_slot"
+                                "gui/sprites/container/enchanting_table/enchantment_slot"
                             };
                             batch.sprite_scaled(
                                 atlas,
-                                &format!("gui/sprites/container/enchanting_table/{sprite}"),
+                                sprite,
                                 ox + bx,
                                 oy + by,
                                 bw,
@@ -1769,7 +1792,7 @@ impl Game<'_> {
                             );
                             batch.sprite(
                                 atlas,
-                                &format!("gui/sprites/container/enchanting_table/level_{}", i + 1),
+                                LEVEL_ENABLED[i],
                                 ox + bx + 1.0,
                                 oy + by + 1.0,
                             );
@@ -1864,13 +1887,13 @@ impl Game<'_> {
                 }
                 Kind::Anvil => {
                     let field = if s.inputs[0].is_some() {
-                        "text_field"
+                        "gui/sprites/container/anvil/text_field"
                     } else {
-                        "text_field_disabled"
+                        "gui/sprites/container/anvil/text_field_disabled"
                     };
                     batch.sprite_scaled(
                         atlas,
-                        &format!("gui/sprites/container/anvil/{field}"),
+                        field,
                         ox + 59.0,
                         oy + 20.0,
                         110.0,
@@ -2026,13 +2049,13 @@ impl Game<'_> {
                     let active = display && s.stone.recipes.len() > 12;
                     let offs = if active { s.scroll } else { 0.0 };
                     let scroller = if active {
-                        "scroller"
+                        "gui/sprites/container/stonecutter/scroller"
                     } else {
-                        "scroller_disabled"
+                        "gui/sprites/container/stonecutter/scroller_disabled"
                     };
                     batch.sprite(
                         atlas,
-                        &format!("gui/sprites/container/stonecutter/{scroller}"),
+                        scroller,
                         ox + 119.0,
                         oy + 15.0 + (41.0 * offs).floor(),
                     );
@@ -2061,15 +2084,15 @@ impl Game<'_> {
                             );
                             let hover = inside(local, x, y, 16.0, 18.0);
                             let sprite = if Some(index) == selected {
-                                "recipe_selected"
+                                "gui/sprites/container/stonecutter/recipe_selected"
                             } else if hover {
-                                "recipe_highlighted"
+                                "gui/sprites/container/stonecutter/recipe_highlighted"
                             } else {
-                                "recipe"
+                                "gui/sprites/container/stonecutter/recipe"
                             };
                             batch.sprite_scaled(
                                 &self.gui.atlas,
-                                &format!("gui/sprites/container/stonecutter/{sprite}"),
+                                sprite,
                                 ox + x,
                                 oy + y - 1.0,
                                 16.0,
@@ -2382,7 +2405,7 @@ impl Game<'_> {
             push(&mut lines, text, gray);
         }
         if display.shows("minecraft:trim")
-            && let Some((material, pattern)) = stack.data().and_then(|d| d.trim.clone())
+            && let Some((material, pattern)) = stack.data().and_then(|d| d.trim.as_ref())
         {
             push(
                 &mut lines,
@@ -2390,11 +2413,12 @@ impl Game<'_> {
                     .unwrap_or_else(|| "Upgrade:".to_owned()),
                 rgba(170, 170, 170, 255),
             );
-            let short = |s: &str| s.trim_start_matches("minecraft:").to_owned();
-            let p = translate(&format!("trim_pattern.minecraft.{}", short(&pattern)))
-                .unwrap_or_else(|| short(&pattern));
-            let m = translate(&format!("trim_material.minecraft.{}", short(&material)))
-                .unwrap_or_else(|| short(&material));
+            let p_short = pattern.trim_start_matches("minecraft:");
+            let m_short = material.trim_start_matches("minecraft:");
+            let p = translate(&format!("trim_pattern.minecraft.{p_short}"))
+                .unwrap_or_else(|| p_short.to_owned());
+            let m = translate(&format!("trim_material.minecraft.{m_short}"))
+                .unwrap_or_else(|| m_short.to_owned());
             push(&mut lines, format!(" {p}"), rgba(170, 170, 170, 255));
             push(&mut lines, format!(" {m}"), rgba(170, 170, 170, 255));
         }
@@ -2629,7 +2653,8 @@ impl Game<'_> {
         })
     }
     /// Options.advancedItemTooltips (F3+H).
-    fn options_advanced_tooltips(&self) -> bool {
+    #[inline]
+fn options_advanced_tooltips(&self) -> bool {
         self.settings.file.bool("advancedItemTooltips")
     }
     /// `TooltipRenderUtil`: dark box with the purple border, first line spaced.
@@ -2856,16 +2881,15 @@ impl Game<'_> {
     ) {
         for (i, (at, stack)) in layout.slots.iter().enumerate() {
             let selected = layout.selected == Some(i);
-            let sprite = |name: &str| format!("gui/sprites/container/bundle/{name}");
             // Each draw takes the atlas on its own: the item's needs `&mut self`.
             horizon_client::ui::nine_slice(
                 batch,
                 &self.gui.atlas,
-                &sprite(if selected {
-                    "slot_highlight_back"
+                if selected {
+                    "gui/sprites/container/bundle/slot_highlight_back"
                 } else {
-                    "slot_background"
-                }),
+                    "gui/sprites/container/bundle/slot_background"
+                },
                 at[0],
                 at[1],
                 24.0,
@@ -2879,7 +2903,7 @@ impl Game<'_> {
                 horizon_client::ui::nine_slice(
                     batch,
                     &self.gui.atlas,
-                    &sprite("slot_highlight_front"),
+                    "gui/sprites/container/bundle/slot_highlight_front",
                     x,
                     y,
                     24.0,

@@ -310,6 +310,7 @@ impl Game<'_> {
     }
     /// A server with no player of its own and nobody it acts for: there is
     /// no player for advancements and statistics.
+    #[inline]
     pub(super) fn no_player_here(&self) -> bool {
         self.options.dedicated.is_some() && self.lan_acting.is_none()
     }
@@ -830,7 +831,10 @@ impl Game<'_> {
     pub(super) fn recipe_unlocked(&mut self, unlocked: &[String]) {
         let mut allowed = Vec::with_capacity(unlocked.len());
         let mut refused = Vec::new();
-        if let (Some(player), Some(name)) = (self.lan_acting_uuid, self.lan_acting_name.clone()) {
+        if !unlocked.is_empty()
+            && let (Some(player), Some(name)) =
+                (self.lan_acting_uuid, self.lan_acting_name.clone())
+        {
             for recipe in unlocked {
                 let mut cancel = false;
                 self.native_player_recipe_discovered(player, &name, recipe, &mut cancel);
@@ -957,25 +961,22 @@ impl Game<'_> {
                 let name = adv_name(a);
                 // PlayerList.broadcastSystemMessage: everyone hears of a
                 // network player's advancement.
-                match self.lan_acting_name.clone() {
+                if self.lan_acting_name.is_some() {
                     // Player.getDisplayName.
-                    Some(_) => {
-                        let player = self.target_name(super::commands::Target::Player);
-                        self.adv
-                            .announced
-                            .push(Text::translate(key, &[player, name]));
+                    let player = self.target_name(super::commands::Target::Player);
+                    self.adv
+                        .announced
+                        .push(Text::translate(key, &[player, name]));
+                } else {
+                    let text = Text::translate(key, &[self.player_display_text(), name]);
+                    // The guests hear of the host's advancement too.
+                    if let Some(host) = &self.lan {
+                        host.hub
+                            .system_message(horizon_client::lan::data::component_nbt(
+                                &text.component(),
+                            ));
                     }
-                    None => {
-                        let text = Text::translate(key, &[self.player_display_text(), name]);
-                        // The guests hear of the host's advancement too.
-                        if let Some(host) = &self.lan {
-                            host.hub
-                                .system_message(horizon_client::lan::data::component_nbt(
-                                    &text.component(),
-                                ));
-                        }
-                        self.system_message(text);
-                    }
+                    self.system_message(text);
                 }
             }
         }
@@ -2137,7 +2138,6 @@ impl Game<'_> {
         let t = &self.adv.toasts[index];
         let x = batch.width - 160.0 * t.slide.portion;
         let fully_for = t.slide.fully_for;
-        let (title, frame, icon) = (t.title.clone(), t.frame, t.icon.clone());
         let recipe = t
             .is_recipe()
             .then(|| t.recipes[t.displayed_recipe(fully_for, multiplier)].clone());
@@ -2157,6 +2157,7 @@ impl Game<'_> {
             self.draw_item_model(batch, &item, x + 8.0, y + 8.0);
             return;
         }
+        let (title, frame, icon) = (t.title.clone(), t.frame, t.icon.clone());
         let atlas = &self.gui.atlas;
         batch.sprite(atlas, "gui/sprites/toast/advancement", x, y);
         let (key, color) = toast_label(frame);
@@ -2198,6 +2199,7 @@ impl Game<'_> {
 }
 /// The toast's frame label and its colour (`AdvancementToast`: -30465, pink,
 /// for a challenge, else -256, yellow), packed as `hud::rgba` for the batch.
+#[inline]
 fn toast_label(frame: Frame) -> (&'static str, u32) {
     match frame {
         Frame::Task => ("advancements.toast.task", rgba(255, 255, 0, 255)),
@@ -2218,6 +2220,7 @@ pub(super) fn adv_name(a: &adv::Advancement) -> Text {
     });
     Text::translate("chat.square_brackets", &[title]).with_color(color)
 }
+#[inline]
 fn frame_color(frame: Frame) -> u32 {
     match frame {
         Frame::Challenge => text::DARK_PURPLE,
@@ -2310,12 +2313,18 @@ impl Game<'_> {
         icons: Vec<String>,
     ) {
         use horizon_client::scoreboard::tag_to_json;
-        let mut list: Vec<adv::Advancement> = Vec::new();
-        let mut positions: Vec<(f32, f32)> = Vec::new();
+        let added_ids: horizon_client::fast_hash::FxHashSet<&str> =
+            p.added.iter().map(|a| a.id.as_str()).collect();
+        let dup_added = p.added.len() != added_ids.len();
+        let old_cap = if p.reset { 0 } else { self.adv.tree.list.len() };
+        let mut list: Vec<adv::Advancement> = Vec::with_capacity(old_cap + p.added.len());
+        let mut positions: Vec<(f32, f32)> = Vec::with_capacity(old_cap + p.added.len());
         if !p.reset {
+            let removed: horizon_client::fast_hash::FxHashSet<&str> =
+                p.removed.iter().map(String::as_str).collect();
             let old = self.adv.positions.take().unwrap_or_default();
             for (i, a) in self.adv.tree.list.iter().enumerate() {
-                if !p.removed.contains(&a.id) {
+                if !removed.contains(a.id.as_str()) && !added_ids.contains(a.id.as_str()) {
                     list.push(a.clone());
                     positions.push(old.get(i).copied().unwrap_or((0.0, 0.0)));
                 }
@@ -2326,8 +2335,11 @@ impl Game<'_> {
         for id in &p.removed {
             self.adv.progress.criteria.remove(id);
         }
+        drop(added_ids);
         for (a, icon) in p.added.into_iter().zip(icons) {
-            list.retain(|o| o.id != a.id);
+            if dup_added {
+                list.retain(|o| o.id != a.id);
+            }
             let display = a.display.map(|d| adv::Display {
                 icon,
                 title: tag_to_json(&d.title),
@@ -2363,6 +2375,7 @@ impl Game<'_> {
             positions.push((a.x, a.y));
         }
         let mut tree = Tree::default();
+        tree.by_id.reserve(list.len());
         tree.list = list;
         for (i, a) in tree.list.iter().enumerate() {
             tree.by_id.insert(a.id.clone(), i);

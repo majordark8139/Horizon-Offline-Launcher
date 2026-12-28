@@ -43,6 +43,7 @@ const CROUCH_AMOUNT: usize = 1;
 /// `Fox.MAX_CROUCH_AMOUNT`.
 const MAX_CROUCH_AMOUNT: f32 = 5.0;
 
+#[inline]
 pub fn flag(m: &Mob, f: i32) -> bool {
     m.extra.ints[0] & f != 0
 }
@@ -66,6 +67,7 @@ pub fn awake_ambient(m: &mut Mob, w: &MobWorld) -> &'static str {
 }
 /// `SoundEvents.FOX_SCREECH`.
 pub const SCREECH: &str = "entity.fox.screech";
+#[inline]
 fn set_flag(m: &mut Mob, f: i32, on: bool) {
     if on {
         m.extra.ints[0] |= f;
@@ -114,10 +116,12 @@ pub fn trust_breeders(
     }
 }
 /// `Fox.canMove`, which `FoxMoveControl` waits for.
+#[inline]
 pub fn can_move(m: &Mob) -> bool {
     !flag(m, SLEEPING | SITTING | FACEPLANTED)
 }
 /// `FoxLookControl.resetXRotOnTick`: stalking and pouncing keep their pitch.
+#[inline]
 pub fn resets_x_rot(m: &Mob) -> bool {
     !flag(m, POUNCING | CROUCHING | INTERESTED | FACEPLANTED)
 }
@@ -237,6 +241,7 @@ pub fn client_tick(m: &mut Mob) {
     };
 }
 /// `Fox.isFullyCrouched`.
+#[inline]
 fn fully_crouched(m: &Mob) -> bool {
     m.anim.v[CROUCH_AMOUNT] == MAX_CROUCH_AMOUNT
 }
@@ -250,16 +255,16 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         return;
     }
     m.extra.ints[TICKS_SINCE_EATEN] += 1;
-    if let Some(item) = m.extra.main_hand.clone()
-        && eats(w, &item)
-        && m.ai.target.is_none()
+    if m.ai.target.is_none()
         && m.on_ground
         && !flag(m, SLEEPING)
+        && m.extra.main_hand.as_deref().is_some_and(|item| eats(w, item))
     {
         let eaten = m.extra.ints[TICKS_SINCE_EATEN];
         if eaten > 600 {
             // ItemStack.finishUsingItem: the consumable's on-consumed effects
             // run (a chorus fruit teleports it), then a use remainder stays.
+            let item = m.extra.main_hand.clone().unwrap_or_default();
             consume(w, m, events, &item);
             m.extra.set_main_hand(
                 w.items
@@ -460,13 +465,13 @@ fn alertable(m: &Mob, w: &MobWorld) -> bool {
         .nearby(from, 12.0, |s: &Seen| {
             s.id != id
                 && (s.position.y - y).abs() <= 6.0
-                && m.distance_sqr(s.position) <= 144.0
                 && match s.species {
                     Species::Fox => false,
                     Species::Chicken | Species::Rabbit => true,
                     Species::Wolf | Species::Cat | Species::Parrot | Species::Nautilus => !s.tame,
                     _ => true,
                 }
+                && m.distance_sqr(s.position) <= 144.0
         })
         .next()
         .is_some();
@@ -616,6 +621,7 @@ fn path_clear(m: &Mob, w: &MobWorld, to: Vec3) -> bool {
     }
     true
 }
+#[inline]
 fn signum(x: f64) -> f64 {
     if x > 0.0 {
         1.0
@@ -669,24 +675,18 @@ impl Goal for StalkPrey {
         MOVE | LOOK
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if flag(m, SLEEPING) {
+        if flag(m, SLEEPING | CROUCHING | INTERESTED) || m.ai.jumping {
             return false;
         }
-        let Some(t) = m.target_info(cx.w) else {
+        let Some(super::Who::Mob(id)) = m.ai.target else {
             return false;
         };
-        let stalkable = match m.ai.target {
-            Some(super::Who::Mob(id)) => {
-                cx.w.seen(id)
-                    .is_some_and(|s| matches!(s.species, Species::Chicken | Species::Rabbit))
-            }
-            _ => false,
+        let Some(t) = m.target_info(cx.w).filter(|t| t.alive) else {
+            return false;
         };
-        t.alive
-            && stalkable
+        cx.w.seen(id)
+            .is_some_and(|s| matches!(s.species, Species::Chicken | Species::Rabbit))
             && m.distance_sqr(t.position) > 36.0
-            && !flag(m, CROUCHING | INTERESTED)
-            && !m.ai.jumping
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         set_flag(m, SITTING | FACEPLANTED, false);
@@ -931,8 +931,7 @@ fn has_berries(w: &MobWorld, p: [i32; 3]) -> bool {
     match w.block_name(p[0], p[1], p[2]) {
         "minecraft:sweet_berry_bush" => w
             .prop(p[0], p[1], p[2], "age")
-            .and_then(|a| a.parse::<i32>().ok())
-            .is_some_and(|a| a >= 2),
+            .is_some_and(|a| matches!(a, "2" | "3")),
         "minecraft:cave_vines" | "minecraft:cave_vines_plant" => {
             w.prop(p[0], p[1], p[2], "berries") == Some("true")
         }
@@ -1177,7 +1176,7 @@ impl Goal for SearchForItems {
         if m.random.next_int_bound(reduced(10)).unwrap_or(0) != 0 {
             return false;
         }
-        m.extra.point.is_some() && m.extra.main_hand.is_none()
+        m.extra.point.is_some()
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(at) = m.extra.point {

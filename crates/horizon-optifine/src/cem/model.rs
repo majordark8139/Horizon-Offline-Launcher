@@ -24,7 +24,8 @@
 
 use super::json::{Json, get};
 use crate::paths;
-use std::{collections::HashMap, rc::Rc};
+use horizon_core::fast_hash::FxHashMap;
+use std::rc::Rc;
 
 /// One face of a box, as `horizon_client::mobs::Polygon` holds it: `[x, y, z, u, v]` vertices
 /// in model pixels, UV a fraction of the texture, and the outward normal.
@@ -102,15 +103,15 @@ impl Def for [(String, Json)] {
 /// An object's pairs and, for each key, the position of its last pair.
 struct Layer {
     pairs: Vec<(String, Json)>,
-    index: HashMap<String, usize>,
+    index: FxHashMap<String, usize>,
 }
 impl Layer {
     fn new(pairs: Vec<(String, Json)>) -> Rc<Layer> {
-        let index = pairs.iter().enumerate().map(|(i, (k, _))| (k.clone(), i));
-        Rc::new(Layer {
-            index: index.collect(),
-            pairs,
-        })
+        let mut index = FxHashMap::with_capacity_and_hasher(pairs.len(), Default::default());
+        for (i, (k, _)) in pairs.iter().enumerate() {
+            index.insert(k.clone(), i);
+        }
+        Rc::new(Layer { index, pairs })
     }
 }
 /// An entry's keys: its own, then its `.jpm`'s, then its `baseId` entry's, each layer over the
@@ -152,11 +153,13 @@ impl Bake {
 }
 
 /// What reading or copying a string of the files costs.
+#[inline]
 fn text_cost(s: &str) -> usize {
     s.len().div_ceil(64)
 }
 
 /// A string value, paid for; None also when it doesn't fit what is left.
+#[inline]
 fn string<'a>(v: Option<&'a Json>, bake: &mut Bake) -> Option<&'a str> {
     v?.as_str().filter(|s| bake.spend(text_cost(s)))
 }
@@ -189,10 +192,10 @@ pub fn parse_jem(
         texture,
         ..EntityModel::default()
     };
-    let mut jpms: HashMap<String, Result<Rc<Layer>, String>> = HashMap::new();
+    let mut jpms: FxHashMap<String, Result<Rc<Layer>, String>> = FxHashMap::default();
     let mut bytes = text.len();
     // The first entry with an id is the one `baseId` finds.
-    let mut by_id: HashMap<String, Layers> = HashMap::new();
+    let mut by_id: FxHashMap<String, Layers> = FxHashMap::default();
     for (n, entry) in objects(root.get("models")).enumerate() {
         if n == MAX_ENTRIES {
             out.warnings
@@ -287,28 +290,30 @@ fn jpm(
     path: &str,
     model: &str,
     read: &mut dyn FnMut(&str) -> Option<String>,
-    cache: &mut HashMap<String, Result<Rc<Layer>, String>>,
+    cache: &mut FxHashMap<String, Result<Rc<Layer>, String>>,
     bytes: &mut usize,
 ) -> Result<Rc<Layer>, String> {
     let Some(file) = paths::resolve(path, model) else {
         return Err(format!("{path}: {model} is outside the pack"));
     };
-    cache
-        .entry(file.clone())
-        .or_insert_with(|| {
-            let text = read(&file).ok_or_else(|| format!("{path}: missing {file}"))?;
-            *bytes = bytes.saturating_add(text.len());
-            if *bytes > MAX_BYTES {
-                return Err(format!(
-                    "{file}: the model's files are larger than {MAX_BYTES} bytes together"
-                ));
-            }
-            match Json::parse(&text).map_err(|e| format!("{file}: {e}"))? {
-                Json::Obj(pairs) => Ok(Layer::new(pairs)),
-                _ => Err(format!("{file}: not an object")),
-            }
-        })
-        .clone()
+    if let Some(hit) = cache.get(&file) {
+        return hit.clone();
+    }
+    let built = (|| {
+        let text = read(&file).ok_or_else(|| format!("{path}: missing {file}"))?;
+        *bytes = bytes.saturating_add(text.len());
+        if *bytes > MAX_BYTES {
+            return Err(format!(
+                "{file}: the model's files are larger than {MAX_BYTES} bytes together"
+            ));
+        }
+        match Json::parse(&text).map_err(|e| format!("{file}: {e}"))? {
+            Json::Obj(pairs) => Ok(Layer::new(pairs)),
+            _ => Err(format!("{file}: not an object")),
+        }
+    })();
+    cache.insert(file, built.clone());
+    built
 }
 
 /// An entry's animations and what they cost, None when they don't fit in `left` with one to

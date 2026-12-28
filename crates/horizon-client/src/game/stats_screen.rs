@@ -2,6 +2,7 @@
 //! the player's statistics, with the Done button.
 use super::{Game, Screen};
 use horizon_client::{hud::HudBatch, items::ItemStack, text::Text, ui};
+use horizon_core::fast_hash::FxHashSet;
 use std::fmt::Write as _;
 use winit::keyboard::KeyCode;
 
@@ -93,6 +94,7 @@ enum Format {
     Distance,
     Time,
 }
+#[inline]
 fn two(v: f64) -> String {
     format!("{v:.2}")
 }
@@ -101,27 +103,40 @@ fn format(f: Format, v: i32) -> String {
     match f {
         Format::Default => {
             // NumberFormat.getIntegerInstance(Locale.US): thousands separators.
-            let digits = v.unsigned_abs().to_string();
-            let mut out = String::new();
-            for (i, c) in digits.chars().enumerate() {
-                if i > 0 && (digits.len() - i).is_multiple_of(3) {
-                    out.push(',');
+            let mut n = v.unsigned_abs();
+            let mut buf = [0u8; 16];
+            let mut pos = buf.len();
+            let mut group = 0u8;
+            if n == 0 {
+                pos -= 1;
+                buf[pos] = b'0';
+            } else {
+                while n > 0 {
+                    if group == 3 {
+                        pos -= 1;
+                        buf[pos] = b',';
+                        group = 0;
+                    }
+                    pos -= 1;
+                    buf[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    group += 1;
                 }
-                out.push(c);
             }
             if v < 0 {
-                out.insert(0, '-');
+                pos -= 1;
+                buf[pos] = b'-';
             }
-            out
+            std::str::from_utf8(&buf[pos..]).expect("ASCII digits").to_owned()
         }
         Format::Tenths => two(f64::from(v) * 0.1),
         Format::Distance => {
             let m = f64::from(v) / 100.0;
             let km = m / 1000.0;
             if km > 0.5 {
-                format!("{} km", two(km))
+                format!("{km:.2} km")
             } else if m > 0.5 {
-                format!("{} m", two(m))
+                format!("{m:.2} m")
             } else {
                 format!("{v} cm")
             }
@@ -131,18 +146,18 @@ fn format(f: Format, v: i32) -> String {
             let (min, h) = (s / 60.0, s / 3600.0);
             let (d, y) = (h / 24.0, h / 24.0 / 365.0);
             if y > 0.5 {
-                format!("{} y", two(y))
+                format!("{y:.2} y")
             } else if d > 0.5 {
-                format!("{} d", two(d))
+                format!("{d:.2} d")
             } else if h > 0.5 {
-                format!("{} h", two(h))
+                format!("{h:.2} h")
             } else if min > 0.5 {
-                format!("{} min", two(min))
+                format!("{min:.2} min")
             } else {
                 // Java's double + " s".
                 let mut t = String::new();
-                let _ = write!(t, "{s:?}");
-                format!("{t} s")
+                let _ = write!(t, "{s:?} s");
+                t
             }
         }
     }
@@ -155,6 +170,14 @@ const COLUMNS: [(&str, &str); 6] = [
     ("used", "gui/sprites/statistics/item_used"),
     ("picked_up", "gui/sprites/statistics/item_picked_up"),
     ("dropped", "gui/sprites/statistics/item_dropped"),
+];
+const COLUMN_KEYS: [&str; 6] = [
+    "minecraft:mined",
+    "minecraft:broken",
+    "minecraft:crafted",
+    "minecraft:used",
+    "minecraft:picked_up",
+    "minecraft:dropped",
 ];
 #[derive(Default)]
 pub(super) struct StatsUi {
@@ -186,6 +209,7 @@ impl StatsUi {
 }
 /// `InputConstants.Key.getNumericKeyValue`: the main row's digits and the
 /// keypad's, 1..9 and 0.
+#[inline]
 fn numeric_key_value(key: KeyCode) -> Option<usize> {
     Some(match key {
         KeyCode::Digit1 | KeyCode::Numpad1 => 1,
@@ -228,6 +252,7 @@ fn tab_key(current: usize, active: &[bool], key: KeyCode, shift: bool) -> Option
     None
 }
 /// `MenuTabBar` geometry: three tabs over at most 400 pixels.
+#[inline]
 fn tabs(w: f32) -> (f32, f32) {
     let total = w.min(400.0) - 28.0;
     let tab = ((total / 3.0) / 2.0).round() * 2.0;
@@ -250,6 +275,7 @@ impl Game<'_> {
     }
     /// The list's scrollbar column (right of the 280 pixel list) and the
     /// pixels it scrolls.
+    #[inline]
     fn stats_bar(w: f32) -> f32 {
         ((w - 280.0) / 2.0).floor() + 280.0 + 6.0
     }
@@ -268,18 +294,29 @@ impl Game<'_> {
     /// while their list has rows.
     fn stats_tab_active(&self, i: usize) -> bool {
         match i {
-            1 => !self.stat_items().is_empty(),
-            2 => !self.stat_mobs().is_empty(),
+            1 => COLUMN_KEYS.iter().any(|&key| {
+                self.stats
+                    .values
+                    .get(key)
+                    .is_some_and(|m| m.iter().any(|(k, v)| *v > 0 && k != "minecraft:air"))
+            }),
+            2 => ["minecraft:killed", "minecraft:killed_by"].iter().any(|&key| {
+                self.stats
+                    .values
+                    .get(key)
+                    .is_some_and(|m| m.values().any(|&v| v > 0))
+            }),
             _ => true,
         }
     }
     /// Items (and block items) with any non-zero column.
     fn stat_items(&self) -> Vec<String> {
         let mut items: Vec<String> = Vec::new();
-        for (ty, _) in COLUMNS {
-            if let Some(m) = self.stats.values.get(&format!("minecraft:{ty}")) {
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for key in COLUMN_KEYS {
+            if let Some(m) = self.stats.values.get(key) {
                 for (k, v) in m {
-                    if *v > 0 && k != "minecraft:air" && !items.contains(k) {
+                    if *v > 0 && k != "minecraft:air" && seen.insert(k.as_str()) {
                         items.push(k.clone());
                     }
                 }
@@ -293,10 +330,11 @@ impl Game<'_> {
     }
     fn stat_mobs(&self) -> Vec<String> {
         let mut mobs: Vec<String> = Vec::new();
-        for ty in ["killed", "killed_by"] {
-            if let Some(m) = self.stats.values.get(&format!("minecraft:{ty}")) {
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for key in ["minecraft:killed", "minecraft:killed_by"] {
+            if let Some(m) = self.stats.values.get(key) {
                 for (k, v) in m {
-                    if *v > 0 && !mobs.contains(k) {
+                    if *v > 0 && seen.insert(k.as_str()) {
                         mobs.push(k.clone());
                     }
                 }
@@ -307,7 +345,12 @@ impl Game<'_> {
     /// `MobRow`: the mob's name, its kills and killed-by lines, and their
     /// colours (grey when none).
     fn mob_row(&self, mob: &str) -> (Text, Text, Text, (u32, u32)) {
-        let name = Text::translate(&format!("entity.{}", mob.replace(':', ".")), &[]);
+        let mut entity_key = String::with_capacity(7 + mob.len());
+        entity_key.push_str("entity.");
+        for c in mob.chars() {
+            entity_key.push(if c == ':' { '.' } else { c });
+        }
+        let name = Text::translate(&entity_key, &[]);
         let kills = self.stats.get("killed", mob);
         let by = self.stats.get("killed_by", mob);
         let k = if kills == 0 {
@@ -450,7 +493,7 @@ impl Game<'_> {
                         (label, format(*f, v))
                     })
                     .collect();
-                sorted.sort_by_key(|(l, _)| l.plain());
+                sorted.sort_by_cached_key(|(l, _)| l.plain());
                 object_list(&|i| {
                     let (label, value) = &sorted[i];
                     tr("narrator.select", &[&format!("{} {value}", label.plain())])

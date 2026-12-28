@@ -44,6 +44,7 @@ pub enum RenderType {
 }
 impl RenderType {
     /// Accepts a bare or `minecraft:` name; others (mods' own types) are `None`.
+    #[inline]
     pub fn by_name(name: &str) -> Option<Self> {
         match name.strip_prefix("minecraft:").unwrap_or(name) {
             "solid" => Some(Self::Solid),
@@ -98,24 +99,28 @@ impl ElementMatrix {
             }
         };
         if rotation.rescale && !matrix.identity {
-            let scales: [f32; 3] = std::array::from_fn(|axis| {
-                let basis = std::array::from_fn(|i| if i == axis { 1.0 } else { 0.0 });
+            let scale_for = |basis: [f32; 3]| {
                 let column = matrix.direction(basis);
                 let maximum = java_max(java_max(column[0].abs(), column[1].abs()), column[2].abs());
                 1.0 / maximum
-            });
-            for (axis, scale) in scales.into_iter().enumerate() {
-                for row in &mut matrix.rows {
-                    row[axis] *= scale;
-                }
+            };
+            let s0 = scale_for([1.0, 0.0, 0.0]);
+            let s1 = scale_for([0.0, 1.0, 0.0]);
+            let s2 = scale_for([0.0, 0.0, 1.0]);
+            for row in &mut matrix.rows {
+                row[0] *= s0;
+                row[1] *= s1;
+                row[2] *= s2;
             }
         }
         matrix
     }
+    #[inline]
     fn direction(self, value: [f32; 3]) -> [f32; 3] {
         self.rows
             .map(|r| r[0] * value[0] + (r[1] * value[1] + r[2] * value[2]))
     }
+    #[inline]
     fn position(self, value: [f32; 3]) -> [f32; 3] {
         if self.identity {
             value
@@ -125,6 +130,7 @@ impl ElementMatrix {
         }
     }
 }
+#[inline]
 fn java_max(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
         f32::NAN
@@ -134,6 +140,7 @@ fn java_max(a: f32, b: f32) -> f32 {
 }
 /// JOML's default float path uses a double sine rounded to float, and obtains
 /// cosine's magnitude from that rounded sine. Keep all subsequent steps f32.
+#[inline]
 fn sin_cos(angle: f32) -> (f32, f32) {
     let sin = f64::from(angle).sin() as f32;
     let cos = (1.0 - sin * sin).sqrt();
@@ -153,6 +160,7 @@ fn sin_cos(angle: f32) -> (f32, f32) {
     )
 }
 
+#[inline]
 pub fn default_uv(from: [f32; 3], to: [f32; 3], direction: Direction) -> [f32; 4] {
     match direction {
         Direction::Down => [from[0], 16.0 - to[2], to[0], 16.0 - from[2]],
@@ -163,6 +171,7 @@ pub fn default_uv(from: [f32; 3], to: [f32; 3], direction: Direction) -> [f32; 4
         Direction::East => [16.0 - to[2], 16.0 - to[1], 16.0 - from[2], 16.0 - from[1]],
     }
 }
+#[inline]
 fn corners(from: [f32; 3], to: [f32; 3], direction: Direction) -> [[f32; 3]; 4] {
     let selectors = match direction {
         Direction::Down => [[0, 0, 1], [0, 0, 0], [1, 0, 0], [1, 0, 1]],
@@ -176,8 +185,16 @@ fn corners(from: [f32; 3], to: [f32; 3], direction: Direction) -> [[f32; 3]; 4] 
         .map(|selector| std::array::from_fn(|i| if selector[i] == 0 { from[i] } else { to[i] }))
 }
 fn facing(vertices: &[[f32; 3]; 4]) -> Option<Direction> {
-    let a: [f32; 3] = std::array::from_fn(|i| vertices[1][i] - vertices[0][i]);
-    let b: [f32; 3] = std::array::from_fn(|i| vertices[2][i] - vertices[0][i]);
+    let a = [
+        vertices[1][0] - vertices[0][0],
+        vertices[1][1] - vertices[0][1],
+        vertices[1][2] - vertices[0][2],
+    ];
+    let b = [
+        vertices[2][0] - vertices[0][0],
+        vertices[2][1] - vertices[0][1],
+        vertices[2][2] - vertices[0][2],
+    ];
     let n = [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -256,7 +273,7 @@ fn bake_into(
                 continue;
             }
             let face = face.as_ref().ok_or_else(|| error("null model face"))?;
-            let material = model.material(&face.texture)?.cloned().unwrap_or(Material {
+            let material = model.material(&face.texture)?.cloned().unwrap_or_else(|| Material {
                 sprite: "minecraft:missingno".to_owned(),
                 force_translucent: false,
             });
@@ -325,7 +342,7 @@ fn bake_obj(
         } else {
             model.material(slot)?
         };
-        let material = material.cloned().unwrap_or(Material {
+        let material = material.cloned().unwrap_or_else(|| Material {
             sprite: "minecraft:missingno".to_owned(),
             force_translucent: false,
         });
@@ -416,10 +433,19 @@ fn bake_face(
 ) -> Result<ModelQuad> {
     let mut positions = corners(element.from, element.to, direction).map(|v| v.map(|c| c / 16.0));
     if let (Some(rotation), Some(matrix)) = (&element.rotation, matrix) {
+        let origin = rotation.origin;
         for vertex in &mut positions {
-            let relative = std::array::from_fn(|i| vertex[i] - rotation.origin[i]);
+            let relative = [
+                vertex[0] - origin[0],
+                vertex[1] - origin[1],
+                vertex[2] - origin[2],
+            ];
             let rotated = matrix.position(relative);
-            *vertex = std::array::from_fn(|i| rotated[i] + rotation.origin[i]);
+            *vertex = [
+                rotated[0] + origin[0],
+                rotated[1] + origin[1],
+                rotated[2] + origin[2],
+            ];
         }
     }
     positions = positions.map(|v| transform.position(v));
@@ -427,7 +453,7 @@ fn bake_face(
         .uv
         .unwrap_or_else(|| default_uv(element.from, element.to, direction));
     let mut uv = std::array::from_fn(|i| {
-        let corner = (i + usize::from(face.rotation)) % 4;
+        let corner = (i + usize::from(face.rotation)) & 3;
         transform
             .uv(
                 direction,
@@ -445,13 +471,23 @@ fn bake_face(
         let mut min = [999.0; 3];
         let mut max = [-999.0; 3];
         for vertex in &positions {
-            for axis in 0..3 {
-                if vertex[axis] < min[axis] {
-                    min[axis] = vertex[axis];
-                }
-                if vertex[axis] > max[axis] {
-                    max[axis] = vertex[axis];
-                }
+            if vertex[0] < min[0] {
+                min[0] = vertex[0];
+            }
+            if vertex[0] > max[0] {
+                max[0] = vertex[0];
+            }
+            if vertex[1] < min[1] {
+                min[1] = vertex[1];
+            }
+            if vertex[1] > max[1] {
+                max[1] = vertex[1];
+            }
+            if vertex[2] < min[2] {
+                min[2] = vertex[2];
+            }
+            if vertex[2] > max[2] {
+                max[2] = vertex[2];
             }
         }
         for (index, expected) in corners(min, max, facing).into_iter().enumerate() {

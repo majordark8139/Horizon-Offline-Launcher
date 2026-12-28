@@ -12,6 +12,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 /// `predicate_property` for resolvers that hold the bound physical properties
 /// (`block_feature` and `state_provider`), in `BlockProperty` order.
+#[inline]
 pub(super) fn bound_property(
     values: Option<&[BoundBlockProperty; 4]>,
     property: BlockProperty,
@@ -216,7 +217,7 @@ impl BlockPredicate {
             "minecraft:volume_match" => {
                 let min = offset(required(&object, "min")?)?;
                 let max = offset(required(&object, "max")?)?;
-                if (0..3).any(|i| min[i] > max[i]) {
+                if min[0] > max[0] || min[1] > max[1] || min[2] > max[2] {
                     return Err(DecodeError::Field("predicate volume bounds"));
                 }
                 Ok(Self::Volume {
@@ -283,31 +284,52 @@ impl BlockPredicate {
         match self {
             Self::WouldSurvive { state, offset } => world.block_survives(
                 *state,
-                std::array::from_fn(|i| position[i].wrapping_add(offset[i])),
+                [
+                    position[0].wrapping_add(offset[0]),
+                    position[1].wrapping_add(offset[1]),
+                    position[2].wrapping_add(offset[2]),
+                ],
             ),
             Self::Property { property, offset } => {
-                let state = world
-                    .block_state(std::array::from_fn(|i| position[i].wrapping_add(offset[i])))?;
+                let state = world.block_state([
+                    position[0].wrapping_add(offset[0]),
+                    position[1].wrapping_add(offset[1]),
+                    position[2].wrapping_add(offset[2]),
+                ])?;
                 Ok(property.contains(state))
             }
             Self::HasSturdyFace { direction, offset } => world.face_sturdy(
-                std::array::from_fn(|i| position[i].wrapping_add(offset[i])),
+                [
+                    position[0].wrapping_add(offset[0]),
+                    position[1].wrapping_add(offset[1]),
+                    position[2].wrapping_add(offset[2]),
+                ],
                 *direction,
             ),
             Self::Unobstructed => world.unobstructed_block(position),
             Self::MatchingBiomes(biomes) => Ok(biomes.contains(&world.biome_identity(position)?)),
             Self::MatchingFluids { fluids, offset } => {
-                let state = world
-                    .block_state(std::array::from_fn(|i| position[i].wrapping_add(offset[i])))?;
+                let state = world.block_state([
+                    position[0].wrapping_add(offset[0]),
+                    position[1].wrapping_add(offset[1]),
+                    position[2].wrapping_add(offset[2]),
+                ])?;
                 Ok(fluids.contains(state))
             }
             Self::MatchingBlocks { states, offset } => {
-                let state = world
-                    .block_state(std::array::from_fn(|i| position[i].wrapping_add(offset[i])))?;
+                let state = world.block_state([
+                    position[0].wrapping_add(offset[0]),
+                    position[1].wrapping_add(offset[1]),
+                    position[2].wrapping_add(offset[2]),
+                ])?;
                 Ok(states.contains(&state))
             }
             Self::MatchingBlockTag { tag, offset } => world.block_matches_tag(
-                std::array::from_fn(|i| position[i].wrapping_add(offset[i])),
+                [
+                    position[0].wrapping_add(offset[0]),
+                    position[1].wrapping_add(offset[1]),
+                    position[2].wrapping_add(offset[2]),
+                ],
                 tag,
             ),
             Self::HeightRange { min, max } => {
@@ -326,8 +348,11 @@ impl BlockPredicate {
                 for x in min[0]..=max[0] {
                     for z in min[2]..=max[2] {
                         for y in min[1]..=max[1] {
-                            let offset = [x, y, z];
-                            let p = std::array::from_fn(|i| position[i].wrapping_add(offset[i]));
+                            let p = [
+                                position[0].wrapping_add(x),
+                                position[1].wrapping_add(y),
+                                position[2].wrapping_add(z),
+                            ];
                             if !predicate.test_inner(world, p, depth + 1, remaining)? {
                                 return Ok(false);
                             }
@@ -348,8 +373,11 @@ impl BlockPredicate {
                 }
                 Ok(all)
             }
-            Self::InsideWorldBounds(offset) => world
-                .inside_build_height(std::array::from_fn(|i| position[i].wrapping_add(offset[i]))),
+            Self::InsideWorldBounds(offset) => world.inside_build_height([
+                position[0].wrapping_add(offset[0]),
+                position[1].wrapping_add(offset[1]),
+                position[2].wrapping_add(offset[2]),
+            ]),
         }
     }
 }
@@ -369,7 +397,10 @@ fn vector(raw: &RawValue) -> Result<[i32; 3], DecodeError> {
 fn offset(raw: &RawValue) -> Result<[i32; 3], DecodeError> {
     let result = vector(raw)?;
     // Native Math.abs(MIN_VALUE) wraps and passes this codec.
-    if result.iter().any(|v| v.wrapping_abs() > 16) {
+    if result[0].wrapping_abs() > 16
+        || result[1].wrapping_abs() > 16
+        || result[2].wrapping_abs() > 16
+    {
         return Err(DecodeError::Field("predicate offset"));
     }
     Ok(result)

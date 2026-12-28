@@ -51,7 +51,11 @@ pub struct PowderSnowSubject {
 }
 /// `Strider.getLiquidCollisionShape`: `Block.column(16.0, 0.0, 8.0)`.
 fn strider_liquid_shape() -> VoxelShape {
-    VoxelShape::from_cube([1, 2, 1], &[true, false]).expect("a valid half-block column")
+    thread_local! {
+        static SHAPE: VoxelShape =
+            VoxelShape::from_cube([1, 2, 1], &[true, false]).expect("a valid half-block column");
+    }
+    SHAPE.with(VoxelShape::clone)
 }
 
 // Vanilla scopes this direction to Entity.move while a piston pushes it.
@@ -92,12 +96,14 @@ pub struct EntityCollisions<'a, W> {
 impl<W: BlockCollisionWorld> BlockCollisionWorld for EntityCollisions<'_, W> {
     type Error = W::Error;
     type Chunk = W::Chunk;
+    #[inline]
     fn collision_chunk(
         &mut self,
         p: ChunkPos,
     ) -> std::result::Result<Option<Self::Chunk>, Self::Error> {
         self.blocks.collision_chunk(p)
     }
+    #[inline]
     fn collision_block(
         &mut self,
         chunk: Self::Chunk,
@@ -105,6 +111,7 @@ impl<W: BlockCollisionWorld> BlockCollisionWorld for EntityCollisions<'_, W> {
     ) -> std::result::Result<CollisionBlock, Self::Error> {
         self.blocks.collision_block(chunk, p)
     }
+    #[inline]
     fn is_suffocating(
         &mut self,
         chunk: Self::Chunk,
@@ -113,6 +120,7 @@ impl<W: BlockCollisionWorld> BlockCollisionWorld for EntityCollisions<'_, W> {
     ) -> std::result::Result<bool, Self::Error> {
         self.blocks.is_suffocating(chunk, block, p)
     }
+    #[inline]
     fn may_reach_out(
         &mut self,
         chunk: Self::Chunk,
@@ -120,6 +128,7 @@ impl<W: BlockCollisionWorld> BlockCollisionWorld for EntityCollisions<'_, W> {
     ) -> std::result::Result<bool, Self::Error> {
         self.blocks.may_reach_out(chunk, section_y)
     }
+    #[inline]
     fn section_is_empty(
         &mut self,
         chunk: Self::Chunk,
@@ -127,9 +136,11 @@ impl<W: BlockCollisionWorld> BlockCollisionWorld for EntityCollisions<'_, W> {
     ) -> std::result::Result<bool, Self::Error> {
         self.blocks.section_is_empty(chunk, section_y)
     }
+    #[inline]
     fn missing_chunks_stay_missing(&self) -> bool {
         self.blocks.missing_chunks_stay_missing()
     }
+    #[inline]
     fn context_shape(
         &mut self,
         block: CollisionBlock,
@@ -147,9 +158,13 @@ impl<W: EntityMovementWorld<Error = io::Error>> EntityMovementWorld for EntityCo
         bounds: Aabb,
     ) -> io::Result<Vec<VoxelShape>> {
         let mut shapes = self.blocks.entity_collisions(entity, bounds)?;
+        if self.entities.is_empty() {
+            return Ok(shapes);
+        }
+        // EntityGetter.getEntityCollisions expands its entity query by 1e-7.
+        let query = bounds.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
         for &aabb in self.entities {
-            // EntityGetter.getEntityCollisions expands its entity query by 1e-7.
-            if aabb.intersects(bounds.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7))) {
+            if aabb.intersects(query) {
                 shapes.push(VoxelShape::from_box(aabb).map_err(io::Error::other)?);
             }
         }
@@ -157,6 +172,7 @@ impl<W: EntityMovementWorld<Error = io::Error>> EntityMovementWorld for EntityCo
     }
     /// `WorldBorder.isInsideCloseToBorder`: an entity inside the border and
     /// near it collides with its walls.
+    #[inline]
     fn movement_border(
         &mut self,
         entity: EntityIdentity,
@@ -365,54 +381,91 @@ impl SceneCollisions<'_, '_> {
             .offset(-1, -1, -1);
         let hi = BlockPos::containing(Vec3::new(max.x + 1.0e-7, max.y + 1.0e-7, max.z + 1.0e-7))
             .offset(1, 1, 1);
-        let size = |a: i32, b: i32| i64::from(b) - i64::from(a) + 1;
-        let cells = size(lo.x, hi.x) * size(lo.y, hi.y) * size(lo.z, hi.z);
-        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z || cells > 4096 {
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
             return false;
         }
-        let mut column: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
-        let mut section: Option<((i32, i32), i32, bool)> = None;
-        for z in lo.z..=hi.z {
-            for y in lo.y..=hi.y {
-                for x in lo.x..=hi.x {
-                    let outer = [
-                        x == lo.x || x == hi.x,
-                        y == lo.y || y == hi.y,
-                        z == lo.z || z == hi.z,
-                    ];
-                    let kind = outer.into_iter().filter(|&o| o).count();
-                    if kind == 3 {
+        let size = |a: i32, b: i32| i64::from(b) - i64::from(a) + 1;
+        let cells = size(lo.x, hi.x) * size(lo.y, hi.y) * size(lo.z, hi.z);
+        if cells > 4096 {
+            return false;
+        }
+        let (cx0, cx1) = (lo.x >> 4, hi.x >> 4);
+        let (cy0, cy1) = (lo.y >> 4, hi.y >> 4);
+        let (cz0, cz1) = (lo.z >> 4, hi.z >> 4);
+        let (in_x0, in_x1) = (lo.x.saturating_add(1), hi.x.saturating_sub(1));
+        let (in_y0, in_y1) = (lo.y.saturating_add(1), hi.y.saturating_sub(1));
+        let (in_z0, in_z1) = (lo.z.saturating_add(1), hi.z.saturating_sub(1));
+        for cz in cz0..=cz1 {
+            let z0 = lo.z.max(cz << 4);
+            let z1 = hi.z.min((cz << 4) + 15);
+            let has_z_out = z0 == lo.z || z1 == hi.z;
+            let iz0 = z0.max(in_z0);
+            let iz1 = z1.min(in_z1);
+            let has_z_in = iz0 <= iz1;
+            for cx in cx0..=cx1 {
+                // The scan passes the cells of a column that is not resident.
+                let Some(chunk) = self.world.chunks.get(&(cx, cz)) else {
+                    continue;
+                };
+                let x0 = lo.x.max(cx << 4);
+                let x1 = hi.x.min((cx << 4) + 15);
+                let has_x_out = x0 == lo.x || x1 == hi.x;
+                let ix0 = x0.max(in_x0);
+                let ix1 = x1.min(in_x1);
+                let has_x_in = ix0 <= ix1;
+                let min_sy = chunk.min_y() >> 4;
+                for sy in cy0..=cy1 {
+                    let y0 = lo.y.max(sy << 4);
+                    let y1 = hi.y.min((sy << 4) + 15);
+                    let has_y_out = y0 == lo.y || y1 == hi.y;
+                    let iy0 = y0.max(in_y0);
+                    let iy1 = y1.min(in_y1);
+                    let has_y_in = iy0 <= iy1;
+                    let section = sy
+                        .checked_sub(min_sy)
+                        .and_then(|s| usize::try_from(s).ok())
+                        .and_then(|s| chunk.sections.get(s))
+                        .map(Arc::as_ref);
+                    // A non-empty sub-box has a non-corner outer cell (kind 1 or 2)
+                    // iff at least one axis touches lo/hi and at least one has an inner coord.
+                    if (has_x_out || has_y_out || has_z_out)
+                        && (has_x_in || has_y_in || has_z_in)
+                        && self.section_reaches_out_opt(section)
+                    {
+                        return false;
+                    }
+                    if !(has_x_in && has_y_in && has_z_in) {
                         continue;
                     }
-                    let at = (x >> 4, z >> 4);
-                    let chunk = match column {
-                        Some((c, chunk)) if c == at => chunk,
-                        _ => {
-                            let chunk = self.world.chunks.get(&at).map(|c| &**c);
-                            column = Some((at, chunk));
-                            chunk
+                    let Some(section) = section else {
+                        if self.binding.may_collide(BlockStateId(0)) {
+                            return false;
                         }
-                    };
-                    // The scan passes the cells of a column that is not resident.
-                    let Some(chunk) = chunk else {
                         continue;
                     };
-                    if kind != 0 {
-                        let reaches = match section {
-                            Some((c, sy, reaches)) if c == at && sy == y >> 4 => reaches,
-                            _ => {
-                                let reaches = self.section_reaches_out(chunk, y >> 4);
-                                section = Some((at, y >> 4, reaches));
-                                reaches
-                            }
-                        };
-                        if reaches {
+                    let blocks = &section.blocks;
+                    if blocks.bits() == 0 {
+                        if self.binding.may_collide(BlockStateId(blocks.get(0))) {
                             return false;
                         }
                         continue;
                     }
-                    if self.binding.may_collide(chunk.block(x, y, z)) {
-                        return false;
+                    let inner_cells = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1);
+                    if inner_cells >= 16
+                        && !blocks.is_global()
+                        && !blocks.maybe_has(|v| self.binding.may_collide(BlockStateId(v)))
+                    {
+                        continue;
+                    }
+                    for y in iy0..=iy1 {
+                        for z in iz0..=iz1 {
+                            for x in ix0..=ix1 {
+                                let state = section.get(crate::chunk::index(x, y, z));
+                                if self.binding.may_collide(BlockStateId(state)) {
+                                    return false;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -420,41 +473,64 @@ impl SceneCollisions<'_, '_> {
         true
     }
 
+    #[inline]
+    fn section_reaches_out_opt(&self, section: Option<&crate::chunk::Section>) -> bool {
+        let Some(section) = section else {
+            return true;
+        };
+        let blocks = &section.blocks;
+        if blocks.bits() == 0 {
+            return self.binding.reaches_out(BlockStateId(blocks.get(0)));
+        }
+        blocks.is_global() || blocks.maybe_has(|v| self.binding.reaches_out(BlockStateId(v)))
+    }
+
     /// `may_reach_out`: whether a section's palette holds a block that reaches out of
     /// its cell; a global palette, or a section outside the column, may.
+    #[inline]
     fn section_reaches_out(&self, chunk: &crate::chunk::Chunk, section_y: i32) -> bool {
-        let blocks = usize::try_from(section_y - (chunk.min_y() >> 4))
-            .ok()
+        let section = section_y
+            .checked_sub(chunk.min_y() >> 4)
+            .and_then(|s| usize::try_from(s).ok())
             .and_then(|s| chunk.sections.get(s))
-            .map(|section| &section.blocks);
-        blocks.is_none_or(|blocks| {
-            blocks.is_global() || blocks.maybe_has(|v| self.binding.reaches_out(BlockStateId(v)))
-        })
+            .map(Arc::as_ref);
+        self.section_reaches_out_opt(section)
     }
 }
 impl<'w> BlockCollisionWorld for SceneCollisions<'w, '_> {
     type Error = io::Error;
     /// The resident column, looked up once per chunk the scan enters.
     type Chunk = &'w crate::chunk::Chunk;
+    #[inline]
     fn collision_chunk(&mut self, p: ChunkPos) -> io::Result<Option<Self::Chunk>> {
         Ok(self.world.chunks.get(&(p.x, p.z)).map(|chunk| &**chunk))
     }
+    #[inline]
     fn collision_block(&mut self, chunk: Self::Chunk, p: BlockPos) -> io::Result<CollisionBlock> {
         self.binding.collision_block(chunk.block(p.x, p.y, p.z))
     }
     /// From the section's palette, without reading its blocks; a palette
     /// of the whole registry reads every cell.
+    #[inline]
     fn may_reach_out(&mut self, chunk: Self::Chunk, section_y: i32) -> io::Result<bool> {
         Ok(self.section_reaches_out(chunk, section_y))
     }
     /// From the section's palette: every block it can hold has an empty shape (air, plants).
     /// A palette of the whole registry, or a section outside the column, is read cell by cell.
+    #[inline]
     fn section_is_empty(&mut self, chunk: Self::Chunk, section_y: i32) -> io::Result<bool> {
-        let blocks = usize::try_from(section_y - (chunk.min_y() >> 4))
-            .ok()
+        let blocks = section_y
+            .checked_sub(chunk.min_y() >> 4)
+            .and_then(|s| usize::try_from(s).ok())
             .and_then(|s| chunk.sections.get(s))
             .map(|section| &section.blocks);
         Ok(blocks.is_some_and(|blocks| {
+            if blocks.bits() == 0 {
+                return self
+                    .binding
+                    .collision_block(BlockStateId(blocks.get(0)))
+                    .is_ok_and(|block| block.empty_shape);
+            }
             !blocks.is_global()
                 && !blocks.maybe_has(|v| {
                     self.binding
@@ -464,9 +540,11 @@ impl<'w> BlockCollisionWorld for SceneCollisions<'w, '_> {
         }))
     }
     /// The resident columns do not change while a scan runs, and looking one up changes nothing.
+    #[inline]
     fn missing_chunks_stay_missing(&self) -> bool {
         true
     }
+    #[inline]
     fn is_suffocating(
         &mut self,
         _: Self::Chunk,
@@ -475,6 +553,7 @@ impl<'w> BlockCollisionWorld for SceneCollisions<'w, '_> {
     ) -> io::Result<bool> {
         Ok(false)
     }
+    #[inline]
     fn context_shape(
         &mut self,
         block: CollisionBlock,
@@ -488,9 +567,11 @@ impl<'w> BlockCollisionWorld for SceneCollisions<'w, '_> {
 }
 impl EntityMovementWorld for SceneCollisions<'_, '_> {
     type Error = io::Error;
+    #[inline]
     fn entity_collisions(&mut self, _: EntityIdentity, _: Aabb) -> io::Result<Vec<VoxelShape>> {
         Ok(Vec::new())
     }
+    #[inline]
     fn movement_border(&mut self, _: EntityIdentity, _: Aabb) -> io::Result<Option<VoxelShape>> {
         Ok(None)
     }
@@ -500,7 +581,11 @@ impl DynamicSupportWorld for SceneCollisions<'_, '_> {
     /// `ShulkerBoxBlockEntity.isClosed`: whether the lid is still shut. A
     /// closed box collides as its plain block (`ShulkerBoxBlock.getShape`
     /// asks the block entity, which has grown once the lid starts to open).
+    #[inline]
     fn shulker_is_closed(&mut self, p: [i32; 3]) -> io::Result<Option<bool>> {
+        if self.world.shulkers.is_empty() {
+            return Ok(None);
+        }
         Ok(self
             .world
             .shulkers
@@ -509,7 +594,11 @@ impl DynamicSupportWorld for SceneCollisions<'_, '_> {
     }
     /// `MovingPistonBlock.getCollisionShape`: the block entity's moving shape
     /// (`PistonMovingBlockEntity.getCollisionShape`), outside any push.
+    #[inline]
     fn moving_piston_shape(&mut self, p: [i32; 3]) -> io::Result<Option<VoxelShape>> {
+        if self.world.moving_pistons.is_empty() {
+            return Ok(None);
+        }
         let Some(&(_, piston)) = self.world.moving_pistons.iter().find(|(q, _)| *q == p) else {
             return Ok(None);
         };
@@ -526,6 +615,7 @@ impl DynamicSupportWorld for SceneCollisions<'_, '_> {
 impl PistonCollisionWorld for SceneCollisions<'_, '_> {
     type Error = io::Error;
     /// `BlockState.getCollisionShape(level, pos)` of the moved state.
+    #[inline]
     fn collision_shape(&mut self, state: BlockStateId, p: [i32; 3]) -> io::Result<VoxelShape> {
         let binding = self.binding;
         binding
@@ -537,10 +627,14 @@ impl DynamicCollisionWorld for SceneCollisions<'_, '_> {
     /// `ShulkerBoxBlockEntity.getBoundingBox`: the box's collision shape
     /// (`getShape`) is the free shape grown by the lid's progress, which is
     /// what lets an entity sink into an opening box. None: no such box here.
+    #[inline]
     fn shulker_collision_state(
         &mut self,
         p: [i32; 3],
     ) -> io::Result<Option<ShulkerCollisionState>> {
+        if self.world.shulkers.is_empty() {
+            return Ok(None);
+        }
         Ok(self.world.shulkers.get(&p).map(|s| ShulkerCollisionState {
             previous_progress: s.progress_old,
             progress: s.progress,

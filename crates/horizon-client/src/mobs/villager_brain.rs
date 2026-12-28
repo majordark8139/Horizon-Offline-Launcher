@@ -38,6 +38,7 @@ impl<T> Default for Slot<T> {
 }
 impl<T> Slot<T> {
     /// `MemorySlot.tick` (`Brain.forgetOutdatedMemories`).
+    #[inline(always)]
     pub(super) fn tick(&mut self) {
         if self.v.is_some() && self.ttl != NEVER {
             if self.ttl <= 0 {
@@ -47,45 +48,55 @@ impl<T> Slot<T> {
             }
         }
     }
+    #[inline]
     pub fn set(&mut self, v: T) {
         self.v = Some(v);
         self.ttl = NEVER;
     }
+    #[inline]
     pub fn set_ttl(&mut self, v: T, ttl: i64) {
         self.v = Some(v);
         self.ttl = ttl;
     }
+    #[inline]
     pub fn set_opt(&mut self, v: Option<T>) {
         match v {
             Some(v) => self.set(v),
             None => self.clear(),
         }
     }
+    #[inline]
     pub fn clear(&mut self) {
         self.v = None;
         self.ttl = NEVER;
     }
+    #[inline]
     pub fn get(&self) -> Option<&T> {
         self.v.as_ref()
     }
+    #[inline]
     pub fn get_mut(&mut self) -> Option<&mut T> {
         self.v.as_mut()
     }
+    #[inline]
     pub fn present(&self) -> bool {
         self.v.is_some()
     }
     /// The time to live (`i64::MAX`: never expires).
+    #[inline]
     pub fn ttl(&self) -> i64 {
         self.ttl
     }
 }
 impl<T: Clone> Slot<T> {
+    #[inline]
     pub fn value(&self) -> Option<T> {
         self.v.clone()
     }
 }
 impl<T> Slot<Vec<T>> {
     /// `Brain.setMemory` of a collection: an empty one erases the memory.
+    #[inline]
     pub(super) fn set_list(&mut self, v: Vec<T>) {
         if v.is_empty() {
             self.clear();
@@ -105,6 +116,7 @@ pub enum Tracker {
 }
 impl Tracker {
     /// `currentPosition`.
+    #[inline]
     pub fn position(&self, w: &MobWorld) -> Option<[f64; 3]> {
         match *self {
             Tracker::Entity(who, eye) => w.target_info(who).map(|t| {
@@ -123,6 +135,7 @@ impl Tracker {
         }
     }
     /// `currentBlockPosition`.
+    #[inline]
     pub fn block(&self, w: &MobWorld) -> Option<[i32; 3]> {
         match *self {
             Tracker::Entity(who, _) => w.target_info(who).map(|t| block_of(t.position)),
@@ -135,6 +148,7 @@ impl Tracker {
         }
     }
 }
+#[inline]
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
 }
@@ -146,6 +160,7 @@ pub struct WalkTarget {
     pub close: i32,
 }
 impl WalkTarget {
+    #[inline]
     pub(super) fn block(p: [i32; 3], speed: f32, close: i32) -> Self {
         Self {
             target: Tracker::Block(p),
@@ -154,6 +169,7 @@ impl WalkTarget {
         }
     }
     /// `new WalkTarget(Vec3, ...)`: the block containing the point.
+    #[inline]
     pub(super) fn point(p: [f64; 3], speed: f32, close: i32) -> Self {
         Self::block(
             [
@@ -335,22 +351,27 @@ struct Entry {
     b: B,
 }
 
+#[inline]
 fn brain(m: &Mob) -> Option<&Brain> {
     super::villager::ext(m).and_then(|e| e.brain.as_deref())
 }
+#[inline]
 fn brain_mut(m: &mut Mob) -> &mut Brain {
     let (baby, farmer) = (m.is_baby(), super::villager::is_farmer(m));
     let e = super::villager::ext_mut(m);
     e.brain
         .get_or_insert_with(|| Box::new(Brain::new(baby, 0, farmer)))
 }
+#[inline]
 fn mem(m: &mut Mob) -> &mut Memories {
     &mut brain_mut(m).mem
 }
 /// `CANT_REACH_WALK_TARGET_SINCE`, for `compute_path`.
+#[inline]
 fn cant_reach(m: &mut Mob) -> &mut Slot<i64> {
     &mut mem(m).cant_reach_walk_target_since
 }
+#[inline]
 fn mem_ref(m: &Mob) -> Option<&Memories> {
     brain(m).map(|b| &b.mem)
 }
@@ -481,15 +502,20 @@ pub fn tick(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<M
     let mut old_activity: Option<Act> = None;
     let mut refreshed = false;
     for i in 0..list.len() {
-        let active = match old_activity {
-            Some(a) => list[i].act == Act::Core || list[i].act == a,
-            None => brain_mut(m).is_active(list[i].act),
-        };
-        if active && !list[i].b.running() {
+        if list[i].b.running() {
+            continue;
+        }
+        let act = list[i].act;
+        let active = act == Act::Core
+            || match old_activity {
+                Some(a) => act == a,
+                None => brain(m).is_some_and(|b| b.activity == act),
+            };
+        if active {
             list[i].b.try_start(m, &mut cx);
             if cx.refresh {
                 cx.refresh = false;
-                old_activity = Some(brain_mut(m).activity);
+                old_activity = brain(m).map(|b| b.activity);
                 refresh(m, &mut list, i, &mut cx);
                 refreshed = true;
             }
@@ -546,44 +572,46 @@ fn refresh(m: &mut Mob, list: &mut [Entry], current: usize, cx: &mut Bx) {
 /// Mirrors the remembered positions onto the mob (saved, seen by others),
 /// and the sleep and golem memories onto `villager::Ext`.
 fn sync(m: &mut Mob, now: i64) {
-    let (job, home, meeting, slept, golem) = {
-        let b = brain_mut(m);
-        (
-            b.mem.job_site.value(),
-            b.mem.home.value(),
-            b.mem.meeting_point.value(),
-            b.mem.last_slept.value(),
-            b.mem
+    let (job, home, meeting) = {
+        let e = super::villager::ext_mut(m);
+        if let Some(b) = e.brain.as_deref() {
+            e.last_slept = b.mem.last_slept.value();
+            e.golem_until = b
+                .mem
                 .golem_detected_recently
                 .get()
-                .map(|_| now + b.mem.golem_detected_recently.ttl + 1),
-        )
+                .map_or(0, |_| now + b.mem.golem_detected_recently.ttl + 1);
+            (
+                b.mem.job_site.value(),
+                b.mem.home.value(),
+                b.mem.meeting_point.value(),
+            )
+        } else {
+            return;
+        }
     };
     m.extra.home = job;
     m.extra.bed = home;
     m.extra.meeting = meeting;
-    let e = super::villager::ext_mut(m);
-    e.last_slept = slept;
-    e.golem_until = golem.unwrap_or(0);
 }
 
 // ---- Sensors ------------------------------------------------------------
 
 fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom) {
-    for i in 0..9 {
-        let fire = {
-            let b = brain_mut(m);
+    let mut fired = 0u16;
+    {
+        let b = brain_mut(m);
+        for (i, &rate) in SENSOR_RATES.iter().enumerate() {
             b.sensors[i] -= 1;
             if b.sensors[i] <= 0 {
-                b.sensors[i] = SENSOR_RATES[i];
-                true
-            } else {
-                false
+                b.sensors[i] = rate;
+                fired |= 1u16 << i;
             }
-        };
-        if !fire {
-            continue;
         }
+    }
+    while fired != 0 {
+        let i = fired.trailing_zeros();
+        fired &= fired - 1;
         match i {
             0 => sense_living(m, w),
             1 => sense_players(m, w),
@@ -603,11 +631,19 @@ const FOLLOW_RANGE: f64 = 16.0;
 fn sense_living(m: &mut Mob, w: &MobWorld) {
     let list = living_near(m, w);
     let mm = mem(m);
-    mm.mobs.set_list(list.clone());
-    mm.visible_mobs.set(Visible {
-        list,
-        cache: Vec::new(),
-    });
+    if list.is_empty() {
+        mm.mobs.clear();
+        mm.visible_mobs.set(Visible {
+            list,
+            cache: Vec::new(),
+        });
+    } else {
+        mm.mobs.set(list.clone());
+        mm.visible_mobs.set(Visible {
+            list,
+            cache: Vec::new(),
+        });
+    }
 }
 /// `Sensor.isEntityTargetable`: `TargetingConditions.forNonCombat()` within
 /// the follow range, in sight.
@@ -637,9 +673,14 @@ fn visible_test(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
 }
 /// `NearestVisibleLivingEntities.findClosest`.
 fn find_closest(m: &mut Mob, w: &MobWorld, filter: impl Fn(&Mob, Who) -> bool) -> Option<Who> {
-    let list = mem_ref(m)?.visible_mobs.get()?.list.clone();
-    list.into_iter()
-        .find(|&who| filter(m, who) && visible_test(m, w, who))
+    let len = mem_ref(m)?.visible_mobs.get()?.list.len();
+    for i in 0..len {
+        let who = mem_ref(m)?.visible_mobs.get()?.list[i];
+        if filter(m, who) && visible_test(m, w, who) {
+            return Some(who);
+        }
+    }
+    None
 }
 /// `NearestVisibleLivingEntities.contains(entity)`.
 fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
@@ -658,24 +699,26 @@ fn sense_players(m: &mut Mob, w: &MobWorld) {
         .player
         .as_ref()
         .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|_| m.can_target_player(w, FOLLOW_RANGE, true))
-        .collect();
+    if !near {
+        let mm = mem(m);
+        mm.nearest_players.clear();
+        mm.nearest_visible_player.clear();
+        mm.nearest_visible_targetable_players.clear();
+        mm.nearest_visible_targetable_player.clear();
+        return;
+    }
+    let vis = targetable(m, w, Who::Player);
+    let atk = vis && m.can_target_player(w, FOLLOW_RANGE, true);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
-    mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
-    mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+    mm.nearest_players.set(vec![Who::Player]);
+    mm.nearest_visible_player.set_opt(vis.then_some(Who::Player));
+    if atk {
+        mm.nearest_visible_targetable_players.set(vec![Who::Player]);
+        mm.nearest_visible_targetable_player.set(Who::Player);
+    } else {
+        mm.nearest_visible_targetable_players.clear();
+        mm.nearest_visible_targetable_player.clear();
+    }
 }
 /// `NearestBedSensor`: babies remember the nearest reachable bed, trying
 /// at most four beds a scan and skipping the ones tried lately.
@@ -762,12 +805,17 @@ fn sense_hostiles(m: &mut Mob, w: &MobWorld) {
     mem(m).nearest_hostile.set_opt(hostile);
 }
 fn sense_babies(m: &mut Mob, w: &MobWorld) {
-    let list = mem_ref(m)
+    let len = mem_ref(m)
         .and_then(|mm| mm.visible_mobs.get())
-        .map(|v| v.list.clone())
-        .unwrap_or_default();
+        .map_or(0, |v| v.list.len());
     let mut babies = Vec::new();
-    for who in list {
+    for i in 0..len {
+        let Some(who) = mem_ref(m)
+            .and_then(|mm| mm.visible_mobs.get())
+            .map(|v| v.list[i])
+        else {
+            break;
+        };
         let Who::Mob(id) = who else { continue };
         if w.seen(id)
             .is_some_and(|s| s.species == Species::Villager && s.baby)
@@ -902,8 +950,9 @@ pub(super) fn others_tickets(
     w: &MobWorld,
 ) -> crate::fast_hash::FxHashMap<[i32; 3], usize> {
     let mut taken = crate::fast_hash::FxHashMap::default();
-    for o in w.others {
-        if o.id != m.id && o.alive && o.species == Species::Villager {
+    let id = m.id;
+    let mut visit = |o: &super::Seen| {
+        if o.id != id && o.alive && o.species == Species::Villager {
             for q in [o.job, o.bed, o.potential_job, o.meeting]
                 .into_iter()
                 .flatten()
@@ -911,6 +960,10 @@ pub(super) fn others_tickets(
                 *taken.entry(q).or_insert(0) += 1;
             }
         }
+    };
+    match w.others_villagers {
+        Some(slots) => slots.iter().for_each(|&i| visit(&w.others[i as usize])),
+        None => w.others.iter().for_each(visit),
     }
     taken
 }
@@ -924,18 +977,32 @@ fn chunk_pois(
     y1: i32,
     mut visit: impl FnMut(Poi, [i32; 3]),
 ) {
+    if y0 > y1 {
+        return;
+    }
     let Some(chunk) = w.world.chunks.get(&(qx, qz)) else {
         return;
     };
-    let kind = |state: u32| poi_of_state(w, horizon_world::registry::BlockStateId(state));
+    let table = w.data.pois.get_or_init(|| {
+        (0..w.registry.len())
+            .map(|i| state_poi(w, horizon_world::registry::BlockStateId(i as u32)))
+            .collect()
+    });
+    let kind = |state: u32| match table.get(state as usize) {
+        Some(poi) => *poi,
+        None => state_poi(w, horizon_world::registry::BlockStateId(state)),
+    };
     let min = w.world.bottom_y();
+    let bx = qx << 4;
+    let bz = qz << 4;
     for s in (y0 - min) >> 4..=(y1 - min) >> 4 {
         let section = &chunk.sections[s as usize];
+        let base_y = min + (s << 4);
         for &(i, poi) in w.world.pois.get((qx, s, qz), section, kind).iter() {
             let i = i32::from(i);
-            let y = min + s * 16 + (i >> 8);
-            if (y0..=y1).contains(&y) {
-                visit(poi, [qx * 16 + (i & 15), y, qz * 16 + (i >> 4 & 15)]);
+            let y = base_y + (i >> 8);
+            if y >= y0 && y <= y1 {
+                visit(poi, [bx + (i & 15), y, bz + ((i >> 4) & 15)]);
             }
         }
     }
@@ -955,17 +1022,17 @@ fn pois_in_range(
     // Every candidate asks how taken it is: count the others' once.
     let mut taken = None;
     let r2 = i64::from(radius) * i64::from(radius);
-    let (cx, cz) = (c[0] >> 4, c[2] >> 4);
-    let chunks = radius.div_euclid(16) + 1;
+    let (cx0, cx1) = ((c[0] - radius) >> 4, (c[0] + radius) >> 4);
+    let (cz0, cz1) = ((c[2] - radius) >> 4, (c[2] + radius) >> 4);
     let y0 = (c[1] - radius).max(w.world.bottom_y());
     let y1 = (c[1] + radius).min(w.world.top_y() - 1);
-    for qz in cz - chunks..=cz + chunks {
-        for qx in cx - chunks..=cx + chunks {
+    for qz in cz0..=cz1 {
+        for qx in cx0..=cx1 {
             chunk_pois(w, (qx, qz), y0, y1, |poi, p| {
-                if (p[0] - c[0]).abs() > radius
+                if !poi_matches(m, f, poi)
+                    || (p[0] - c[0]).abs() > radius
                     || (p[2] - c[2]).abs() > radius
                     || dist_sqr(p, c) > r2
-                    || !poi_matches(m, f, poi)
                     || tickets(m, taken.get_or_insert_with(|| others_tickets(m, w)), p)
                         >= poi.max_tickets()
                 {
@@ -977,7 +1044,9 @@ fn pois_in_range(
             });
         }
     }
-    found.sort_by_key(|&(_, p)| dist_sqr(p, c));
+    if found.len() > 1 {
+        found.sort_by_key(|&(_, p)| dist_sqr(p, c));
+    }
     found
 }
 /// `PoiManager.getInRange(poiType -> true, center, radius, IS_OCCUPIED)`: the
@@ -989,14 +1058,17 @@ pub(super) fn occupied_pois_in_range(
     center: [i32; 3],
     radius: i32,
 ) -> Vec<[i32; 3]> {
+    if taken.is_empty() {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     let r2 = i64::from(radius) * i64::from(radius);
-    let (cx, cz) = (center[0] >> 4, center[2] >> 4);
-    let chunks = radius.div_euclid(16) + 1;
+    let (cx0, cx1) = ((center[0] - radius) >> 4, (center[0] + radius) >> 4);
+    let (cz0, cz1) = ((center[2] - radius) >> 4, (center[2] + radius) >> 4);
     let y0 = (center[1] - radius).max(w.world.bottom_y());
     let y1 = (center[1] + radius).min(w.world.top_y() - 1);
-    for qz in cz - chunks..=cz + chunks {
-        for qx in cx - chunks..=cx + chunks {
+    for qz in cz0..=cz1 {
+        for qx in cx0..=cx1 {
             chunk_pois(w, (qx, qz), y0, y1, |_, p| {
                 if (p[0] - center[0]).abs() <= radius
                     && (p[2] - center[2]).abs() <= radius
@@ -1011,10 +1083,12 @@ pub(super) fn occupied_pois_in_range(
     found
 }
 /// `PoiManager.exists(pos, predicate)`.
+#[inline]
 fn poi_exists(m: &Mob, w: &MobWorld, p: [i32; 3], f: PoiFilter) -> bool {
     poi_at(w, p[0], p[1], p[2]).is_some_and(|poi| poi_matches(m, f, poi))
 }
 /// `BlockPos.closerToCenterThan(position, d)`.
+#[inline]
 pub(super) fn closer_to_center(p: [i32; 3], at: Vec3, d: f64) -> bool {
     let c = Vec3::new(
         f64::from(p[0]) + 0.5,
@@ -1023,6 +1097,7 @@ pub(super) fn closer_to_center(p: [i32; 3], at: Vec3, d: f64) -> bool {
     );
     c.distance_squared(at) < d * d
 }
+#[inline]
 fn manhattan(a: [i32; 3], b: [i32; 3]) -> i32 {
     (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
 }
@@ -1031,7 +1106,7 @@ pub(super) fn village_sections(m: &Mob, w: &MobWorld) -> Vec<[i32; 3]> {
     let mut out = Vec::new();
     let mut add = |p: [i32; 3]| {
         let s = [p[0] >> 4, p[1] >> 4, p[2] >> 4];
-        if !out.contains(&s) {
+        if !out.contains(&s) && poi_at(w, p[0], p[1], p[2]).is_some() {
             out.push(s);
         }
     };
@@ -1042,9 +1117,7 @@ pub(super) fn village_sections(m: &Mob, w: &MobWorld) -> Vec<[i32; 3]> {
             &mm.home,
             &mm.meeting_point,
         ] {
-            if let Some(&p) = s.get()
-                && poi_at(w, p[0], p[1], p[2]).is_some()
-            {
+            if let Some(&p) = s.get() {
                 add(p);
             }
         }
@@ -1055,9 +1128,7 @@ pub(super) fn village_sections(m: &Mob, w: &MobWorld) -> Vec<[i32; 3]> {
                 .into_iter()
                 .flatten()
             {
-                if poi_at(w, p[0], p[1], p[2]).is_some() {
-                    add(p);
-                }
+                add(p);
             }
         }
     };
@@ -1421,6 +1492,7 @@ fn one(f: impl FnOnce() -> bool, running: &mut bool) -> bool {
 }
 
 impl B {
+    #[inline]
     fn running(&self) -> bool {
         match self {
             B::Swim(t)
@@ -1479,6 +1551,7 @@ impl B {
         }
     }
     /// `OneShot` behaviours stop at their first tick.
+    #[inline]
     fn one_shot_stop(&mut self) -> bool {
         match self {
             B::InteractWithDoor { running, .. }
@@ -1536,7 +1609,7 @@ impl B {
                 true
             }
             B::LookAtTargetSink(t) => {
-                if !mem(m).look_target.present() {
+                if mem_ref(m).is_none_or(|mm| !mm.look_target.present()) {
                     return false;
                 }
                 t.begin(cx.lr, cx.now);
@@ -1545,16 +1618,16 @@ impl B {
             B::PanicTrigger(t) => {
                 t.begin(cx.lr, cx.now);
                 // VillagerPanicTrigger.start
-                if panic_condition(m) {
-                    if !brain_mut(m).is_active(Act::Panic) {
-                        let mm = mem(m);
-                        mm.path.clear();
-                        mm.walk_target.clear();
-                        mm.look_target.clear();
-                        mm.breed_target.clear();
-                        mm.interaction_target.clear();
+                let b = brain_mut(m);
+                if b.mem.hurt_by.present() || b.mem.nearest_hostile.present() {
+                    if !b.is_active(Act::Panic) {
+                        b.mem.path.clear();
+                        b.mem.walk_target.clear();
+                        b.mem.look_target.clear();
+                        b.mem.breed_target.clear();
+                        b.mem.interaction_target.clear();
                     }
-                    brain_mut(m).set_active_if_possible(Act::Panic);
+                    b.set_active_if_possible(Act::Panic);
                 }
                 true
             }
@@ -1565,19 +1638,28 @@ impl B {
                 last_target,
                 speed,
             } => {
-                let mm = mem(m);
-                if mm.path.present() || !mm.walk_target.present() {
-                    return false;
-                }
+                let walk = {
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
+                    if mm.path.present() {
+                        return false;
+                    }
+                    let Some(walk) = mm.walk_target.value() else {
+                        return false;
+                    };
+                    walk
+                };
                 // checkExtraStartConditions
                 if *cooldown > 0 {
                     *cooldown -= 1;
                     return false;
                 }
-                let walk = mm.walk_target.value().unwrap();
-                let reached = reached(m, cx.w, &walk);
-                if !reached && compute_path(m, cx.w, cx.now, &walk, path, speed, cant_reach) {
-                    *last_target = walk.target.block(cx.w);
+                let target_block = walk.target.block(cx.w);
+                let is_reached = target_block
+                    .is_some_and(|p| manhattan(p, block_of(m.position)) <= walk.close);
+                if !is_reached && compute_path(m, cx.w, cx.now, &walk, path, speed, cant_reach) {
+                    *last_target = target_block;
                     t.begin(cx.lr, cx.now);
                     // start
                     mem(m).path.set_opt(path.clone());
@@ -1586,7 +1668,7 @@ impl B {
                 }
                 let mm = mem(m);
                 mm.walk_target.clear();
-                if reached {
+                if is_reached {
                     mm.cant_reach_walk_target_since.clear();
                 }
                 false
@@ -1600,11 +1682,10 @@ impl B {
                 true
             }
             B::GoToPotentialJobSite(t) => {
-                if !mem(m).potential_job_site.present() {
-                    return false;
-                }
-                let a = brain_mut(m).activity;
-                if !matches!(a, Act::Idle | Act::Work | Act::Play) {
+                if brain(m).is_none_or(|b| {
+                    !b.mem.potential_job_site.present()
+                        || !matches!(b.activity, Act::Idle | Act::Work | Act::Play)
+                }) {
                     return false;
                 }
                 t.begin(cx.lr, cx.now);
@@ -1617,13 +1698,21 @@ impl B {
                 jumps,
                 cooldown,
             } => {
-                let mm = mem(m);
-                let Some(nearest) = mm.nearest_bed.value() else {
-                    return false;
-                };
-                if mm.walk_target.present() || !m.is_baby() {
+                if !m.is_baby() {
                     return false;
                 }
+                let nearest = {
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
+                    if mm.walk_target.present() {
+                        return false;
+                    }
+                    let Some(nearest) = mm.nearest_bed.value() else {
+                        return false;
+                    };
+                    nearest
+                };
                 t.begin(cx.lr, cx.now);
                 *bed = Some(nearest);
                 *time_left = 100;
@@ -1642,10 +1731,10 @@ impl B {
                 given,
                 started,
             } => {
-                if !mem(m).nearest_visible_player.present() {
-                    return false;
-                }
-                if !hero_visible(m, cx.w) {
+                if !cx.w.player.as_ref().is_some_and(|p| p.hero)
+                    || mem_ref(m)
+                        .is_none_or(|mm| mm.nearest_visible_player.get() != Some(&Who::Player))
+                {
                     return false;
                 }
                 if *until_next > 0 {
@@ -1667,42 +1756,64 @@ impl B {
                 index,
                 ..
             } => {
-                if !mem(m).interaction_target.present() || !show_trades_condition(m, cx.w) {
+                let Some(target) = mem_ref(m).and_then(|mm| mm.interaction_target.value()) else {
+                    return false;
+                };
+                if target != Who::Player
+                    || !m.alive()
+                    || m.is_baby()
+                    || !cx
+                        .w
+                        .target_info(target)
+                        .is_some_and(|ti| ti.alive && m.distance_sqr(ti.position) <= 17.0)
+                {
                     return false;
                 }
                 t.begin(cx.lr, cx.now);
                 // start
-                if let Some(target) = mem(m).interaction_target.value() {
-                    mem(m).look_target.set(Tracker::Entity(target, true));
-                }
+                mem(m).look_target.set(Tracker::Entity(target, true));
                 *cycle = 0;
                 *index = 0;
                 *look_time = 40;
                 true
             }
             B::TradeWithVillager(t) => {
-                let mm = mem(m);
-                if !mm.interaction_target.present() || !mm.visible_mobs.present() {
-                    return false;
-                }
+                let target = {
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
+                    if !mm.visible_mobs.present() {
+                        return false;
+                    }
+                    let Some(target) = mm.interaction_target.value() else {
+                        return false;
+                    };
+                    target
+                };
                 if !villager_target_valid(m, cx.w, Mem::InteractionTarget) {
                     return false;
                 }
                 t.begin(cx.lr, cx.now);
-                let target = mem(m).interaction_target.value().unwrap();
                 lock_gaze(m, target, cx);
                 true
             }
             B::MakeLove { t, birth } => {
-                let mm = mem(m);
-                if !mm.breed_target.present() || !mm.visible_mobs.present() {
-                    return false;
-                }
+                let target = {
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
+                    if !mm.visible_mobs.present() {
+                        return false;
+                    }
+                    let Some(target) = mm.breed_target.value() else {
+                        return false;
+                    };
+                    target
+                };
                 if !breeding_possible(m, cx.w) {
                     return false;
                 }
                 t.begin(cx.lr, cx.now);
-                let target = mem(m).breed_target.value().unwrap();
                 lock_gaze(m, target, cx);
                 *birth = now + 275 + i64::from(m.random.next_int_bound(50).unwrap_or(0));
                 true
@@ -1712,13 +1823,12 @@ impl B {
                 last_check,
                 composter,
             } => {
-                let mm = mem(m);
-                let Some(site) = mm.job_site.value() else {
-                    return false;
-                };
                 if now - *last_check < 300 {
                     return false;
                 }
+                let Some(site) = mem_ref(m).and_then(|mm| mm.job_site.value()) else {
+                    return false;
+                };
                 if cx.lr.next_int_bound(2).unwrap_or(0) != 0 {
                     return false;
                 }
@@ -1749,14 +1859,14 @@ impl B {
                 valid,
                 ..
             } => {
-                let mm = mem(m);
-                if mm.look_target.present()
-                    || mm.walk_target.present()
-                    || !mm.secondary_job_site.present()
-                {
+                if !cx.w.mob_griefing || !super::villager::is_farmer(m) {
                     return false;
                 }
-                if !cx.w.mob_griefing || !super::villager::is_farmer(m) {
+                if mem_ref(m).is_none_or(|mm| {
+                    mm.look_target.present()
+                        || mm.walk_target.present()
+                        || !mm.secondary_job_site.present()
+                }) {
                     return false;
                 }
                 *valid = farmland_around(m, cx.w);
@@ -1778,13 +1888,13 @@ impl B {
                 crop,
                 repick,
             } => {
-                let mm = mem(m);
-                if mm.look_target.present() || mm.walk_target.present() {
-                    return false;
-                }
                 // Checked every 10 ticks, and not within 160 ticks of the last session.
                 let age = i64::from(m.age);
                 if age % 10 != 0 || (*last_session != 0 && *last_session + 160 > age) {
+                    return false;
+                }
+                if mem_ref(m).is_some_and(|mm| mm.look_target.present() || mm.walk_target.present())
+                {
                     return false;
                 }
                 if super::villager::ext(m).is_none_or(|e| e.count_item("minecraft:bone_meal") == 0)
@@ -1809,16 +1919,17 @@ impl B {
                 last_node,
                 cooldown,
             } => {
-                if !mem(m).path.present() {
-                    return false;
-                }
-                let Some(path) = m.ai.nav.path.clone() else {
+                let Some(path) = m.ai.nav.path.as_ref() else {
                     return false;
                 };
-                if path.next == 0 || path.is_done() {
+                if path.next == 0
+                    || path.is_done()
+                    || mem_ref(m).is_none_or(|mm| !mm.path.present())
+                {
                     return false;
                 }
                 let next = path.next_node();
+                let from = path.nodes[path.next - 1];
                 if *last_node == Some(next) {
                     *cooldown = 20;
                 } else {
@@ -1828,14 +1939,14 @@ impl B {
                     }
                 }
                 *last_node = Some(next);
-                let from = path.nodes[path.next - 1];
                 interact_with_doors(m, cx, from, next);
                 *running = true;
                 true
             }
             B::WakeUp(r) => one(
                 || {
-                    if !brain_mut(m).is_active(Act::Rest) && super::villager::sleeping(m) {
+                    if super::villager::sleeping(m) && !brain(m).is_some_and(|b| b.is_active(Act::Rest))
+                    {
                         super::villager::stop_sleeping(m, cx.w, cx.events);
                         mem(m).last_woken.set(now);
                         true
@@ -1847,7 +1958,7 @@ impl B {
             ),
             B::ReactToBell(r) => one(
                 || {
-                    if !mem(m).heard_bell_time.present() {
+                    if mem_ref(m).is_none_or(|mm| !mm.heard_bell_time.present()) {
                         return false;
                     }
                     if !super::villager::raid_nearby(m) {
@@ -1888,10 +1999,17 @@ impl B {
                 if !closer_to_center(p, m.position, 16.0) {
                     return false;
                 }
-                if !poi_exists(m, cx.w, p, *filter) {
+                let state = cx.w.world.block(p[0], p[1], p[2]);
+                if !poi_of_state(cx.w, state).is_some_and(|poi| poi_matches(m, *filter, poi)) {
                     which.clear(m);
-                } else if cx.w.block_name(p[0], p[1], p[2]).ends_with("_bed")
-                    && cx.w.prop(p[0], p[1], p[2], "occupied") == Some("true")
+                } else if cx.w.facts.get(state).name.ends_with("_bed")
+                    && cx
+                        .w
+                        .registry
+                        .state(state)
+                        .and_then(|s| s.properties.get("occupied"))
+                        .map(String::as_str)
+                        == Some("true")
                     && !super::villager::sleeping(m)
                 {
                     // ValidateNearbyPoi.bedIsOccupied: someone else sleeps there.
@@ -1902,34 +2020,35 @@ impl B {
             }
             B::PoiCompetitorScan(r) => one(
                 || {
-                    let mm = mem(m);
-                    let (Some(site), true) = (mm.job_site.value(), mm.mobs.present()) else {
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
+                    let (Some(&site), Some(list)) = (mm.job_site.get(), mm.mobs.get()) else {
                         return false;
                     };
                     if poi_at(cx.w, site[0], site[1], site[2]).is_some() {
-                        let list = mem(m).mobs.value().unwrap_or_default();
                         let my_xp = super::villager::xp(m);
+                        let my_prof = m.extra.variant2;
                         let mut winner_xp = my_xp;
-                        let mut me_winner = true;
-                        for who in list {
+                        let mut lost = false;
+                        for &who in list {
                             let Who::Mob(id) = who else { continue };
                             let Some(s) = cx.w.seen(id) else { continue };
-                            if s.species != Species::Villager || !s.alive || s.job != Some(site) {
-                                continue;
-                            }
-                            if s.profession != m.extra.variant2 {
+                            if s.species != Species::Villager
+                                || !s.alive
+                                || s.job != Some(site)
+                                || s.profession != my_prof
+                            {
                                 continue;
                             }
                             // selectWinner(first, second): the second wins ties.
-                            if winner_xp > s.xp {
-                                // The other villager loses its site (it finds out itself).
-                            } else {
-                                if me_winner {
-                                    mem(m).job_site.clear();
-                                }
-                                me_winner = false;
+                            if winner_xp <= s.xp {
+                                lost = true;
                                 winner_xp = s.xp;
                             }
+                        }
+                        if lost {
+                            mem(m).job_site.clear();
                         }
                     }
                     true
@@ -1938,12 +2057,17 @@ impl B {
             ),
             B::GoToWantedItem(r) => one(
                 || {
-                    let mm = mem(m);
-                    if mm.walk_target.present() {
-                        return false;
-                    }
-                    let Some(at) = mm.nearest_wanted_item.value() else {
-                        return false;
+                    let at = {
+                        let Some(mm) = mem_ref(m) else {
+                            return false;
+                        };
+                        if mm.walk_target.present() {
+                            return false;
+                        }
+                        let Some(at) = mm.nearest_wanted_item.value() else {
+                            return false;
+                        };
+                        at
                     };
                     // item.closerThan(body, 4); a villager can pick up loot.
                     if m.position.distance_squared(Vec3::new(at[0], at[1], at[2])) >= 16.0 {
@@ -1971,16 +2095,15 @@ impl B {
                 next,
                 retries,
             } => {
-                let mm = mem(m);
-                let (target_present, validate_present) = match poi {
-                    Poi::Job(_) => (mm.potential_job_site.present(), mm.job_site.present()),
-                    Poi::Home => (mm.home.present(), false),
-                    Poi::Meeting => (mm.meeting_point.present(), false),
-                };
-                if target_present || validate_present {
+                if *only_adult && m.is_baby() {
                     return false;
                 }
-                if *only_adult && m.is_baby() {
+                let blocked = mem_ref(m).is_some_and(|mm| match poi {
+                    Poi::Job(_) => mm.potential_job_site.present() || mm.job_site.present(),
+                    Poi::Home => mm.home.present(),
+                    Poi::Meeting => mm.meeting_point.present(),
+                });
+                if blocked {
                     return false;
                 }
                 if *next == 0 {
@@ -1991,52 +2114,53 @@ impl B {
                     return false;
                 }
                 *next = now + 20 + i64::from(cx.lr.next_int_bound(20).unwrap_or(0));
-                retries.retain(|(_, r)| now - r.previous < 400);
+                if !retries.is_empty() {
+                    retries.retain(|(_, r)| now - r.previous < 400);
+                }
                 let w = cx.w;
                 let mut found = pois_in_range(m, w, *filter, 48, |_| true);
-                // The cache test runs on every candidate, in scan order.
-                let mut keep = Vec::new();
-                {
-                    let order = pois_scan_order(m, &found);
-                    for idx in order {
-                        let p = found[idx].1;
-                        let ok = match retries.iter_mut().find(|(q, _)| *q == p) {
-                            None => true,
-                            Some((_, r)) => {
-                                if now >= r.next {
-                                    r.mark(cx, now);
-                                    true
-                                } else {
-                                    false
+                if !found.is_empty() {
+                    if !retries.is_empty() {
+                        // The cache test runs on every candidate, in scan order.
+                        let mut keep = vec![false; found.len()];
+                        let order = pois_scan_order(m, &found);
+                        for idx in order {
+                            let p = found[idx].1;
+                            let ok = match retries.iter_mut().find(|(q, _)| *q == p) {
+                                None => true,
+                                Some((_, r)) => {
+                                    if now >= r.next {
+                                        r.mark(cx, now);
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 }
-                            }
-                        };
-                        if ok {
-                            keep.push(idx);
+                            };
+                            keep[idx] = ok;
                         }
+                        let mut i = 0;
+                        found.retain(|_| {
+                            let k = keep[i];
+                            i += 1;
+                            k
+                        });
                     }
-                }
-                found = found
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(i, _)| keep.contains(i))
-                    .map(|(_, f)| f)
-                    .collect();
-                found.truncate(5);
-                if *poi == Poi::Home {
-                    found.retain(|(_, p)| w.prop(p[0], p[1], p[2], "occupied") != Some("true"));
+                    found.truncate(5);
+                    if *poi == Poi::Home {
+                        found.retain(|(_, p)| w.prop(p[0], p[1], p[2], "occupied") != Some("true"));
+                    }
                 }
                 let path = if found.is_empty() {
                     None
                 } else {
-                    let range = found
-                        .iter()
-                        .map(|(t, _)| t.valid_range())
-                        .max()
-                        .unwrap_or(1)
-                        .max(1);
-                    let targets: Vec<[i32; 3]> = found.iter().map(|(_, p)| *p).collect();
-                    m.create_path_to_any(w, &targets, range)
+                    let mut range = 1;
+                    let mut targets = [[0i32; 3]; 5];
+                    for (i, &(t, p)) in found.iter().enumerate() {
+                        range = range.max(t.valid_range());
+                        targets[i] = p;
+                    }
+                    m.create_path_to_any(w, &targets[..found.len()], range)
                 };
                 if let Some(path) = path.filter(|p| p.reached) {
                     let target = path.target;
@@ -2065,45 +2189,51 @@ impl B {
             }
             B::YieldJobSite(r) => one(
                 || {
-                    let mm = mem(m);
-                    let Some(site) = mm.potential_job_site.value() else {
-                        return false;
-                    };
-                    if mm.job_site.present() || !mm.mobs.present() {
-                        return false;
-                    }
                     if m.is_baby() || m.extra.variant2 != super::villager::NONE {
                         return false;
                     }
-                    let Some(poi) = poi_at(cx.w, site[0], site[1], site[2]) else {
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
+                    if mm.job_site.present() {
+                        return false;
+                    }
+                    let (Some(&site), Some(list)) = (mm.potential_job_site.get(), mm.mobs.get())
+                    else {
+                        return false;
+                    };
+                    let Some(Poi::Job(j)) = poi_at(cx.w, site[0], site[1], site[2]) else {
                         return true;
                     };
-                    let list = mem(m).mobs.value().unwrap_or_default();
-                    for who in list {
+                    let mut yield_site = false;
+                    for &who in list {
                         let Who::Mob(id) = who else { continue };
                         let Some(s) = cx.w.seen(id) else { continue };
-                        if s.species != Species::Villager || !s.alive || s.potential_job.is_some() {
-                            continue;
-                        }
-                        let Poi::Job(j) = poi else { continue };
-                        if s.profession != j {
+                        if s.species != Species::Villager
+                            || !s.alive
+                            || s.potential_job.is_some()
+                            || s.profession != j
+                        {
                             continue;
                         }
                         // A nearby villager of that profession takes it over.
                         if s.job.is_none_or(|p| p == site) {
-                            let mm = mem(m);
-                            mm.walk_target.clear();
-                            mm.look_target.clear();
-                            mm.potential_job_site.clear();
+                            yield_site = true;
                             break;
                         }
+                    }
+                    if yield_site {
+                        let mm = mem(m);
+                        mm.walk_target.clear();
+                        mm.look_target.clear();
+                        mm.potential_job_site.clear();
                     }
                     true
                 },
                 r,
             ),
             B::AssignProfession(r) => {
-                let Some(p) = mem(m).potential_job_site.value() else {
+                let Some(p) = mem_ref(m).and_then(|mm| mm.potential_job_site.value()) else {
                     return false;
                 };
                 if !closer_to_center(p, m.position, 2.0) {
@@ -2125,25 +2255,26 @@ impl B {
             }
             B::ResetProfession(r) => one(
                 || {
-                    if mem(m).job_site.present() {
-                        return false;
-                    }
                     let prof = m.extra.variant2;
                     let can_be_fired =
                         prof != super::villager::NONE && prof != super::villager::NITWIT;
-                    if can_be_fired && super::villager::xp(m) == 0 && m.extra.variant3 <= 1 {
-                        super::villager::set_profession(m, super::villager::NONE);
-                        cx.refresh = true;
-                        true
-                    } else {
-                        false
+                    if !can_be_fired
+                        || m.extra.variant3 > 1
+                        || mem_ref(m).is_some_and(|mm| mm.job_site.present())
+                        || super::villager::xp(m) != 0
+                    {
+                        return false;
                     }
+                    super::villager::set_profession(m, super::villager::NONE);
+                    cx.refresh = true;
+                    true
                 },
                 r,
             ),
             B::InteractWith { running, kind } => {
-                let mm = mem(m);
-                if mm.walk_target.present() || !mm.visible_mobs.present() {
+                if mem_ref(m)
+                    .is_none_or(|mm| mm.walk_target.present() || !mm.visible_mobs.present())
+                {
                     return false;
                 }
                 let kind = *kind;
@@ -2160,14 +2291,26 @@ impl B {
                         Interact::Cat => s.species == Species::Cat,
                     }
                 };
-                if find_closest(m, w, |_, who| valid(who)).is_none() {
+                let Some(first) = find_closest(m, w, |_, who| valid(who)) else {
                     return false;
-                }
-                if let Some(t) = find_closest(m, w, |m, who| {
-                    valid(who)
-                        && w.target_info(who)
-                            .is_some_and(|t| t.position.distance_squared(m.position) <= 64.0)
-                }) {
+                };
+                let within = |m: &Mob, who: Who| {
+                    let Who::Mob(id) = who else { return false };
+                    w.seen(id).is_some_and(|s| {
+                        let ok = match kind {
+                            Interact::Villager => s.species == Species::Villager,
+                            Interact::BreedVillager => s.species == Species::Villager && s.in_love,
+                            Interact::Cat => s.species == Species::Cat,
+                        };
+                        ok && s.position.distance_squared(m.position) <= 64.0
+                    })
+                };
+                let target = if within(m, first) {
+                    Some(first)
+                } else {
+                    find_closest(m, w, within)
+                };
+                if let Some(t) = target {
                     let mm = mem(m);
                     if kind == Interact::BreedVillager {
                         mm.breed_target.set(t);
@@ -2190,7 +2333,7 @@ impl B {
                 xz,
                 y,
             } => {
-                if mem(m).walk_target.present() {
+                if mem_ref(m).is_some_and(|mm| mm.walk_target.present()) {
                     return false;
                 }
                 let w = cx.w;
@@ -2226,14 +2369,19 @@ impl B {
             }
             B::WalkToLookTarget(r) => one(
                 || {
-                    let mm = mem(m);
-                    if mm.walk_target.present() {
-                        return false;
-                    }
-                    let Some(look) = mm.look_target.value() else {
-                        return false;
+                    let look = {
+                        let Some(mm) = mem_ref(m) else {
+                            return false;
+                        };
+                        if mm.walk_target.present() {
+                            return false;
+                        }
+                        let Some(look) = mm.look_target.value() else {
+                            return false;
+                        };
+                        look
                     };
-                    mm.walk_target.set(WalkTarget {
+                    mem(m).walk_target.set(WalkTarget {
                         target: look,
                         speed: 0.5,
                         close: 2,
@@ -2244,17 +2392,23 @@ impl B {
             ),
             B::SetLookAndInteract(r) => one(
                 || {
-                    let mm = mem(m);
-                    if mm.interaction_target.present() || !mm.visible_mobs.present() {
+                    if !cx
+                        .w
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.position.distance_squared(m.position) <= 16.0)
+                    {
+                        return false;
+                    }
+                    if mem_ref(m)
+                        .is_none_or(|mm| mm.interaction_target.present() || !mm.visible_mobs.present())
+                    {
                         return false;
                     }
                     let w = cx.w;
-                    let found = find_closest(m, w, |m, who| {
-                        who == Who::Player
-                            && w.target_info(who)
-                                .is_some_and(|t| t.position.distance_squared(m.position) <= 16.0)
-                    });
-                    let Some(t) = found else { return false };
+                    let Some(t) = find_closest(m, w, |_, who| who == Who::Player) else {
+                        return false;
+                    };
                     let mm = mem(m);
                     mm.interaction_target.set(t);
                     mm.look_target.set(Tracker::Entity(t, true));
@@ -2263,26 +2417,30 @@ impl B {
                 r,
             ),
             B::LookAtEntity { running, what } => {
-                let mm = mem(m);
-                if mm.look_target.present() || !mm.visible_mobs.present() {
+                if mem_ref(m)
+                    .is_none_or(|mm| mm.look_target.present() || !mm.visible_mobs.present())
+                {
                     return false;
                 }
                 let what = *what;
                 let w = cx.w;
-                let found = find_closest(m, w, |m, who| {
-                    let ok = match (what, who) {
-                        (LookAt::Player, Who::Player) => true,
-                        (LookAt::Species(sp), Who::Mob(id)) => {
-                            w.seen(id).is_some_and(|s| s.species == sp)
-                        }
-                        (LookAt::Category(c), Who::Mob(id)) => {
-                            w.seen(id).is_some_and(|s| s.category == c)
-                        }
-                        _ => false,
-                    };
-                    ok && w
-                        .target_info(who)
-                        .is_some_and(|t| t.position.distance_squared(m.position) <= 64.0)
+                if what == LookAt::Player
+                    && !w
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.position.distance_squared(m.position) <= 64.0)
+                {
+                    return false;
+                }
+                let found = find_closest(m, w, |m, who| match (what, who) {
+                    (LookAt::Player, Who::Player) => true,
+                    (LookAt::Species(sp), Who::Mob(id)) => w
+                        .seen(id)
+                        .is_some_and(|s| s.species == sp && s.position.distance_squared(m.position) <= 64.0),
+                    (LookAt::Category(c), Who::Mob(id)) => w
+                        .seen(id)
+                        .is_some_and(|s| s.category == c && s.position.distance_squared(m.position) <= 64.0),
+                    _ => false,
                 });
                 let Some(t) = found else { return false };
                 mem(m).look_target.set(Tracker::Entity(t, true));
@@ -2319,7 +2477,7 @@ impl B {
                 true
             }
             B::StrollToPoi { running, next_ok } => {
-                let Some(site) = mem(m).job_site.value() else {
+                let Some(site) = mem_ref(m).and_then(|mm| mm.job_site.value()) else {
                     return false;
                 };
                 if !closer_to_center(site, m.position, 10.0) {
@@ -2335,15 +2493,21 @@ impl B {
                 true
             }
             B::StrollToPoiList { running, next_ok } => {
-                let mm = mem(m);
-                let (Some(list), Some(site)) = (mm.secondary_job_site.value(), mm.job_site.value())
-                else {
-                    return false;
+                let (target, site) = {
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
+                    let (Some(list), Some(&site)) =
+                        (mm.secondary_job_site.get(), mm.job_site.get())
+                    else {
+                        return false;
+                    };
+                    if list.is_empty() {
+                        return false;
+                    }
+                    let idx = cx.lr.next_int_bound(list.len() as i32).unwrap_or(0) as usize;
+                    (list[idx], site)
                 };
-                if list.is_empty() {
-                    return false;
-                }
-                let target = list[cx.lr.next_int_bound(list.len() as i32).unwrap_or(0) as usize];
                 if !closer_to_center(site, m.position, 6.0) {
                     return false;
                 }
@@ -2370,20 +2534,29 @@ impl B {
                 if m.extra.mount.is_some() {
                     return false;
                 }
-                let mm = mem(m);
-                let Some(home) = mm.home.value() else {
+                let Some(home) = mem_ref(m).and_then(|mm| {
+                    let home = mm.home.value()?;
+                    if let Some(woken) = mm.last_woken.value() {
+                        let since = cx.w.game_time - woken;
+                        if since > 0 && since < 100 {
+                            return None;
+                        }
+                    }
+                    Some(home)
+                }) else {
                     return false;
                 };
-                if let Some(woken) = mm.last_woken.value() {
-                    let since = cx.w.game_time - woken;
-                    if since > 0 && since < 100 {
-                        return false;
-                    }
-                }
                 let w = cx.w;
-                if !(closer_to_center(home, m.position, 2.0)
-                    && w.block_name(home[0], home[1], home[2]).ends_with("_bed")
-                    && w.prop(home[0], home[1], home[2], "occupied") != Some("true"))
+                if !closer_to_center(home, m.position, 2.0) {
+                    return false;
+                }
+                let state = w.world.block(home[0], home[1], home[2]);
+                if !w.facts.get(state).name.ends_with("_bed")
+                    || w.registry
+                        .state(state)
+                        .and_then(|s| s.properties.get("occupied"))
+                        .map(String::as_str)
+                        == Some("true")
                 {
                     return false;
                 }
@@ -2404,11 +2577,9 @@ impl B {
                 last_update,
                 cache,
             } => {
-                let mm = mem(m);
-                if mm.walk_target.present() || mm.home.present() {
-                    return false;
-                }
-                if cx.w.game_time - *last_update < 20 {
+                if cx.w.game_time - *last_update < 20
+                    || mem_ref(m).is_some_and(|mm| mm.walk_target.present() || mm.home.present())
+                {
                     return false;
                 }
                 let w = cx.w;
@@ -2423,7 +2594,8 @@ impl B {
                 }
                 let mut tried = 0;
                 *last_update = cx.w.game_time + i64::from(cx.lr.next_int_bound(20).unwrap_or(0));
-                let mut targets = Vec::new();
+                let mut targets = [[0i32; 3]; 4];
+                let mut n_targets = 0;
                 for p in homes {
                     if cache.iter().any(|(q, _)| *q == p) {
                         continue;
@@ -2433,12 +2605,13 @@ impl B {
                         continue;
                     }
                     cache.push((p, *last_update + 40));
-                    targets.push(p);
+                    targets[n_targets] = p;
+                    n_targets += 1;
                 }
-                let path = if targets.is_empty() {
+                let path = if n_targets == 0 {
                     None
                 } else {
-                    m.create_path_to_any(w, &targets, 1)
+                    m.create_path_to_any(w, &targets[..n_targets], 1)
                 };
                 if let Some(path) = path.filter(|p| p.reached) {
                     mem(m)
@@ -2452,7 +2625,7 @@ impl B {
                 true
             }
             B::InsideBrownianWalk { running, random } => {
-                if mem(m).walk_target.present() {
+                if mem_ref(m).is_some_and(|mm| mm.walk_target.present()) {
                     return false;
                 }
                 let w = cx.w;
@@ -2460,16 +2633,18 @@ impl B {
                 if w.can_see_sky(here[0], here[1], here[2]) {
                     return false;
                 }
-                let mut poses = Vec::new();
+                let mut poses = [[0i32; 3]; 27];
+                let mut idx = 0;
                 for z in -1..=1 {
                     for y in -1..=1 {
                         for x in -1..=1 {
-                            poses.push([here[0] + x, here[1] + y, here[2] + z]);
+                            poses[idx] = [here[0] + x, here[1] + y, here[2] + z];
+                            idx += 1;
                         }
                     }
                 }
                 // Collections.shuffle (its own random).
-                for i in (1..poses.len()).rev() {
+                for i in (1..27).rev() {
                     let j = random.next_int_bound(i as i32 + 1).unwrap_or(0) as usize;
                     poses.swap(i, j);
                 }
@@ -2483,7 +2658,7 @@ impl B {
                 true
             }
             B::GoToClosestVillage(r) => {
-                if mem(m).walk_target.present() {
+                if mem_ref(m).is_some_and(|mm| mm.walk_target.present()) {
                     return false;
                 }
                 let w = cx.w;
@@ -2542,7 +2717,9 @@ impl B {
             }
             B::SocializeAtBell(r) => one(
                 || {
-                    let mm = mem(m);
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
                     let Some(bell) = mm.meeting_point.value() else {
                         return false;
                     };
@@ -2550,18 +2727,28 @@ impl B {
                         return false;
                     }
                     let w = cx.w;
-                    let is_villager = |who: Who| matches!(who, Who::Mob(id) if w.seen(id).is_some_and(|s| s.species == Species::Villager));
                     if cx.lr.next_int_bound(100).unwrap_or(1) != 0
                         || !closer_to_center(bell, m.position, 4.0)
-                        || find_closest(m, w, |_, who| is_villager(who)).is_none()
                     {
                         return false;
                     }
-                    if let Some(t) = find_closest(m, w, |m, who| {
-                        is_villager(who)
-                            && w.target_info(who)
-                                .is_some_and(|i| i.position.distance_squared(m.position) <= 32.0)
-                    }) {
+                    let Some(first) = find_closest(m, w, |_, who| {
+                        matches!(who, Who::Mob(id) if w.seen(id).is_some_and(|s| s.species == Species::Villager))
+                    }) else {
+                        return false;
+                    };
+                    let within = |m: &Mob, who: Who| {
+                        matches!(who, Who::Mob(id) if w.seen(id).is_some_and(|s| {
+                            s.species == Species::Villager
+                                && s.position.distance_squared(m.position) <= 32.0
+                        }))
+                    };
+                    let target = if within(m, first) {
+                        Some(first)
+                    } else {
+                        find_closest(m, w, within)
+                    };
+                    if let Some(t) = target {
                         let mm = mem(m);
                         mm.interaction_target.set(t);
                         mm.look_target.set(Tracker::Entity(t, true));
@@ -2577,34 +2764,39 @@ impl B {
             ),
             B::CalmDown(r) => {
                 let w = cx.w;
-                let mm = mem(m);
-                let scared = mm.hurt_by.present()
-                    || mm.nearest_hostile.present()
-                    || mm.hurt_by_entity.value().is_some_and(|e| {
-                        w.target_info(e)
-                            .is_some_and(|t| t.position.distance_squared(m.position) <= 36.0)
-                    });
+                let scared = mem_ref(m).is_some_and(|mm| {
+                    mm.hurt_by.present()
+                        || mm.nearest_hostile.present()
+                        || mm.hurt_by_entity.value().is_some_and(|e| {
+                            w.target_info(e)
+                                .is_some_and(|t| t.position.distance_squared(m.position) <= 36.0)
+                        })
+                });
                 if !scared {
-                    let mm = mem(m);
-                    mm.hurt_by.clear();
-                    mm.hurt_by_entity.clear();
-                    brain_mut(m).update_from_schedule(w.game_time, w.day_time);
+                    let b = brain_mut(m);
+                    b.mem.hurt_by.clear();
+                    b.mem.hurt_by_entity.clear();
+                    b.update_from_schedule(w.game_time, w.day_time);
                 }
                 *r = true;
                 true
             }
             B::WalkAwayFrom { running, hostile } => {
                 let w = cx.w;
-                let mm = mem(m);
-                let from = if *hostile {
-                    mm.nearest_hostile.value()
-                } else {
-                    mm.hurt_by_entity.value()
+                let from = {
+                    let Some(mm) = mem_ref(m) else {
+                        return false;
+                    };
+                    if mm.walk_target.present() {
+                        return false;
+                    }
+                    if *hostile {
+                        mm.nearest_hostile.value()
+                    } else {
+                        mm.hurt_by_entity.value()
+                    }
                 };
                 let Some(from) = from else { return false };
-                if mm.walk_target.present() {
-                    return false;
-                }
                 let Some(avoid) = w.target_info(from).map(|t| t.position) else {
                     return false;
                 };
@@ -2622,7 +2814,7 @@ impl B {
             }
             B::RingBell(r) => one(
                 || {
-                    let Some(bell) = mem(m).meeting_point.value() else {
+                    let Some(bell) = mem_ref(m).and_then(|mm| mm.meeting_point.value()) else {
                         return false;
                     };
                     if cx.lr.next_float() <= 0.95 {
@@ -2671,7 +2863,7 @@ impl B {
                 fired
             }
             B::MoveToSkySeeingSpot { running, speed } => {
-                if mem(m).walk_target.present() {
+                if mem_ref(m).is_some_and(|mm| mm.walk_target.present()) {
                     return false;
                 }
                 let w = cx.w;
@@ -2709,7 +2901,7 @@ impl B {
                 speed,
                 close,
             } => {
-                if mem(m).walk_target.present() {
+                if mem_ref(m).is_some_and(|mm| mm.walk_target.present()) {
                     return false;
                 }
                 let w = cx.w;
@@ -2727,7 +2919,7 @@ impl B {
                         }
                         all.into_iter().next()
                     })
-                    .or_else(|| mem(m).home.value());
+                    .or_else(|| mem_ref(m).and_then(|mm| mm.home.value()));
                 if let Some(p) = place {
                     let far = !closer_to_center(p, m.position, f64::from(*close));
                     let mm = mem(m);
@@ -2744,10 +2936,9 @@ impl B {
                 true
             }
             B::SetHiddenState { running, hidden } => {
-                let mm = mem(m);
-                let (Some(place), Some(heard)) =
-                    (mm.hiding_place.value(), mm.heard_bell_time.value())
-                else {
+                let Some((place, heard)) = mem_ref(m).and_then(|mm| {
+                    Some((mm.hiding_place.value()?, mm.heard_bell_time.value()?))
+                }) else {
                     return false;
                 };
                 let timed_out = heard + 300 <= now;
@@ -2756,10 +2947,10 @@ impl B {
                         *hidden += 1;
                     }
                 } else {
-                    let mm = mem(m);
-                    mm.heard_bell_time.clear();
-                    mm.hiding_place.clear();
-                    brain_mut(m).update_from_schedule(cx.w.game_time, cx.w.day_time);
+                    let b = brain_mut(m);
+                    b.mem.heard_bell_time.clear();
+                    b.mem.hiding_place.clear();
+                    b.update_from_schedule(cx.w.game_time, cx.w.day_time);
                     *hidden = 0;
                 }
                 *running = true;
@@ -2767,44 +2958,54 @@ impl B {
             }
             B::PlayTag(r) => one(
                 || {
-                    let mm = mem(m);
-                    let Some(friends) = mm.visible_villager_babies.value() else {
-                        return false;
-                    };
-                    if mm.walk_target.present() {
-                        return false;
-                    }
-                    if cx.lr.next_int_bound(10).unwrap_or(0) != 0 {
-                        return false;
-                    }
-                    // What a friend chases is its INTERACTION_TARGET.
-                    let chasing = |who: Who| match who {
-                        Who::Mob(id) => {
-                            cx.w.seen(id)
-                                .and_then(|s| s.villager.as_ref())
-                                .and_then(|v| v.interaction_target)
+                    let outcome = {
+                        let Some(mm) = mem_ref(m) else {
+                            return false;
+                        };
+                        let Some(friends) = mm.visible_villager_babies.get() else {
+                            return false;
+                        };
+                        if mm.walk_target.present() {
+                            return false;
                         }
-                        Who::Player => None,
-                    };
-                    let me = Who::Mob(m.id);
-                    if !friends.iter().any(|&f| chasing(f) == Some(me)) {
-                        // The kid chased by the fewest (one to five) chasers, else any friend.
-                        let mut chased: Vec<(Who, i32)> = Vec::new();
-                        for &f in &friends {
-                            if let Some(c) = chasing(f) {
-                                match chased.iter_mut().find(|(k, _)| *k == c) {
-                                    Some(e) => e.1 += 1,
-                                    None => chased.push((c, 1)),
+                        if cx.lr.next_int_bound(10).unwrap_or(0) != 0 {
+                            return false;
+                        }
+                        // What a friend chases is its INTERACTION_TARGET.
+                        let chasing = |who: Who| match who {
+                            Who::Mob(id) => cx
+                                .w
+                                .seen(id)
+                                .and_then(|s| s.villager.as_ref())
+                                .and_then(|v| v.interaction_target),
+                            Who::Player => None,
+                        };
+                        let me = Who::Mob(m.id);
+                        if !friends.iter().any(|&f| chasing(f) == Some(me)) {
+                            // The kid chased by the fewest (one to five) chasers, else any friend.
+                            let mut chased: Vec<(Who, i32)> = Vec::new();
+                            for &f in friends {
+                                if let Some(c) = chasing(f) {
+                                    match chased.iter_mut().find(|(k, _)| *k == c) {
+                                        Some(e) => e.1 += 1,
+                                        None => chased.push((c, 1)),
+                                    }
                                 }
                             }
+                            Some(
+                                chased
+                                    .iter()
+                                    .filter(|(_, n)| *n > 0 && *n <= 5)
+                                    .min_by_key(|(_, n)| *n)
+                                    .map(|&(k, _)| k)
+                                    .or_else(|| friends.first().copied()),
+                            )
+                        } else {
+                            None
                         }
-                        let target = chased
-                            .iter()
-                            .filter(|(_, n)| *n > 0 && *n <= 5)
-                            .min_by_key(|(_, n)| *n)
-                            .map(|&(k, _)| k)
-                            .or_else(|| friends.first().copied());
-                        if let Some(kid) = target {
+                    };
+                    match outcome {
+                        Some(Some(kid)) => {
                             let mm = mem(m);
                             mm.interaction_target.set(kid);
                             mm.look_target.set(Tracker::Entity(kid, true));
@@ -2814,22 +3015,24 @@ impl B {
                                 close: 1,
                             });
                         }
-                    } else {
-                        // Chased: run to a spot inside the village.
-                        let villages = village_sections(m, cx.w);
-                        for _ in 0..10 {
-                            let Some(p) = m.land_random_pos(cx.w, 20, 8) else {
-                                continue;
-                            };
-                            let at = [
-                                p[0].floor() as i32,
-                                p[1].floor() as i32,
-                                p[2].floor() as i32,
-                            ];
-                            let section = [at[0] >> 4, at[1] >> 4, at[2] >> 4];
-                            if sections_to_village(&villages, section) <= 1 {
-                                mem(m).walk_target.set(WalkTarget::point(p, 0.6, 0));
-                                break;
+                        Some(None) => {}
+                        None => {
+                            // Chased: run to a spot inside the village.
+                            let villages = village_sections(m, cx.w);
+                            for _ in 0..10 {
+                                let Some(p) = m.land_random_pos(cx.w, 20, 8) else {
+                                    continue;
+                                };
+                                let at = [
+                                    p[0].floor() as i32,
+                                    p[1].floor() as i32,
+                                    p[2].floor() as i32,
+                                ];
+                                let section = [at[0] >> 4, at[1] >> 4, at[2] >> 4];
+                                if sections_to_village(&villages, section) <= 1 {
+                                    mem(m).walk_target.set(WalkTarget::point(p, 0.6, 0));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2839,7 +3042,6 @@ impl B {
             ),
         }
     }
-
     fn tick_or_stop(&mut self, m: &mut Mob, cx: &mut Bx) {
         if self.one_shot_stop() {
             return;
@@ -2855,13 +3057,11 @@ impl B {
                 }
             }
             B::LookAtTargetSink(t) => {
-                let visible = match mem(m).look_target.value() {
-                    Some(look) => tracker_visible(m, cx.w, look),
-                    None => false,
-                };
+                let look = mem_ref(m).and_then(|mm| mm.look_target.value());
+                let visible = look.is_some_and(|l| tracker_visible(m, cx.w, l));
                 if now > t.end || !visible {
                     self.do_stop(m, cx);
-                } else if let Some(at) = mem(m).look_target.value().and_then(|l| l.position(cx.w)) {
+                } else if let Some(at) = look.and_then(|l| l.position(cx.w)) {
                     m.look_at(at);
                 }
             }
@@ -2882,26 +3082,28 @@ impl B {
                 speed,
                 ..
             } => {
-                let still = path.is_some()
-                    && last_target.is_some()
-                    && mem(m)
-                        .walk_target
-                        .value()
-                        .is_some_and(|walk| !m.ai.nav.is_done() && !reached(m, cx.w, &walk));
-                if now > t.end || !still {
+                let walk = if now > t.end || path.is_none() || last_target.is_none() || m.ai.nav.is_done() {
+                    None
+                } else {
+                    mem_ref(m).and_then(|mm| mm.walk_target.value())
+                };
+                let Some(walk) = walk else {
+                    self.do_stop(m, cx);
+                    return;
+                };
+                let now_target = walk.target.block(cx.w);
+                if now_target.is_none_or(|p| manhattan(p, block_of(m.position)) <= walk.close) {
                     self.do_stop(m, cx);
                     return;
                 }
                 // tick
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
-                    && let Some(last) = *last_target
-                    && let Some(walk) = mem(m).walk_target.value()
-                    && let Some(now_target) = walk.target.block(cx.w)
+                if m.ai.nav.path.is_some()
+                    && let (Some(last), Some(now_target)) = (*last_target, now_target)
                 {
                     let d = manhattan_sq(now_target, last);
                     if d > 4 && compute_path(m, cx.w, cx.now, &walk, path, speed, cant_reach) {
@@ -2919,7 +3121,7 @@ impl B {
                 }
             }
             B::GoToPotentialJobSite(t) => {
-                let site = mem(m).potential_job_site.value();
+                let site = mem_ref(m).and_then(|mm| mm.potential_job_site.value());
                 if now > t.end || site.is_none() {
                     self.do_stop(m, cx);
                 } else if let Some(p) = site {
@@ -2938,7 +3140,8 @@ impl B {
                 let w = cx.w;
                 let here = block_of(m.position);
                 let jumpable = |p: [i32; 3]| w.block_name(p[0], p[1], p[2]).ends_with("_bed");
-                let on_or_over = jumpable(here) || jumpable([here[0], here[1] - 1, here[2]]);
+                let on_bed = jumpable(here);
+                let on_or_over = on_bed || jumpable([here[0], here[1] - 1, here[2]]);
                 let still = m.is_baby()
                     && bed.is_some_and(jumpable)
                     && (on_or_over || *time_left > 0)
@@ -2951,7 +3154,7 @@ impl B {
                     *time_left -= 1;
                 } else if *cooldown > 0 {
                     *cooldown -= 1;
-                } else if jumpable(here) {
+                } else if on_bed {
                     m.ai.jump = true;
                     *jumps -= 1;
                     *cooldown = 5;
@@ -2965,24 +3168,26 @@ impl B {
             B::GiveGiftToHero {
                 t, given, started, ..
             } => {
-                if now > t.end || !hero_visible(m, cx.w) || *given {
+                if now > t.end || *given || !hero_visible(m, cx.w) {
                     self.do_stop(m, cx);
                     return;
                 }
-                let Some(p) = cx.w.player.clone() else { return };
-                mem(m).look_target.set(Tracker::Entity(Who::Player, true));
+                let Some(p_pos) = cx.w.player.as_ref().map(|p| p.position) else {
+                    return;
+                };
                 let close = {
-                    let a = block_of(p.position);
+                    let a = block_of(p_pos);
                     let b = block_of(m.position);
                     let d = (a[0] - b[0]).pow(2) + (a[1] - b[1]).pow(2) + (a[2] - b[2]).pow(2);
                     f64::from(d) < 25.0
                 };
                 if close {
+                    mem(m).look_target.set(Tracker::Entity(Who::Player, true));
                     if now - *started > 20 {
                         cx.events.push(MobEvent::ThrowGift {
                             table: super::villager::gift_table(m),
                             from: [m.position.x, m.eye_y() - 0.3, m.position.z],
-                            to: [p.position.x, p.position.y, p.position.z],
+                            to: [p_pos.x, p_pos.y, p_pos.z],
                         });
                         *given = true;
                     }
@@ -3004,25 +3209,28 @@ impl B {
                 cycle,
                 index,
             } => {
-                let still = show_trades_condition(m, cx.w)
-                    && *look_time > 0
-                    && mem(m).interaction_target.present();
+                let still = *look_time > 0
+                    && mem_ref(m).and_then(|mm| mm.interaction_target.value()) == Some(Who::Player)
+                    && m.alive()
+                    && !m.is_baby()
+                    && cx
+                        .w
+                        .target_info(Who::Player)
+                        .is_some_and(|ti| ti.alive && m.distance_sqr(ti.position) <= 17.0);
                 if now > t.end || !still {
                     self.do_stop(m, cx);
                     return;
                 }
-                if let Some(target) = mem(m).interaction_target.value() {
-                    mem(m).look_target.set(Tracker::Entity(target, true));
-                }
+                mem(m).look_target.set(Tracker::Entity(Who::Player, true));
                 // findItemsToDisplay: the trades the player's item pays for.
-                let current = cx.w.player.as_ref().and_then(|p| p.main_hand.clone());
+                let current_ref = cx.w.player.as_ref().and_then(|p| p.main_hand.as_deref());
                 // getOffers makes the trades on first use: the level rolls
                 // them, and the cost is compared from the next tick on.
                 let unset = m.extra.trade.as_ref().is_none_or(|t| t.unset);
-                if current.is_some() && unset {
+                if current_ref.is_some() && unset {
                     cx.events.push(MobEvent::VillagerOffers { mob: m.id });
-                } else if player_item.as_ref() != Some(&current) {
-                    *player_item = Some(current.clone());
+                } else if player_item.as_ref().map(|o| o.as_deref()) != Some(current_ref) {
+                    let current = cx.w.player.as_ref().and_then(|p| p.main_hand.clone());
                     items.clear();
                     if let Some(held) = &current {
                         if let Some(trade) = &m.extra.trade {
@@ -3048,6 +3256,7 @@ impl B {
                             );
                         }
                     }
+                    *player_item = Some(current);
                 }
                 if !items.is_empty() {
                     // displayCyclingItems
@@ -3084,7 +3293,7 @@ impl B {
                     self.do_stop(m, cx);
                     return;
                 }
-                if let Some(target) = mem(m).interaction_target.value()
+                if let Some(target) = mem_ref(m).and_then(|mm| mm.interaction_target.value())
                     && let Some(i) = cx.w.target_info(target)
                     && i.position.distance_squared(m.position) <= 5.0
                 {
@@ -3098,14 +3307,12 @@ impl B {
                     self.do_stop(m, cx);
                     return;
                 }
-                let Some(target) = mem(m).breed_target.value() else {
+                let Some(target) = mem_ref(m).and_then(|mm| mm.breed_target.value()) else {
                     return;
                 };
                 let Who::Mob(partner) = target else { return };
-                if cx
-                    .w
-                    .target_info(target)
-                    .is_some_and(|t| t.position.distance_squared(m.position) <= 5.0)
+                if let Some(t_info) = cx.w.target_info(target)
+                    && t_info.position.distance_squared(m.position) <= 5.0
                 {
                     lock_gaze(m, target, cx);
                     if now >= *birth {
@@ -3134,37 +3341,35 @@ impl B {
                     } else if m.random.next_int_bound(35).unwrap_or(1) == 0 {
                         // Entity event 12 for the partner, then this villager:
                         // AbstractVillager.addParticlesAroundSelf(HEART).
-                        let mut bodies = Vec::new();
-                        if let Some(t) = cx.w.target_info(target) {
-                            let (min, max) = (t.bounds.min_position(), t.bounds.max_position());
-                            bodies.push((partner, t.position, max.x - min.x, max.y - min.y));
-                        }
-                        bodies.push((
-                            m.id,
-                            m.position,
-                            f64::from(m.width()),
-                            f64::from(m.height()),
-                        ));
-                        for (mob, feet, width, height) in bodies {
-                            cx.events.push(MobEvent::AroundSelf {
-                                mob,
-                                event: 12,
-                                kind: "heart",
-                                feet: [feet.x, feet.y, feet.z],
-                                width,
-                                height,
-                                burst: crate::particles::Burst::VILLAGER,
-                            });
-                        }
+                        let (min, max) =
+                            (t_info.bounds.min_position(), t_info.bounds.max_position());
+                        cx.events.push(MobEvent::AroundSelf {
+                            mob: partner,
+                            event: 12,
+                            kind: "heart",
+                            feet: [t_info.position.x, t_info.position.y, t_info.position.z],
+                            width: max.x - min.x,
+                            height: max.y - min.y,
+                            burst: crate::particles::Burst::VILLAGER,
+                        });
+                        cx.events.push(MobEvent::AroundSelf {
+                            mob: m.id,
+                            event: 12,
+                            kind: "heart",
+                            feet: [m.position.x, m.position.y, m.position.z],
+                            width: f64::from(m.width()),
+                            height: f64::from(m.height()),
+                            burst: crate::particles::Burst::VILLAGER,
+                        });
                     }
                 }
             }
             B::WorkAtPoi { t, .. } => {
-                let still = mem(m)
-                    .job_site
-                    .value()
-                    .is_some_and(|site| closer_to_center(site, m.position, 1.73));
-                if now > t.end || !still {
+                let still = now <= t.end
+                    && mem_ref(m)
+                        .and_then(|mm| mm.job_site.value())
+                        .is_some_and(|site| closer_to_center(site, m.position, 1.73));
+                if !still {
                     self.do_stop(m, cx);
                 }
             }
@@ -3185,10 +3390,12 @@ impl B {
                 }
             }
             B::SleepInBed { .. } => {
-                let still = mem(m).home.value().is_some_and(|bed| {
-                    brain_mut(m).is_active(Act::Rest)
-                        && m.position.y > f64::from(bed[1]) + 0.4
-                        && closer_to_center(bed, m.position, 1.14)
+                let still = brain(m).is_some_and(|b| {
+                    b.is_active(Act::Rest)
+                        && b.mem.home.get().is_some_and(|&bed| {
+                            m.position.y > f64::from(bed[1]) + 0.4
+                                && closer_to_center(bed, m.position, 1.14)
+                        })
                 });
                 if !still {
                     self.do_stop(m, cx);
@@ -3256,7 +3463,6 @@ impl B {
             _ => {}
         }
     }
-
     fn do_stop(&mut self, m: &mut Mob, cx: &mut Bx) {
         if self.one_shot_stop() {
             return;
@@ -3298,9 +3504,9 @@ impl B {
                 t, cooldown, path, ..
             } => {
                 t.running = false;
-                if let Some(walk) = mem(m).walk_target.value()
+                if m.ai.nav.stuck
+                    && let Some(walk) = mem_ref(m).and_then(|mm| mm.walk_target.value())
                     && !reached(m, cx.w, &walk)
-                    && m.ai.nav.stuck
                 {
                     *cooldown = cx.lr.next_int_bound(40).unwrap_or(0);
                 }
@@ -3367,29 +3573,32 @@ impl B {
     }
 }
 
+#[inline]
 fn manhattan_sq(a: [i32; 3], b: [i32; 3]) -> i64 {
-    let d = [
-        i64::from(a[0] - b[0]),
-        i64::from(a[1] - b[1]),
-        i64::from(a[2] - b[2]),
-    ];
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    let dx = i64::from(a[0] - b[0]);
+    let dy = i64::from(a[1] - b[1]);
+    let dz = i64::from(a[2] - b[2]);
+    dx * dx + dy * dy + dz * dz
 }
+#[inline]
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
+        (Some(a), Some(b)) => a.target == b.target && a.nodes == b.nodes,
         _ => false,
     }
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
+#[inline]
 fn swim_condition(m: &Mob) -> bool {
     m.fluids.water > m.fluid_jump_threshold() || m.fluids.in_lava
 }
+#[inline]
 fn panic_condition(m: &Mob) -> bool {
     mem_ref(m).is_some_and(|mm| mm.hurt_by.present() || mm.nearest_hostile.present())
 }
 /// `PositionTracker.isVisibleBy`.
+#[inline]
 fn tracker_visible(m: &mut Mob, w: &MobWorld, t: Tracker) -> bool {
     match t {
         Tracker::Entity(who, _) => {
@@ -3399,6 +3608,7 @@ fn tracker_visible(m: &mut Mob, w: &MobWorld, t: Tracker) -> bool {
     }
 }
 /// `MoveToTargetSink.reachedTarget`.
+#[inline]
 pub(super) fn reached(m: &Mob, w: &MobWorld, walk: &WalkTarget) -> bool {
     walk.target
         .block(w)
@@ -3421,7 +3631,7 @@ pub(super) fn compute_path(
     };
     *path = m.create_path_to(w, target, 0);
     *speed = walk.speed;
-    if reached(m, w, walk) {
+    if manhattan(target, block_of(m.position)) <= walk.close {
         cant_reach(m).clear();
     } else {
         let can_reach = path.as_ref().is_some_and(|p| p.reached);
@@ -3454,6 +3664,7 @@ pub(super) fn compute_path(
     false
 }
 /// `LookAndFollowTradingPlayerSink.checkExtraStartConditions`.
+#[inline]
 fn follow_trading_condition(m: &Mob, w: &MobWorld) -> bool {
     m.extra.flag2
         && m.alive()
@@ -3463,6 +3674,7 @@ fn follow_trading_condition(m: &Mob, w: &MobWorld) -> bool {
             .as_ref()
             .is_some_and(|p| m.distance_sqr(p.position) <= 16.0)
 }
+#[inline]
 fn follow_trading_player(m: &mut Mob) {
     let mm = mem(m);
     mm.walk_target.set(WalkTarget {
@@ -3473,11 +3685,14 @@ fn follow_trading_player(m: &mut Mob) {
     mm.look_target.set(Tracker::Entity(Who::Player, true));
 }
 /// `GiveGiftToHero.isHeroVisible`.
+#[inline]
 fn hero_visible(m: &Mob, w: &MobWorld) -> bool {
-    mem_ref(m).is_some_and(|mm| mm.nearest_visible_player.get() == Some(&Who::Player))
-        && w.player.as_ref().is_some_and(|p| p.hero)
+    w.player.as_ref().is_some_and(|p| p.hero)
+        && mem_ref(m).is_some_and(|mm| mm.nearest_visible_player.get() == Some(&Who::Player))
 }
 /// `ShowTradesToPlayer.checkExtraStartConditions`.
+#[inline]
+#[allow(dead_code)]
 fn show_trades_condition(m: &Mob, w: &MobWorld) -> bool {
     let Some(target) = mem_ref(m).and_then(|mm| mm.interaction_target.value()) else {
         return false;
@@ -3489,6 +3704,7 @@ fn show_trades_condition(m: &Mob, w: &MobWorld) -> bool {
             .is_some_and(|t| t.alive && m.distance_sqr(t.position) <= 17.0)
 }
 /// `BehaviorUtils.targetIsValid` for a villager.
+#[inline]
 fn villager_target_valid(m: &mut Mob, w: &MobWorld, which: Mem) -> bool {
     let target = mem_ref(m).and_then(|mm| match which {
         Mem::InteractionTarget => mm.interaction_target.value(),

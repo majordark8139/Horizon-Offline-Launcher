@@ -37,6 +37,7 @@ pub struct NativeModCall {
 
 /// Marks this thread as inside `call` until the guard drops, which also happens while a panic
 /// unwinds. A hook called from a hook is named by the inner call.
+#[inline]
 pub fn enter_native_mod(call: NativeModCall) -> NativeModGuard {
     NativeModGuard {
         outer: IN_NATIVE_MOD.with(|c| c.replace(Some(call))),
@@ -96,14 +97,15 @@ fn contained_panic(info: &std::panic::PanicHookInfo) -> bool {
         &std::backtrace::Backtrace::force_capture().to_string(),
         true,
     );
-    log::error!(
-        "Recovered from an error: {message}\n{}",
-        stack
-            .lines()
-            .map(|l| format!("\tat {l}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
+    let mut formatted = String::with_capacity(message.len() + stack.len() + 64);
+    let _ = write!(formatted, "Recovered from an error: {message}\n");
+    for (i, l) in stack.lines().enumerate() {
+        if i > 0 {
+            formatted.push('\n');
+        }
+        let _ = write!(formatted, "\tat {l}");
+    }
+    log::error!("{formatted}");
     CAUGHT.with(|c| *c.borrow_mut() = Some(message));
     true
 }
@@ -161,7 +163,7 @@ impl Report {
     /// The report's text.
     pub fn text(&self) -> String {
         let comment = COMMENTS[self.time.timestamp().rem_euclid(COMMENTS.len() as i64) as usize];
-        let mut out = String::new();
+        let mut out = String::with_capacity(512 + self.stack.len() + self.details.len() * 40 + self.log.len() * 64);
         let _ = writeln!(out, "---- Horizon Crash Report ----");
         let _ = writeln!(out, "// {comment}\n");
         let _ = writeln!(out, "Time: {}", self.time.format("%Y-%m-%d %H:%M:%S"));
@@ -393,19 +395,15 @@ fn deliver(home: &Path, report: Report) -> Option<PathBuf> {
         return None;
     }
     // The panic is on stderr already: the stack goes to the log only.
-    crate::logging::write_only(
-        log::Level::Error,
-        &format!(
-            "Horizon crashed: {}\n{}",
-            report.error,
-            report
-                .stack
-                .lines()
-                .map(|l| format!("\tat {l}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    );
+    let mut message = String::with_capacity(report.error.len() + report.stack.len() + 64);
+    let _ = write!(message, "Horizon crashed: {}\n", report.error);
+    for (i, l) in report.stack.lines().enumerate() {
+        if i > 0 {
+            message.push('\n');
+        }
+        let _ = write!(message, "\tat {l}");
+    }
+    crate::logging::write_only(log::Level::Error, &message);
     crate::logging::flush();
     crate::telemetry::keep_crash(home, &report);
     // A player of a shared game folder (`--player-dir`) finds the report beside its own log.
@@ -510,13 +508,14 @@ pub fn stack_lines(backtrace: &str, from_panic: bool) -> String {
             .iter()
             .take_while(|(name, _)| name.trim_start_matches('<').starts_with("std::backtrace"))
             .count();
-    frames[first..]
-        .iter()
-        .map(|(name, at)| match at {
-            Some(at) => format!("{name} ({at})\n"),
-            None => format!("{name}\n"),
-        })
-        .collect()
+    let mut out = String::with_capacity(frames[first..].len() * 48);
+    for (name, at) in &frames[first..] {
+        let _ = match at {
+            Some(at) => writeln!(out, "{name} ({at})"),
+            None => writeln!(out, "{name}"),
+        };
+    }
+    out
 }
 
 /// A source path without the build machine's folders: relative to the workspace, or from the
@@ -667,6 +666,7 @@ pub fn report_error(
 }
 
 /// Called every frame: panics once `HORIZON_DEBUG_CRASH` asks (development builds only).
+#[inline]
 pub fn debug_crash_tick() {
     static AT: std::sync::OnceLock<Option<(std::time::Instant, std::time::Duration)>> =
         std::sync::OnceLock::new();

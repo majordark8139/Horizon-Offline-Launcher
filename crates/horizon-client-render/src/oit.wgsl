@@ -26,11 +26,19 @@ const OIT_BINS: i32 = 8;
 const OIT_LOW_PRECISION_BINS: f32 = 2.0;
 const OIT_HIGH_PRECISION_RANGE: f32 = 10.0;
 const OIT_ALPHA_CUTOUT: f32 = 0.1;
+const OIT_FINE_SHARE: f32 = (f32(OIT_BINS) - OIT_LOW_PRECISION_BINS) / f32(OIT_BINS);
+const OIT_COARSE_SHARE: f32 = 1.0 - OIT_FINE_SHARE;
+const OIT_FINE_SCALE: f32 = OIT_FINE_SHARE / OIT_HIGH_PRECISION_RANGE;
+const OIT_INV_BINS: f32 = 1.0 / f32(OIT_BINS);
+const OIT_SQRT2: f32 = 1.4142135623730951;
 
 fn oit_linear_depth(device_depth: f32) -> f32 {
     return oit.projection.y / (device_depth + oit.projection.x);
 }
 fn oit_absorbance(transmittance: f32) -> f32 {
+    if transmittance >= 1.0 {
+        return 0.0;
+    }
     return clamp(-log(max(transmittance, 0.0001)), 0.0, 4.0);
 }
 fn oit_transmittance(absorbance: f32) -> f32 {
@@ -47,16 +55,14 @@ fn oit_normalize_depth(device_depth: f32, pixel: vec2<f32>) -> f32 {
     let linear = oit_linear_depth(device_depth);
     let range = max(furthest - nearest, 0.0001);
     let within = clamp(linear - nearest, 0.0, range);
-    let fine_share = (f32(OIT_BINS) - OIT_LOW_PRECISION_BINS) / f32(OIT_BINS);
-    let fine_range = fine_share * range;
-    if fine_range <= OIT_HIGH_PRECISION_RANGE {
+    if OIT_FINE_SHARE * range <= OIT_HIGH_PRECISION_RANGE {
         return within / range;
     }
     if within <= OIT_HIGH_PRECISION_RANGE {
-        return within / OIT_HIGH_PRECISION_RANGE * fine_share;
+        return within * OIT_FINE_SCALE;
     }
-    return fine_share + (within - OIT_HIGH_PRECISION_RANGE)
-        / (range - OIT_HIGH_PRECISION_RANGE) * (1.0 - fine_share);
+    return OIT_FINE_SHARE + (within - OIT_HIGH_PRECISION_RANGE)
+        / (range - OIT_HIGH_PRECISION_RANGE) * OIT_COARSE_SHARE;
 }
 
 struct OitCoefficients {
@@ -65,73 +71,112 @@ struct OitCoefficients {
 }
 // One fragment's contribution to the transform (summed by additive blending).
 fn oit_add_transmittance(transmittance: f32, frag_depth: f32, pixel: vec2<f32>) -> OitCoefficients {
-    var c: array<f32, 8>;
     let absorbance = oit_absorbance(transmittance);
     let original = oit_normalize_depth(frag_depth, pixel);
-    let depth = original * f32(OIT_BINS - 1) / f32(OIT_BINS);
-    c[0] = absorbance * (1.0 - depth);
-    // The wavelet tree's leaves start at index 8.
-    var tree = i32(floor(original * f32(OIT_BINS - 1))) + OIT_BINS;
-    for (var level = 0; level <= 2; level++) {
-        let power = 2 - level;
-        let parent = tree >> 1u;
-        let index_at_parent = f32(parent & ((1 << u32(power)) - 1));
-        let right = tree & 1;
-        let side = 1 - (right << 1u);
-        let width = exp2(-f32(power));
-        let height = exp2(f32(power) * 0.5);
-        let offset = depth - width * index_at_parent;
-        c[parent] = (f32(right) * width + f32(side) * offset) * height * absorbance;
-        tree = parent;
-    }
-    return OitCoefficients(vec4(c[0], c[1], c[2], c[3]), vec4(c[4], c[5], c[6], c[7]));
+    let in_bins = original * f32(OIT_BINS - 1);
+    let depth = in_bins * OIT_INV_BINS;
+    let c0 = absorbance * (1.0 - depth);
+    // Unrolled 3-level wavelet tree (power = 2, 1, 0): eliminates exp2() and
+    // dynamic array indexing on Intel HD 4400 while matching bit-for-bit.
+    let leaf = clamp(i32(floor(in_bins)), 0, OIT_BINS - 1);
+    // Level 0 (power = 2): parent = 4 + idx2, width = 0.25, height = 2.0.
+    let idx2 = leaf >> 1u;
+    let right2 = leaf & 1;
+    let side2 = select(1.0, -1.0, right2 != 0);
+    let v2 = (f32(right2) * 0.25 + side2 * (depth - 0.25 * f32(idx2))) * 2.0 * absorbance;
+    // Level 1 (power = 1): parent = 2 + idx1, width = 0.5, height = sqrt(2).
+    let idx1 = idx2 >> 1u;
+    let right1 = idx2 & 1;
+    let side1 = select(1.0, -1.0, right1 != 0);
+    let v1 = (f32(right1) * 0.5 + side1 * (depth - 0.5 * f32(idx1))) * OIT_SQRT2 * absorbance;
+    // Level 2 (power = 0): parent = 1, width = 1.0, height = 1.0.
+    let side0 = select(1.0, -1.0, idx1 != 0);
+    let v0 = (f32(idx1) + side0 * depth) * absorbance;
+    let first = vec4<f32>(c0, v0, select(0.0, v1, idx1 == 0), select(0.0, v1, idx1 != 0));
+    let second = select(
+        vec4<f32>(0.0),
+        vec4<f32>(v2),
+        vec4<bool>(idx2 == 0, idx2 == 1, idx2 == 2, idx2 == 3),
+    );
+    return OitCoefficients(first, second);
 }
 
 // The absorbance in front of `original` (a normalized depth), without the
 // fragment's own contribution `current` that the transform already holds.
 fn oit_sample_absorbance(coefficients: array<f32, 8>, original: f32, current: f32) -> f32 {
-    var c = coefficients;
-    var average = c[0];
+    var average = coefficients[0];
     if average == 0.0 {
         return 0.0;
     }
     let in_bins = original * f32(OIT_BINS - 1);
-    let depth = in_bins / f32(OIT_BINS);
+    let depth = in_bins * OIT_INV_BINS;
     average -= current * (1.0 - depth);
     // B: the bin the fragment is in; A: the one before it.
-    var tree_b = clamp(i32(floor(in_bins)), 0, OIT_BINS - 1);
-    let sample_a_too = tree_b >= 1;
-    var tree_a = select(tree_b, tree_b - 1, sample_a_too);
-    tree_b += OIT_BINS;
-    tree_a += OIT_BINS;
+    let bin_b = clamp(i32(floor(in_bins)), 0, OIT_BINS - 1);
+    let sample_a_too = bin_b >= 1;
+    let bin_a = select(bin_b, bin_b - 1, sample_a_too);
     var sample_b = average;
     var sample_a = select(0.0, average, sample_a_too);
-    for (var level = 0; level <= 2; level++) {
-        let power = 2 - level;
-        let width = exp2(-f32(power));
-        let height = exp2(f32(power) * 0.5);
-        let parent_b = tree_b >> 1u;
-        let right_b = tree_b & 1;
-        let side_b = 1 - (right_b << 1u);
-        let index_at_parent = f32(parent_b & ((1 << u32(power)) - 1));
-        let offset = depth - width * index_at_parent;
-        let own = (f32(right_b) * width + f32(side_b) * offset) * height * current;
-        let difference_b = c[parent_b] - own;
-        sample_b -= height * difference_b * f32(side_b);
-        tree_b = parent_b;
-        if sample_a_too {
-            let parent_a = tree_a >> 1u;
-            let difference_a = select(c[parent_a], difference_b, parent_a == parent_b);
-            let side_a = 1 - ((tree_a & 1) << 1u);
-            sample_a -= height * difference_a * f32(side_a);
-            tree_a = parent_a;
-        }
+
+    // Level 0 (power = 2): width = 0.25, height = 2.0, parents in 4..=7.
+    let idx2_b = bin_b >> 1u;
+    let right2_b = bin_b & 1;
+    let side2_b = select(1.0, -1.0, right2_b != 0);
+    let own2 = (f32(right2_b) * 0.25 + side2_b * (depth - 0.25 * f32(idx2_b))) * 2.0 * current;
+    let c2_b = select(
+        select(coefficients[4], coefficients[5], idx2_b == 1),
+        select(coefficients[6], coefficients[7], idx2_b == 3),
+        idx2_b >= 2,
+    );
+    let diff2_b = c2_b - own2;
+    sample_b -= 2.0 * diff2_b * side2_b;
+    let idx2_a = bin_a >> 1u;
+    if sample_a_too {
+        let c2_a = select(
+            select(coefficients[4], coefficients[5], idx2_a == 1),
+            select(coefficients[6], coefficients[7], idx2_a == 3),
+            idx2_a >= 2,
+        );
+        let diff2_a = select(c2_a, diff2_b, idx2_a == idx2_b);
+        let side2_a = select(1.0, -1.0, (bin_a & 1) != 0);
+        sample_a -= 2.0 * diff2_a * side2_a;
     }
+
+    // Level 1 (power = 1): width = 0.5, height = sqrt(2), parents in 2..=3.
+    let idx1_b = idx2_b >> 1u;
+    let right1_b = idx2_b & 1;
+    let side1_b = select(1.0, -1.0, right1_b != 0);
+    let own1 =
+        (f32(right1_b) * 0.5 + side1_b * (depth - 0.5 * f32(idx1_b))) * OIT_SQRT2 * current;
+    let c1_b = select(coefficients[2], coefficients[3], idx1_b != 0);
+    let diff1_b = c1_b - own1;
+    sample_b -= OIT_SQRT2 * diff1_b * side1_b;
+    let idx1_a = idx2_a >> 1u;
+    if sample_a_too {
+        let c1_a = select(coefficients[2], coefficients[3], idx1_a != 0);
+        let diff1_a = select(c1_a, diff1_b, idx1_a == idx1_b);
+        let side1_a = select(1.0, -1.0, (idx2_a & 1) != 0);
+        sample_a -= OIT_SQRT2 * diff1_a * side1_a;
+    }
+
+    // Level 2 (power = 0): width = 1.0, height = 1.0, parent = 1 for both A and B.
+    let side0_b = select(1.0, -1.0, idx1_b != 0);
+    let own0 = (f32(idx1_b) + side0_b * depth) * current;
+    let diff0_b = coefficients[1] - own0;
+    sample_b -= diff0_b * side0_b;
+    if sample_a_too {
+        let side0_a = select(1.0, -1.0, idx1_a != 0);
+        sample_a -= diff0_b * side0_a;
+    }
+
     let blend = select(fract(in_bins), 1.0, in_bins >= f32(OIT_BINS));
     return mix(sample_a, sample_b, blend);
 }
 fn oit_sample_transmittance(pixel: vec2<i32>, depth: f32, current: f32) -> f32 {
     let a = textureLoad(oit_coeff0, pixel, 0);
+    if a.x == 0.0 {
+        return 1.0;
+    }
     let b = textureLoad(oit_coeff1, pixel, 0);
     let c = array<f32, 8>(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
     return oit_transmittance(oit_sample_absorbance(c, depth, oit_absorbance(current)));

@@ -745,13 +745,18 @@ fn canonical_other_component(id: &str, tag: &Tag) -> Tag {
 }
 /// The saved `DataComponentPatch.CODEC` compound, or None when default.
 /// A filled map's empty decorations equal its prototype (`Items.mapProperties`).
+#[inline]
+fn js_eq_ascii(k: &JavaString, s: &str) -> bool {
+    k.0.len() == s.len() && k.0.iter().zip(s.bytes()).all(|(&u, b)| u == u16::from(b))
+}
 pub fn encode_components(stack: &ItemStack) -> Option<Tag> {
     let mut components = components_tag(stack.damage, stack.data())?;
     // LodestoneTracker.CODEC: optionalFieldOf("tracked", true).
-    if let Some(Tag::Compound(tracker)) = components.get_mut("minecraft:lodestone_tracker")
-        && tracker.get(&JavaString::from("tracked")) == Some(&Tag::Byte(1))
-    {
-        tracker.remove(&JavaString::from("tracked"));
+    if let Some(Tag::Compound(tracker)) = components.get_mut("minecraft:lodestone_tracker") {
+        let tracked = JavaString::from("tracked");
+        if tracker.get(&tracked) == Some(&Tag::Byte(1)) {
+            tracker.remove(&tracked);
+        }
     }
     if &*stack.item == "minecraft:filled_map"
         && matches!(components.get("minecraft:map_decorations"), Some(Tag::Compound(entries)) if entries.is_empty())
@@ -768,7 +773,7 @@ pub fn encode_components(stack: &ItemStack) -> Option<Tag> {
         && matches!(components.get("minecraft:block_state"), Some(Tag::Compound(state))
             if state.len() == 1
                 && matches!(state.get(&JavaString::from("honey_level")),
-                    Some(Tag::String(level)) if level.to_string_lossy() == "0"))
+                    Some(Tag::String(level)) if js_eq_ascii(level, "0")))
         && let Tag::Compound(entries) = &mut components
     {
         entries.remove(&JavaString::from("minecraft:block_state"));
@@ -801,6 +806,9 @@ pub fn encode_components_with_items(stack: &ItemStack, items: &crate::items::Ite
 }
 /// `encode_components` from the damage value and extra components.
 pub fn components_tag(damage: u32, data: Option<&StackData>) -> Option<Tag> {
+    if damage == 0 && data.is_none() {
+        return None;
+    }
     let mut entries: Vec<(&str, Tag)> = Vec::new();
     if damage > 0 {
         entries.push(("minecraft:damage", Tag::Int(damage as i32)));
@@ -1027,7 +1035,7 @@ pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData
     let potion_extra = match c.get("minecraft:potion_contents") {
         Some(Tag::Compound(map)) => map
             .iter()
-            .filter(|(k, _)| k.to_string_lossy() != "potion")
+            .filter(|(k, _)| !js_eq_ascii(k, "potion"))
             .map(|(k, v)| (k.to_string_lossy(), v.clone()))
             .collect(),
         _ => Vec::new(),
@@ -1122,7 +1130,7 @@ pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData
             _ => Vec::new(),
         },
         map_post_processing: match c.get("minecraft:map_post_processing") {
-            Some(Tag::String(s)) => Some(u8::from(s.to_string_lossy() != "lock")),
+            Some(Tag::String(s)) => Some(u8::from(!js_eq_ascii(s, "lock"))),
             Some(t) => int(t).map(|v| v.clamp(0, 1) as u8),
             None => None,
         },
@@ -1171,14 +1179,20 @@ pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData
     let mut data = data;
     if let Tag::Compound(map) = c {
         for (k, v) in map {
-            let key = k.to_string_lossy();
-            let ominous_part = data.ominous_banner
-                && (matches!(key.as_str(), "minecraft:item_name" | "minecraft:rarity")
-                    || (key == "minecraft:tooltip_display" && v == &ominous_tooltip_display()));
-            if !MODELLED.contains(&key.as_str()) && !ominous_part {
-                let value = canonical_other_component(&key, v);
-                data.other.push((key, value));
+            if MODELLED.iter().any(|&m| js_eq_ascii(k, m)) {
+                continue;
             }
+            if data.ominous_banner
+                && (js_eq_ascii(k, "minecraft:item_name")
+                    || js_eq_ascii(k, "minecraft:rarity")
+                    || (js_eq_ascii(k, "minecraft:tooltip_display")
+                        && v == &ominous_tooltip_display()))
+            {
+                continue;
+            }
+            let key = k.to_string_lossy();
+            let value = canonical_other_component(&key, v);
+            data.other.push((key, value));
         }
         data.other.sort_by(|a, b| a.0.cmp(&b.0));
     }

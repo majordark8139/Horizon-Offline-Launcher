@@ -7,9 +7,10 @@ use horizon_core::{
         TilingMode, WorldField,
         graph::{DensityGraph, FunctionId, GraphBinary, GraphNode, GraphUnary, NoiseId},
     },
+    fast_hash::{FxHashMap, FxHashSet},
     geometry::Axis,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 pub(super) fn identifier(name: &str) -> Result<String, DecodeError> {
     let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));
@@ -18,7 +19,7 @@ pub(super) fn identifier(name: &str) -> Result<String, DecodeError> {
     } else {
         namespace
     };
-    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c);
+    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-');
     if !namespace.bytes().all(valid)
         || !path.bytes().all(|c| valid(c) || c == b'/')
         || path.is_empty()
@@ -29,14 +30,17 @@ pub(super) fn identifier(name: &str) -> Result<String, DecodeError> {
     }
     Ok(format!("{namespace}:{path}"))
 }
+#[inline]
 fn string(raw: &RawValue) -> Result<String, DecodeError> {
     Ok(serde_json::from_str(raw.get())?)
 }
+#[inline]
 fn float(raw: &RawValue) -> Result<f32, DecodeError> {
     number_text(raw)?
         .parse()
         .map_err(|_| DecodeError::Field("float"))
 }
+#[inline]
 fn noise_value(raw: &RawValue) -> Result<f32, DecodeError> {
     let value = float(raw)?;
     if (-1e6..=1e6).contains(&value) {
@@ -60,7 +64,7 @@ fn axis(raw: &RawValue) -> Result<Axis, DecodeError> {
 pub struct DensityRegistry {
     graph: DensityGraph,
     values: BTreeMap<String, FunctionId>,
-    noises: BTreeMap<String, NoiseId>,
+    noises: FxHashMap<String, NoiseId>,
 }
 impl DensityRegistry {
     /// Input keys are registry identifiers, and values contain original JSON.
@@ -72,10 +76,10 @@ impl DensityRegistry {
     ) -> Result<Self, DecodeError> {
         let mut loader = Loader {
             graph: DensityGraph::new(),
-            noises: BTreeMap::new(),
+            noises: FxHashMap::default(),
             definitions: BTreeMap::new(),
             values: BTreeMap::new(),
-            active: BTreeSet::new(),
+            active: FxHashSet::default(),
         };
         for (name, json) in noises {
             let name = identifier(name)?;
@@ -103,6 +107,7 @@ impl DensityRegistry {
             noises: loader.noises,
         })
     }
+    #[inline]
     pub fn graph(&self) -> &DensityGraph {
         &self.graph
     }
@@ -112,9 +117,11 @@ impl DensityRegistry {
     pub fn entries(&self) -> impl Iterator<Item = (&str, FunctionId)> {
         self.values.iter().map(|(name, id)| (name.as_str(), *id))
     }
+    #[inline]
     pub fn value(&self, name: &str) -> Option<FunctionId> {
         self.values.get(name).copied()
     }
+    #[inline]
     pub fn reference(&self, name: &str) -> Option<FunctionId> {
         self.graph.function(name)
     }
@@ -127,7 +134,7 @@ impl DensityRegistry {
             noises: self.noises.clone(),
             definitions: BTreeMap::new(),
             values: BTreeMap::new(),
-            active: BTreeSet::new(),
+            active: FxHashSet::default(),
         };
         let roots = json
             .iter()
@@ -142,10 +149,10 @@ impl DensityRegistry {
 }
 struct Loader {
     graph: DensityGraph,
-    noises: BTreeMap<String, NoiseId>,
+    noises: FxHashMap<String, NoiseId>,
     definitions: BTreeMap<String, Box<RawValue>>,
     values: BTreeMap<String, FunctionId>,
-    active: BTreeSet<String>,
+    active: FxHashSet<String>,
 }
 impl Loader {
     fn resolve(&mut self, name: &str, depth: usize) -> Result<FunctionId, DecodeError> {

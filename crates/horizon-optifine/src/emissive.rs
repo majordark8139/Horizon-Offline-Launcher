@@ -16,7 +16,7 @@
 //! Written from OptiFine's `emissive.properties` and ETF's `EMISSIVE_GUIDE.md` and
 //! `emissive.properties`; no mod's source was read.
 
-use std::collections::HashMap;
+use horizon_core::fast_hash::FxHashMap;
 use std::fs;
 use std::path::Path;
 
@@ -28,7 +28,7 @@ use crate::random_textures::{MAX_PROPERTIES, RandomTextures, atlas_name, decode}
 #[derive(Debug, Default)]
 pub struct Emissive {
     pub suffix: String,
-    overlays: HashMap<String, String>,
+    overlays: FxHashMap<String, String>,
     /// Overlays outside `textures/` (of random variants): file and atlas name.
     files: Vec<(String, String)>,
 }
@@ -91,11 +91,13 @@ impl Emissive {
         }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.overlays.is_empty()
     }
 
     /// The atlas name of the overlay that glows over `texture`.
+    #[inline]
     pub fn overlay(&self, texture: &str) -> Option<&str> {
         self.overlays.get(texture).map(String::as_str)
     }

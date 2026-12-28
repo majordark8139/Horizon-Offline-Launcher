@@ -93,7 +93,7 @@ pub(super) struct SculkState {
     // Keyed by mob ids the server gives out: the fast hasher is safe.
     steps: FxHashMap<Who, Steps>,
     /// Items that have fallen since last touching the ground or water.
-    falling_items: HashSet<u32>,
+    falling_items: FxHashSet<u32>,
     /// The vehicle each rider had last tick and where it stood.
     mounts: FxHashMap<Who, (u32, [f64; 3])>,
     damaged: FxHashMap<u32, i64>,
@@ -114,8 +114,12 @@ pub(super) struct SculkState {
 /// adds under 2. Past this they do nothing with it.
 const LISTENING_MOB_REACH: f64 = 24.0;
 
+#[inline]
 fn dist_sqr_f(a: [f64; 3], b: [f64; 3]) -> f64 {
-    (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum()
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy) + dz * dz
 }
 
 /// Where each mob is in `Game::mobs` while the mobs' events are posted, for
@@ -156,7 +160,7 @@ impl SculkState {
 #[derive(Default)]
 struct Index {
     order: Vec<(i32, i32, i32)>,
-    set: HashSet<(i32, i32, i32)>,
+    set: FxHashSet<(i32, i32, i32)>,
     /// The positions by 32-block cell, each with its rank: ranks only grow,
     /// so sorting by them gives `order`'s order. Every mob's step posts a
     /// game event, and the listeners near it are read from at most eight
@@ -164,6 +168,7 @@ struct Index {
     cells: FxHashMap<(i32, i32, i32), Vec<(u64, (i32, i32, i32))>>,
     next: u64,
 }
+#[inline]
 fn index_cell(key: (i32, i32, i32)) -> (i32, i32, i32) {
     (key.0 >> 5, key.1 >> 5, key.2 >> 5)
 }
@@ -180,10 +185,14 @@ impl Index {
     }
     fn remove(&mut self, key: &(i32, i32, i32)) {
         if self.set.remove(key) {
-            self.order.retain(|k| k != key);
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
             let cell = index_cell(*key);
             if let Some(list) = self.cells.get_mut(&cell) {
-                list.retain(|(_, k)| k != key);
+                if let Some(pos) = list.iter().position(|(_, k)| k == key) {
+                    list.remove(pos);
+                }
                 if list.is_empty() {
                     self.cells.remove(&cell);
                 }
@@ -193,35 +202,92 @@ impl Index {
     /// The positions whose `dist_sqr` to `at` is at most `radius` squared,
     /// in `order`'s order: what filtering `iter` gives.
     fn within(&self, at: [i32; 3], radius: i32) -> Vec<(i32, i32, i32)> {
-        let limit = i64::from(radius * radius);
-        let span = |v: i32| {
-            let cell = |w: i64| (w >> 5).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            cell(i64::from(v) - i64::from(radius))..=cell(i64::from(v) + i64::from(radius))
-        };
+        if self.cells.is_empty() {
+            return Vec::new();
+        }
+        let r = i64::from(radius);
+        let limit = r * r;
+        let cell = |w: i64| (w >> 5).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let xs = cell(i64::from(at[0]) - r)..=cell(i64::from(at[0]) + r);
+        let ys = cell(i64::from(at[1]) - r)..=cell(i64::from(at[1]) + r);
+        let zs = cell(i64::from(at[2]) - r)..=cell(i64::from(at[2]) + r);
+        let mut single: Option<&[(u64, (i32, i32, i32))]> = None;
         let mut found: Vec<(u64, (i32, i32, i32))> = Vec::new();
-        for x in span(at[0]) {
-            for y in span(at[1]) {
-                for z in span(at[2]) {
-                    if let Some(list) = self.cells.get(&(x, y, z)) {
-                        found.extend(list.iter().filter(|(_, k)| dist_sqr(at, *k) <= limit));
+        let mut multi = false;
+        for x in xs {
+            for y in ys.clone() {
+                for z in zs.clone() {
+                    let Some(list) = self.cells.get(&(x, y, z)) else {
+                        continue;
+                    };
+                    if !multi {
+                        if let Some(prev) = single.take() {
+                            multi = true;
+                            found.extend(
+                                prev.iter()
+                                    .copied()
+                                    .filter(|(_, k)| dist_sqr(at, *k) <= limit),
+                            );
+                            found.extend(
+                                list.iter()
+                                    .copied()
+                                    .filter(|(_, k)| dist_sqr(at, *k) <= limit),
+                            );
+                        } else {
+                            single = Some(list);
+                        }
+                    } else {
+                        found.extend(
+                            list.iter()
+                                .copied()
+                                .filter(|(_, k)| dist_sqr(at, *k) <= limit),
+                        );
                     }
                 }
             }
         }
-        found.sort_unstable_by_key(|(rank, _)| *rank);
+        if let Some(list) = single {
+            let mut out = Vec::new();
+            for &(_, k) in list {
+                if dist_sqr(at, k) <= limit {
+                    out.push(k);
+                }
+            }
+            return out;
+        }
+        if found.len() > 1 {
+            found.sort_unstable_by_key(|(rank, _)| *rank);
+        }
         found.into_iter().map(|(_, k)| k).collect()
     }
+    #[inline]
     fn contains(&self, key: &(i32, i32, i32)) -> bool {
         self.set.contains(key)
     }
+    #[inline]
     fn iter(&self) -> impl Iterator<Item = &(i32, i32, i32)> {
         self.order.iter()
     }
     fn retain(&mut self, mut keep: impl FnMut(&(i32, i32, i32)) -> bool) {
-        self.order.retain(|k| keep(k));
-        self.set.retain(|k| keep(k));
+        if self.order.is_empty() {
+            return;
+        }
+        let set = &mut self.set;
+        let before = self.order.len();
+        self.order.retain(|k| {
+            if keep(k) {
+                true
+            } else {
+                set.remove(k);
+                false
+            }
+        });
+        if self.order.len() == before {
+            return;
+        }
+        let set = &self.set;
         self.cells.retain(|_, list| {
-            list.retain(|(_, k)| keep(k));
+            list.retain(|(_, k)| set.contains(k));
             !list.is_empty()
         });
     }
@@ -231,6 +297,7 @@ const KIND_CALIBRATED: u8 = 2;
 const KIND_SHRIEKER: u8 = 3;
 const KIND_CATALYST: u8 = 4;
 
+#[inline]
 fn center(p: (i32, i32, i32)) -> [f64; 3] {
     [
         f64::from(p.0) + 0.5,
@@ -238,6 +305,7 @@ fn center(p: (i32, i32, i32)) -> [f64; 3] {
         f64::from(p.2) + 0.5,
     ]
 }
+#[inline]
 fn block_of(p: [f64; 3]) -> [i32; 3] {
     [
         p[0].floor() as i32,
@@ -245,9 +313,12 @@ fn block_of(p: [f64; 3]) -> [i32; 3] {
         p[2].floor() as i32,
     ]
 }
+#[inline]
 fn dist_sqr(a: [i32; 3], b: (i32, i32, i32)) -> i64 {
-    let d = |x: i32, y: i32| i64::from(x) - i64::from(y);
-    d(a[0], b.0).pow(2) + d(a[1], b.1).pow(2) + d(a[2], b.2).pow(2)
+    let dx = i64::from(a[0]) - i64::from(b.0);
+    let dy = i64::from(a[1]) - i64::from(b.1);
+    let dz = i64::from(a[2]) - i64::from(b.2);
+    dx * dx + dy * dy + dz * dz
 }
 
 impl Game<'_> {
@@ -426,6 +497,7 @@ impl Game<'_> {
         self.world.watched = t.kinds.iter().map(|k| *k != 0).collect();
         self.sculk.tables = t;
     }
+    #[inline]
     fn kind_of_state(&self, state: u32) -> u8 {
         self.sculk
             .tables
@@ -434,6 +506,7 @@ impl Game<'_> {
             .copied()
             .unwrap_or(0)
     }
+    #[inline]
     fn state_is(&self, table: &[bool], state: BlockStateId) -> bool {
         table.get(state.0 as usize).copied().unwrap_or(false)
     }
@@ -454,23 +527,46 @@ impl Game<'_> {
         let revision = self.world.chunks.membership_revision();
         if self.sculk.ticks.is_multiple_of(10) && self.sculk.known_revision != Some(revision) {
             self.sculk.known_revision = Some(revision);
-            let loaded: HashSet<(i32, i32)> = self.world.chunks.keys().copied().collect();
-            let arrived: Vec<(i32, i32)> = loaded.difference(&self.sculk.known).copied().collect();
+            let mut arrived = Vec::new();
+            let mut loaded_count = 0usize;
+            for &key in self.world.chunks.keys() {
+                loaded_count += 1;
+                if self.sculk.known.insert(key) {
+                    arrived.push(key);
+                }
+            }
             for key in arrived {
                 self.sculk_scan_chunk(key);
             }
             // The blocks of every chunk that left, in one pass: a player
             // leaving unloads thousands of chunks at once.
-            let gone: HashSet<(i32, i32)> = self.sculk.known.difference(&loaded).copied().collect();
-            if !gone.is_empty() {
-                self.sculk
-                    .index
-                    .retain(|p| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
+            if self.sculk.known.len() > loaded_count {
+                let chunks = &self.world.chunks;
+                if self.sculk.index.is_empty() {
+                    self.sculk.known.retain(|k| chunks.get(k).is_some());
+                } else {
+                    let mut gone = FxHashSet::default();
+                    self.sculk.known.retain(|&k| {
+                        if chunks.get(&k).is_some() {
+                            true
+                        } else {
+                            gone.insert(k);
+                            false
+                        }
+                    });
+                    if !gone.is_empty() {
+                        self.sculk
+                            .index
+                            .retain(|p| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
+                    }
+                }
             }
-            self.sculk.known = loaded;
         }
-        let writes = std::mem::take(&mut self.world.watched_writes);
-        for (key, old, new) in writes {
+        if self.world.watched_writes.is_empty() {
+            return;
+        }
+        let mut writes = std::mem::take(&mut self.world.watched_writes);
+        for (key, old, new) in writes.drain(..) {
             let (old_kind, new_kind) = (self.kind_of_state(old), self.kind_of_state(new));
             if old_kind == new_kind {
                 continue;
@@ -497,43 +593,49 @@ impl Game<'_> {
                 self.sculk.index.insert(key);
             }
         }
+        if self.world.watched_writes.is_empty() {
+            self.world.watched_writes = writes;
+        }
     }
     fn sculk_scan_chunk(&mut self, key: (i32, i32)) {
-        let Some(chunk) = self.world.chunks.get(&key).cloned() else {
+        let bottom_y = self.world.bottom_y();
+        let Some(chunk) = self.world.chunks.get(&key) else {
             return;
         };
+        let kinds = &self.sculk.tables.kinds;
+        let x0 = key.0 * 16;
+        let z0 = key.1 * 16;
         let mut found = Vec::new();
         for (s, section) in chunk.sections.iter().enumerate() {
-            let y0 = self.world.bottom_y() + s as i32 * 16;
+            // A uniform section of sculk blocks does not exist.
+            if section.blocks.uniform().is_some() {
+                continue;
+            }
             // Without a sculk state in its palette, no block of the section
             // is one: most sections are passed over without reading a block.
-            if !section.blocks.maybe_has(|v| self.kind_of_state(v) != 0) {
+            if !section
+                .blocks
+                .maybe_has(|v| kinds.get(v as usize).copied().unwrap_or(0) != 0)
+            {
                 continue;
             }
-            if section.blocks.uniform().is_some() {
-                // A uniform section of sculk blocks does not exist.
-                continue;
-            }
+            let y0 = bottom_y + s as i32 * 16;
             let mut a = [0u32; 4096];
             section.unpack(&mut a);
-            for (i, v) in a.iter().enumerate() {
-                if self.kind_of_state(*v) != 0 {
+            for (i, &v) in a.iter().enumerate() {
+                let kind = kinds.get(v as usize).copied().unwrap_or(0);
+                if kind != 0 {
                     let (x, z, y) = (i & 15, (i >> 4) & 15, i >> 8);
-                    found.push((
-                        key.0 * 16 + x as i32,
-                        y0 + y as i32,
-                        key.1 * 16 + z as i32,
-                        *v,
-                    ));
+                    found.push((x0 + x as i32, y0 + y as i32, z0 + z as i32, kind));
                 }
             }
         }
-        for (x, y, z, state) in found {
+        for (x, y, z, kind) in found {
             let pos = (x, y, z);
             if !matches!(
                 self.world.block_entities.get(&pos),
                 Some(BlockEntity::Sculk(_))
-            ) && let Some(e) = Self::entity_for_kind(self.kind_of_state(state))
+            ) && let Some(e) = Self::entity_for_kind(kind)
             {
                 self.world
                     .block_entities
@@ -542,6 +644,7 @@ impl Game<'_> {
             self.sculk.index.insert(pos);
         }
     }
+    #[inline]
     fn sculk_entity(&mut self, key: (i32, i32, i32)) -> Option<&mut SculkEntity> {
         match self.world.block_entities.get_mut(&key) {
             Some(BlockEntity::Sculk(e)) => Some(e),
@@ -551,6 +654,7 @@ impl Game<'_> {
 
     // ---- contexts ----
 
+    #[inline]
     fn state_dampens(&self, state: Option<BlockStateId>) -> bool {
         state.is_some_and(|s| self.state_is(&self.sculk.tables.dampens, s))
     }
@@ -560,45 +664,57 @@ impl Game<'_> {
             .player
             .as_ref()
             .map_or((true, true), |p| (p.health.dead_or_dying(), self.creative));
+        let spectator = self.spectator();
         Context {
             source: Some(Who::Player),
             owner: None,
             dampening_state: self.state_dampens(state),
-            spectator: self.spectator(),
+            spectator,
             stepping_carefully: self.keys.held(Action::Sneak),
             dampens: false,
-            targetable: !dead && !creative && !self.spectator(),
+            targetable: !dead && !creative && !spectator,
             living: true,
             player: true,
         }
     }
     /// `GameEvent.Context.of(mob, state)`.
+    #[inline]
     pub(super) fn mob_context(&self, id: u32, state: Option<BlockStateId>) -> Context {
         self.context_of_mob(self.mob_by_id(id), id, state)
     }
     /// The first mob with this id, from the slots taken for the mobs' events
     /// while the mob is still there (mobs are only appended meanwhile), else
     /// by a scan.
+    #[inline]
     fn mob_by_id(&self, id: u32) -> Option<&Mob> {
         if let Some(slots) = &self.sculk.mob_slots
             && let Some(&i) = slots.by_id.get(&id)
-            && self.mobs.get(i).is_some_and(|m| m.id == id)
+            && let Some(m) = self.mobs.get(i)
+            && m.id == id
         {
-            return self.mobs.get(i);
+            return Some(m);
         }
         self.mobs.iter().find(|m| m.id == id)
     }
+    #[inline]
     fn context_of_mob(&self, mob: Option<&Mob>, id: u32, state: Option<BlockStateId>) -> Context {
+        let (dampens, targetable, player) = match mob {
+            Some(m) => {
+                let is_warden = m.species() == Species::Warden;
+                (is_warden, m.alive() && !is_warden, m.rider.is_some())
+            }
+            None => (false, false, false),
+        };
         Context {
             source: Some(Who::Mob(id)),
             owner: None,
             dampening_state: self.state_dampens(state),
             spectator: false,
             stepping_carefully: false,
-            dampens: mob.is_some_and(|m| m.species() == Species::Warden),
-            targetable: mob.is_some_and(|m| m.alive() && m.species() != Species::Warden),
+            dampens,
+            targetable,
             living: true,
-            player: mob.is_some_and(|m| m.rider.is_some()),
+            player,
         }
     }
     pub(super) fn who_context(&self, who: Option<Who>, state: Option<BlockStateId>) -> Context {

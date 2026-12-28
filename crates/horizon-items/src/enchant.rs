@@ -35,6 +35,7 @@ impl Cost {
             per_level: v["per_level_above_first"].as_i64().unwrap_or(0) as i32,
         }
     }
+    #[inline]
     pub fn calculate(self, level: u32) -> i32 {
         self.base + self.per_level * (level as i32 - 1)
     }
@@ -76,7 +77,7 @@ pub struct ItemProps {
 #[derive(Clone, Default)]
 pub struct Enchantments {
     pub list: Vec<Enchantment>,
-    index: HashMap<Arc<str>, usize>,
+    index: horizon_core::fast_hash::FxHashMap<Arc<str>, usize>,
     /// Enchantment tags in vanilla `HolderSet` order (nested tags expanded in place).
     pub tags: HashMap<String, Vec<Arc<str>>>,
     pub entity_tags: HashMap<String, HashSet<String>>,
@@ -336,6 +337,7 @@ impl Enchantments {
             lang,
         }
     }
+    #[inline]
     pub fn get(&self, id: &str) -> Option<&Enchantment> {
         self.index.get(id).map(|&i| &self.list[i])
     }
@@ -702,13 +704,25 @@ impl Enchantments {
     }
     /// Sum of `add_value` amounts of one attribute from enchantments on `stack`.
     pub fn attribute_add(&self, stack: Option<&ItemStack>, attribute: &str) -> f64 {
-        stack.map_or(0.0, |s| {
-            self.attributes(s)
-                .iter()
-                .filter(|a| a.0 == attribute && a.3 == "add_value")
-                .map(|a| a.2)
-                .sum()
-        })
+        let Some(s) = stack else {
+            return 0.0;
+        };
+        let mut total = 0.0;
+        for (id, level) in s.enchantments() {
+            let Some(e) = self.get(id) else { continue };
+            for a in e.effects["minecraft:attributes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if a["attribute"].as_str().unwrap_or("") == attribute
+                    && a["operation"].as_str().unwrap_or("add_value") == "add_value"
+                {
+                    total += f64::from(level_value(&a["amount"], *level));
+                }
+            }
+        }
+        total
     }
     fn entity_matches(&self, spec: &Value, entity: Option<&str>) -> bool {
         let Some(entity) = entity else { return false };
@@ -857,6 +871,7 @@ fn next_int<R: RandomSource>(random: &mut R, bound: i32) -> i32 {
     random.next_int_bound(bound.max(1)).unwrap_or(0)
 }
 /// `LevelBasedValue.calculate`.
+#[inline]
 pub fn level_value(v: &Value, level: u32) -> f32 {
     let l = level as f32;
     match v {

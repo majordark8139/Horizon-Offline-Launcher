@@ -16,6 +16,7 @@
 //! and their random seeds.
 use super::{J, Result};
 use horizon_world::worldgen::structure::start::STEPS;
+use horizon_core::fast_hash::FxHashSet;
 use serde_json::{Number, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const FOLDERS: [&str; 2] = ["/neoforge/biome_modifier/", "/forge/biome_modifier/"];
 
 /// Whether a mod file is a biome modifier.
+#[inline]
 pub(super) fn is_modifier(file: &str) -> bool {
     file.starts_with("data/") && file.ends_with(".json") && FOLDERS.iter().any(|f| file.contains(f))
 }
@@ -58,6 +60,7 @@ enum Action {
 }
 
 impl Action {
+    #[inline]
     fn is_add(&self) -> bool {
         matches!(
             self,
@@ -76,12 +79,23 @@ pub(super) struct Modifier {
 }
 
 /// A generation step's index from its name.
+#[inline]
 fn step(v: &Value) -> std::result::Result<usize, String> {
     let name = v.as_str().ok_or("step: not a name")?;
-    STEPS
-        .iter()
-        .position(|s| *s == name)
-        .ok_or_else(|| format!("unknown generation step {name:?}"))
+    match name {
+        "raw_generation" => Ok(0),
+        "lakes" => Ok(1),
+        "local_modifications" => Ok(2),
+        "underground_structures" => Ok(3),
+        "surface_structures" => Ok(4),
+        "strongholds" => Ok(5),
+        "underground_ores" => Ok(6),
+        "underground_decoration" => Ok(7),
+        "fluid_springs" => Ok(8),
+        "vegetal_decoration" => Ok(9),
+        "top_layer_modification" => Ok(10),
+        _ => Err(format!("unknown generation step {name:?}")),
+    }
 }
 
 /// One NeoForge `SpawnerData` object from `spawners`.
@@ -206,6 +220,7 @@ impl Modifier {
 }
 
 /// `ns:path` for an id that may leave out `minecraft:`.
+#[inline]
 fn full(id: &str) -> String {
     match id.contains(':') {
         true => id.to_owned(),
@@ -230,7 +245,7 @@ impl Registry<'_> {
         let mut out = Vec::new();
         match set {
             Value::String(s) => match s.strip_prefix('#') {
-                Some(tag) => self.expand(&full(tag), &mut out, &mut BTreeSet::new())?,
+                Some(tag) => self.expand(&full(tag), &mut out, &mut FxHashSet::default())?,
                 None => {
                     let id = full(s);
                     if !self.ids.contains(&id) {
@@ -286,7 +301,7 @@ impl Registry<'_> {
         &self,
         tag: &str,
         out: &mut Vec<String>,
-        seen: &mut BTreeSet<String>,
+        seen: &mut FxHashSet<String>,
     ) -> std::result::Result<(), String> {
         if !seen.insert(tag.to_owned()) {
             return Ok(());
@@ -468,7 +483,8 @@ fn edit_features(
                 }
             }
         } else {
-            list.retain(|v| held(v).is_none_or(|id| !features.contains(&id)));
+            let removed: FxHashSet<&str> = features.iter().map(String::as_str).collect();
+            list.retain(|v| held(v).is_none_or(|id| !removed.contains(id.as_str())));
         }
     }
     Ok(())
@@ -573,6 +589,7 @@ fn remove_spawns(biome: &mut J, entities: &[String]) -> std::result::Result<(), 
     let J::Obj(cats) = by_cat else {
         return Err("spawns_by_category: not an object".into());
     };
+    let removed: FxHashSet<&str> = entities.iter().map(String::as_str).collect();
     for (cat, list) in cats {
         let J::Arr(entries) = list else {
             return Err(format!("spawns_by_category.{cat}: not a list"));
@@ -581,7 +598,7 @@ fn remove_spawns(biome: &mut J, entities: &[String]) -> std::result::Result<(), 
             entry
                 .get("type")
                 .and_then(J::as_str)
-                .is_none_or(|t| !entities.contains(&full(t)))
+                .is_none_or(|t| !removed.contains(full(t).as_str()))
         });
     }
     Ok(())
@@ -633,6 +650,7 @@ fn remove_spawn_costs(biome: &mut J, entities: &[String]) -> std::result::Result
     let J::Obj(entries) = costs else {
         return Err("spawn_costs: not an object".into());
     };
-    entries.retain(|(k, _)| !entities.contains(&full(k)));
+    let removed: FxHashSet<&str> = entities.iter().map(String::as_str).collect();
+    entries.retain(|(k, _)| !removed.contains(full(k).as_str()));
     Ok(())
 }

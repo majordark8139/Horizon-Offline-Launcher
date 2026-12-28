@@ -277,7 +277,6 @@ impl Biomes {
             foliage: colormap(root, "foliage")?,
             dry: colormap(root, "dry_foliage")?,
         };
-        let mut list = Vec::new();
         // The folder's own files (not its subfolders'), by file name: through `json_folder`,
         // from the prepared data file when there is one.
         let folder = horizon_world::json_folder::read(&root.join("data/minecraft/worldgen/biome"))?;
@@ -287,6 +286,7 @@ impl Biomes {
             .filter(|f| !f.name.contains('/'))
             .collect();
         files.sort_by_cached_key(|f| format!("{}.json", f.name));
+        let mut list = Vec::with_capacity(files.len());
         for file in files {
             let v: Value = horizon_world::json_file::parse(&file.path, file.bytes()?)?;
             list.push(BiomeInfo::from_json(
@@ -295,11 +295,10 @@ impl Biomes {
                 &maps,
             ));
         }
-        let index = list
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (b.name.clone(), i as u16))
-            .collect();
+        let mut index = HashMap::with_capacity(list.len());
+        for (i, b) in list.iter().enumerate() {
+            index.insert(b.name.clone(), i as u16);
+        }
         Ok(Self {
             builtin: Arc::new(list.clone()),
             list,
@@ -334,15 +333,21 @@ impl Biomes {
     }
     /// The built-in biomes alone: this table without what packs gave it.
     pub fn builtin_only(&self) -> Self {
-        let mut out = self.clone();
         if self.packs.is_empty() {
-            return out;
+            return self.clone();
         }
-        out.list = self.builtin.to_vec();
-        let builtin = out.list.len();
-        out.index.retain(|_, id| usize::from(*id) < builtin);
-        out.packs.clear();
-        out
+        let list = self.builtin.to_vec();
+        let builtin = list.len();
+        let mut index = self.index.clone();
+        index.retain(|_, id| usize::from(*id) < builtin);
+        Self {
+            list,
+            index,
+            info_noise: self.info_noise.clone(),
+            colormaps: self.colormaps.clone(),
+            builtin: self.builtin.clone(),
+            packs: BTreeMap::new(),
+        }
     }
     /// The data pack file a world's biome `name` came from, if a pack added
     /// or replaced it.
@@ -350,6 +355,7 @@ impl Biomes {
         self.packs.get(name).map(|v| &**v)
     }
     /// Whether data packs added or replaced any biome.
+    #[inline]
     pub fn has_packs(&self) -> bool {
         !self.packs.is_empty()
     }
@@ -360,6 +366,7 @@ impl Biomes {
         names.sort_by(|a, b| identifier_order(a, b));
         names
     }
+    #[inline]
     pub fn id(&self, name: &str) -> u16 {
         self.index
             .get(name)
@@ -368,12 +375,15 @@ impl Biomes {
             .unwrap_or(0)
     }
     /// Whether the game has the biome `name`.
+    #[inline]
     pub fn contains(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
+    #[inline]
     pub fn get(&self, id: u16) -> &BiomeInfo {
         &self.list[usize::from(id).min(self.list.len() - 1)]
     }
+    #[inline]
     pub fn grass(&self, id: u16, x: f64, z: f64) -> u32 {
         let b = self.get(id);
         match b.modifier {
@@ -407,9 +417,8 @@ impl Biomes {
     /// biome's name (`minecraft:plains`) and its colours; None when `f`
     /// changed none. Bits past 0xFFFFFF are dropped.
     pub fn with_colors(&self, mut f: impl FnMut(&str, &mut BiomeColors)) -> Option<Self> {
-        let mut out = self.clone();
-        let mut changed = false;
-        for b in &mut out.list {
+        let mut out: Option<Self> = None;
+        for (i, b) in self.list.iter().enumerate() {
             let before = BiomeColors {
                 grass: b.grass,
                 foliage: b.foliage,
@@ -425,14 +434,14 @@ impl Biomes {
                 water: colors.water & 0xFF_FFFF,
             };
             if after != before {
-                changed = true;
-                b.grass = after.grass;
-                b.foliage = after.foliage;
-                b.dry_foliage = after.dry_foliage;
-                b.water = after.water;
+                let dst = &mut out.get_or_insert_with(|| self.clone()).list[i];
+                dst.grass = after.grass;
+                dst.foliage = after.foliage;
+                dst.dry_foliage = after.dry_foliage;
+                dst.water = after.water;
             }
         }
-        changed.then_some(out)
+        out
     }
 
     /// This table (the biome files') with its colours passed through `f`, when
@@ -443,21 +452,38 @@ impl Biomes {
         current: &Self,
         f: impl FnMut(&str, &mut BiomeColors),
     ) -> Option<Self> {
-        let out = self.with_colors(f).unwrap_or_else(|| self.clone());
         let tints = |b: &BiomeInfo| (b.grass, b.foliage, b.dry_foliage, b.water);
-        let same = out.list.len() == current.list.len()
-            && out
-                .list
-                .iter()
-                .zip(&current.list)
-                .all(|(a, b)| tints(a) == tints(b));
-        (!same).then_some(out)
+        match self.with_colors(f) {
+            Some(out) => {
+                let same = out.list.len() == current.list.len()
+                    && out
+                        .list
+                        .iter()
+                        .zip(&current.list)
+                        .all(|(a, b)| tints(a) == tints(b));
+                (!same).then_some(out)
+            }
+            None => {
+                let same = self.list.len() == current.list.len()
+                    && self
+                        .list
+                        .iter()
+                        .zip(&current.list)
+                        .all(|(a, b)| tints(a) == tints(b));
+                (!same).then(|| self.clone())
+            }
+        }
     }
 }
 
 /// A 24-bit colour as sRGB components in 0..1.
+#[inline]
 pub fn rgb(c: u32) -> [f32; 3] {
-    [16, 8, 0].map(|shift| (c >> shift & 255) as f32 / 255.0)
+    [
+        ((c >> 16) & 255) as f32 / 255.0,
+        ((c >> 8) & 255) as f32 / 255.0,
+        (c & 255) as f32 / 255.0,
+    ]
 }
 
 /// `GaussianSampler.GAUSSIAN_SAMPLE_KERNEL`.
@@ -471,29 +497,51 @@ pub fn gaussian_weights(
     position: [f64; 3],
     mut biome_at_quart: impl FnMut(i32, i32, i32) -> u16,
 ) -> Vec<(u16, f64)> {
-    let p = position.map(|c| c * 0.25 - 0.5);
-    let integral = p.map(|c| c.floor() as i32);
-    let relative: [f64; 3] = std::array::from_fn(|i| p[i] - f64::from(integral[i]));
-    let weight = |axis: usize, i: usize| {
-        let (start, end) = (GAUSSIAN_KERNEL[i + 1], GAUSSIAN_KERNEL[i]);
-        start + relative[axis] * (end - start)
+    let p = [
+        position[0] * 0.25 - 0.5,
+        position[1] * 0.25 - 0.5,
+        position[2] * 0.25 - 0.5,
+    ];
+    let integral = [
+        p[0].floor() as i32,
+        p[1].floor() as i32,
+        p[2].floor() as i32,
+    ];
+    let rx = p[0] - f64::from(integral[0]);
+    let ry = p[1] - f64::from(integral[1]);
+    let rz = p[2] - f64::from(integral[2]);
+    let axis_weights = |rel: f64| -> [f64; 6] {
+        std::array::from_fn(|i| {
+            let (start, end) = (GAUSSIAN_KERNEL[i + 1], GAUSSIAN_KERNEL[i]);
+            start + rel * (end - start)
+        })
     };
-    let mut weights: Vec<(u16, f64)> = Vec::new();
+    let wx_arr = axis_weights(rx);
+    let wy_arr = axis_weights(ry);
+    let wz_arr = axis_weights(rz);
+    let (bx, by, bz) = (integral[0] - 2, integral[1] - 2, integral[2] - 2);
+    let mut weights: Vec<(u16, f64)> = Vec::with_capacity(4);
+    let mut last_idx = 0usize;
     for z in 0..6 {
-        let wz = weight(2, z);
+        let wz = wz_arr[z];
+        let qz = bz + z as i32;
         for x in 0..6 {
-            let wx = weight(0, x);
+            let wx = wx_arr[x];
+            let qx = bx + x as i32;
             for y in 0..6 {
-                let wy = weight(1, y);
-                let biome = biome_at_quart(
-                    integral[0] - 2 + x as i32,
-                    integral[1] - 2 + y as i32,
-                    integral[2] - 2 + z as i32,
-                );
+                let wy = wy_arr[y];
+                let biome = biome_at_quart(qx, by + y as i32, qz);
                 let w = wx * wy * wz;
-                match weights.iter_mut().find(|(b, _)| *b == biome) {
-                    Some((_, total)) => *total += w,
-                    None => weights.push((biome, w)),
+                if let Some((b, total)) = weights.get_mut(last_idx)
+                    && *b == biome
+                {
+                    *total += w;
+                } else if let Some(pos) = weights.iter().position(|(b, _)| *b == biome) {
+                    weights[pos].1 += w;
+                    last_idx = pos;
+                } else {
+                    last_idx = weights.len();
+                    weights.push((biome, w));
                 }
             }
         }
@@ -503,21 +551,27 @@ pub fn gaussian_weights(
 
 /// `SpatialAttributeInterpolator.applyAttributeLayer` for an RGB colour
 /// (`ARGB.srgbLerp`: a component-wise lerp of the sRGB values).
+#[inline]
 pub fn blend_rgb(weights: &[(u16, f64)], mut value: impl FnMut(u16) -> [f32; 3]) -> [f32; 3] {
-    let mut result: Option<[f32; 3]> = None;
-    let mut accumulated = 0.0;
-    for &(biome, weight) in weights {
+    let Some((&(first_biome, first_weight), rest)) = weights.split_first() else {
+        return [0.0; 3];
+    };
+    let mut r = value(first_biome);
+    if rest.is_empty() {
+        return r;
+    }
+    let mut accumulated = first_weight;
+    for &(biome, weight) in rest {
         let v = value(biome);
         accumulated += weight;
-        result = Some(match result {
-            None => v,
-            Some(r) => {
-                let t = (weight / accumulated) as f32;
-                std::array::from_fn(|i| r[i] + (v[i] - r[i]) * t)
-            }
-        });
+        let t = (weight / accumulated) as f32;
+        r = [
+            r[0] + (v[0] - r[0]) * t,
+            r[1] + (v[1] - r[1]) * t,
+            r[2] + (v[2] - r[2]) * t,
+        ];
     }
-    result.unwrap_or([0.0; 3])
+    r
 }
 
 #[cfg(test)]

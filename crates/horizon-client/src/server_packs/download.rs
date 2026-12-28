@@ -4,6 +4,7 @@
 //! batch at a time on a thread of its own, every download logged in
 //! `downloads/log.json`, and the cache cut to its 20 newest files on start.
 use super::{Batch, Request};
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 use sha1::{Digest, Sha1};
 use std::{
     fs,
@@ -27,7 +28,7 @@ pub fn headers(name: &str, uuid: u128) -> Vec<(&'static str, String)> {
     use horizon_core::version::{RESOURCE_PACK_FORMAT, VANILLA_VERSION, VERSION_ID};
     vec![
         ("X-Minecraft-Username", name.to_owned()),
-        ("X-Minecraft-UUID", format!("{uuid:032x}")),
+        ("X-Minecraft-UUID", hex(&uuid.to_be_bytes())),
         ("X-Minecraft-Version", VANILLA_VERSION.to_owned()),
         ("X-Minecraft-Version-ID", VERSION_ID.to_owned()),
         (
@@ -151,14 +152,24 @@ fn run(
 /// `JsonEventLog.write`: one JSON object a line, as Gson writes it (with
 /// its HTML escaping).
 fn append_log(path: &Path, entry: &[(&str, serde_json::Value)]) -> io::Result<()> {
-    let fields: Vec<String> = entry
-        .iter()
-        .map(|(k, v)| format!("{}:{v}", serde_json::Value::from(*k)))
-        .collect();
-    let mut line = String::new();
-    for c in format!("{{{}}}", fields.join(",")).chars() {
+    use std::fmt::Write as _;
+    let mut raw = String::with_capacity(256);
+    raw.push('{');
+    for (i, (k, v)) in entry.iter().enumerate() {
+        if i > 0 {
+            raw.push(',');
+        }
+        let _ = write!(raw, "{}:{v}", serde_json::Value::from(*k));
+    }
+    raw.push('}');
+    let mut line = String::with_capacity(raw.len() + 1);
+    for c in raw.chars() {
         match c {
-            '<' | '>' | '&' | '=' | '\'' => line.push_str(&format!("\\u{:04x}", c as u32)),
+            '<' => line.push_str("\\u003c"),
+            '>' => line.push_str("\\u003e"),
+            '&' => line.push_str("\\u0026"),
+            '=' => line.push_str("\\u003d"),
+            '\'' => line.push_str("\\u0027"),
             c => line.push(c),
         }
     }
@@ -176,7 +187,13 @@ fn sha1_of(path: &Path) -> io::Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 /// `checkExistingFile`: the file is there with that hash.
 fn matches(path: &Path, sha1: &str) -> bool {
@@ -346,7 +363,7 @@ pub fn vacuum(dir: &Path, max_files: usize) {
     // Newest first, then each file's rank in its folder (0 for a folder's
     // newest), reversed, and stably sorted by rank, highest first.
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
-    let mut counts = std::collections::HashMap::<PathBuf, usize>::new();
+    let mut counts = FxHashMap::<PathBuf, usize>::default();
     let mut ranked: Vec<(PathBuf, usize)> = files
         .into_iter()
         .map(|(path, _)| {
@@ -360,7 +377,7 @@ pub fn vacuum(dir: &Path, max_files: usize) {
         .collect();
     ranked.reverse();
     ranked.sort_by_key(|f| std::cmp::Reverse(f.1));
-    let mut emptied = std::collections::HashSet::new();
+    let mut emptied = FxHashSet::default();
     for (path, rank) in ranked.into_iter().take(remove) {
         match fs::remove_file(&path) {
             Ok(()) if rank == 0 => {

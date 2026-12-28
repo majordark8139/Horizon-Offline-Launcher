@@ -98,14 +98,16 @@ impl Ingredient {
     pub fn parse(v: &Value, items: &Items) -> Option<Self> {
         let mut list: Vec<String> = Vec::new();
         let mut add = |s: &str| {
-            let more: Vec<String> = match s.strip_prefix('#') {
-                Some(tag) => items.item_tag_order.get(tag).cloned().unwrap_or_default(),
-                None => vec![s.to_owned()],
-            };
-            for i in more {
-                if !list.contains(&i) {
-                    list.push(i);
+            if let Some(tag) = s.strip_prefix('#') {
+                if let Some(more) = items.item_tag_order.get(tag) {
+                    for i in more {
+                        if !list.contains(i) {
+                            list.push(i.clone());
+                        }
+                    }
                 }
+            } else if !list.iter().any(|x| x == s) {
+                list.push(s.to_owned());
             }
         };
         match v {
@@ -207,6 +209,7 @@ impl Ingredient {
     }
     /// `Ingredient.test`: a stack the list names — and for a mod's own
     /// kind, one the match-time hook accepts (`ICustomIngredient.test`).
+    #[inline]
     pub fn test(&self, stack: &ItemStack) -> bool {
         match &self.children {
             // Each child its own `test`, as on NeoForge — a mod's kind
@@ -260,6 +263,7 @@ impl Placement {
         }
         out
     }
+    #[inline]
     pub fn impossible(&self) -> bool {
         self.slots.is_empty()
     }
@@ -406,6 +410,7 @@ pub enum Recipe {
 }
 impl Recipe {
     /// `Recipe.isSpecial`: special recipes (e.g. firework rocket, dye) are not in the recipe book.
+    #[inline]
     pub fn is_special(&self) -> bool {
         matches!(self, Recipe::Special(_))
     }
@@ -624,43 +629,60 @@ pub struct Input<'a> {
     pub left: usize,
     pub top: usize,
     cells: Vec<Option<&'a ItemStack>>,
+    count: usize,
 }
 impl<'a> Input<'a> {
     /// `CraftingInput.ofPositioned`; None for an empty grid.
     pub fn of(grid: &'a [Option<ItemStack>], size: usize) -> Option<Self> {
-        let occupied: Vec<(usize, usize)> = (0..size * size)
-            .filter(|&i| grid.get(i).is_some_and(|c| c.is_some()))
-            .map(|i| (i % size, i / size))
-            .collect();
-        let (x0, x1) = (
-            occupied.iter().map(|p| p.0).min()?,
-            occupied.iter().map(|p| p.0).max()?,
-        );
-        let (y0, y1) = (
-            occupied.iter().map(|p| p.1).min()?,
-            occupied.iter().map(|p| p.1).max()?,
-        );
+        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+        let mut count = 0usize;
+        for i in 0..size * size {
+            if grid.get(i).is_some_and(Option::is_some) {
+                let (x, y) = (i % size, i / size);
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
         let (width, height) = (x1 - x0 + 1, y1 - y0 + 1);
-        let cells = (0..width * height)
-            .map(|i| grid[(y0 + i / width) * size + x0 + i % width].as_ref())
-            .collect();
+        let mut cells = Vec::with_capacity(width * height);
+        for y in y0..=y1 {
+            let row = y * size;
+            for x in x0..=x1 {
+                cells.push(grid[row + x].as_ref());
+            }
+        }
         Some(Self {
             width,
             height,
             left: x0,
             top: y0,
             cells,
+            count,
         })
     }
+    #[inline]
     pub fn get(&self, x: usize, y: usize) -> Option<&'a ItemStack> {
         self.cells.get(y * self.width + x).copied().flatten()
     }
     /// The non-empty stacks in slot order.
     pub fn stacks(&self) -> Vec<&'a ItemStack> {
-        self.cells.iter().flatten().copied().collect()
+        let mut out = Vec::with_capacity(self.count);
+        for cell in &self.cells {
+            if let Some(s) = cell {
+                out.push(*s);
+            }
+        }
+        out
     }
+    #[inline]
     pub fn count(&self) -> usize {
-        self.cells.iter().flatten().count()
+        self.count
     }
 }
 /// What recipes need to know about an item.
@@ -679,22 +701,29 @@ pub struct Context<'a> {
     pub map_scale: &'a dyn Fn(i32) -> Option<u8>,
 }
 impl Context<'_> {
+    #[inline]
     fn facts(&self, stack: &ItemStack) -> Option<&Facts> {
         self.recipes.facts.get(&stack.item)
     }
     /// `itemStack.has(DataComponents.DYE)`.
+    #[inline]
     fn dye(&self, stack: &ItemStack) -> Option<usize> {
         self.facts(stack).and_then(|f| f.dye)
     }
+    #[inline]
     fn max_stack(&self, item: &str) -> u32 {
         self.recipes.facts.get(item).map_or(64, |f| f.max_stack)
     }
 }
 impl Special {
     /// `Recipe.matches`.
+    #[allow(dead_code)]
     fn matches(&self, ctx: &Context, input: &Input) -> bool {
-        use crate::banner;
         let stacks = input.stacks();
+        self.matches_stacks(ctx, input, &stacks)
+    }
+    fn matches_stacks(&self, ctx: &Context, input: &Input, stacks: &[&ItemStack]) -> bool {
+        use crate::banner;
         match self {
             Self::BannerDuplicate { banner: ing, .. } => {
                 if stacks.len() != 2 {
@@ -702,7 +731,7 @@ impl Special {
                 }
                 let mut color = None;
                 let (mut target, mut source) = (false, false);
-                for s in &stacks {
+                for s in stacks {
                     let Some(this) = banner::banner_color(&s.item).filter(|_| ing.test(s)) else {
                         return false;
                     };
@@ -732,7 +761,7 @@ impl Special {
                     return false;
                 }
                 let (mut patterned, mut clear) = (false, false);
-                for s in &stacks {
+                for s in stacks {
                     if ing.test(s) && banner::banner_color(&s.item).is_some() {
                         if patterned {
                             return false;
@@ -761,7 +790,7 @@ impl Special {
                 }
                 let mut found: Option<&ItemStack> = None;
                 let mut materials = 0;
-                for s in &stacks {
+                for s in stacks {
                     if base.test(s) {
                         if found.is_some() {
                             return false;
@@ -799,7 +828,7 @@ impl Special {
                     return false;
                 }
                 let (mut has_target, mut has_dyes) = (false, false);
-                for s in &stacks {
+                for s in stacks {
                     if target.test(s) {
                         if has_target {
                             return false;
@@ -838,7 +867,7 @@ impl Special {
                     return false;
                 }
                 let (mut has_material, mut has_source) = (false, false);
-                for s in &stacks {
+                for s in stacks {
                     if source.test(s) {
                         let Some(book) = s.data().and_then(|d| d.written.as_ref()) else {
                             return false;
@@ -865,7 +894,7 @@ impl Special {
                 }
                 let mut has_shell = false;
                 let mut fuels = 0;
-                for s in &stacks {
+                for s in stacks {
                     if shell.test(s) {
                         if has_shell {
                             return false;
@@ -895,7 +924,7 @@ impl Special {
                 }
                 let (mut has_fuel, mut has_dye, mut has_shape) = (false, false, false);
                 let (mut has_trail, mut has_twinkle) = (false, false);
-                for s in &stacks {
+                for s in stacks {
                     if twinkle.test(s) {
                         if has_twinkle {
                             return false;
@@ -927,7 +956,7 @@ impl Special {
                     return false;
                 }
                 let (mut has_dye, mut has_target) = (false, false);
-                for s in &stacks {
+                for s in stacks {
                     if dye.test(s) && ctx.dye(s).is_some() {
                         has_dye = true;
                     } else {
@@ -973,7 +1002,7 @@ impl Special {
                     && input.get(2, 1).is_some_and(|s| right.test(s))
                     && input.get(1, 2).is_some_and(|s| front.test(s))
             }
-            Self::RepairItem => Self::repair_pair(ctx, &stacks).is_some(),
+            Self::RepairItem => Self::repair_pair(ctx, stacks).is_some(),
         }
     }
     /// `RepairItemRecipe.getItemsToCombine`.
@@ -993,9 +1022,18 @@ impl Special {
         .then_some((*first, *second))
     }
     /// `Recipe.assemble`; None is the empty stack.
+    #[allow(dead_code)]
     fn assemble(&self, ctx: &Context, input: &Input) -> Option<ItemStack> {
-        use crate::banner;
         let stacks = input.stacks();
+        self.assemble_stacks(ctx, input, &stacks)
+    }
+    fn assemble_stacks(
+        &self,
+        ctx: &Context,
+        input: &Input,
+        stacks: &[&ItemStack],
+    ) -> Option<ItemStack> {
+        use crate::banner;
         let made = match self {
             Self::BannerDuplicate { result, .. } => {
                 let source = stacks
@@ -1014,7 +1052,7 @@ impl Special {
                 result,
             } => {
                 let (mut banner_stack, mut shield) = (None, None);
-                for s in &stacks {
+                for s in stacks {
                     if ing.test(s) && banner::banner_color(&s.item).is_some() {
                         banner_stack = Some(*s);
                     } else if target.test(s) {
@@ -1042,7 +1080,7 @@ impl Special {
                 if *add_count {
                     let mut materials = 0;
                     let mut found = None;
-                    for s in &stacks {
+                    for s in stacks {
                         if base.test(s) {
                             found = Some(*s);
                         } else if material.test(s) {
@@ -1062,7 +1100,7 @@ impl Special {
             } => {
                 let mut dyes = Vec::new();
                 let mut target_stack: Option<&ItemStack> = None;
-                for s in &stacks {
+                for s in stacks {
                     if target.test(s) {
                         if target_stack.is_some() {
                             return None;
@@ -1099,7 +1137,7 @@ impl Special {
             } => {
                 let mut copies = 0u32;
                 let mut book: Option<&ItemStack> = None;
-                for s in &stacks {
+                for s in stacks {
                     if source.test(s) && s.data().is_some_and(|d| d.written.is_some()) {
                         if book.is_some() {
                             return None;
@@ -1125,7 +1163,7 @@ impl Special {
             } => {
                 let mut explosions = Vec::new();
                 let mut fuels = 0u8;
-                for s in &stacks {
+                for s in stacks {
                     if fuel.test(s) {
                         fuels += 1;
                     } else if star.test(s)
@@ -1152,7 +1190,7 @@ impl Special {
                 let mut shape = FireworkShape::SmallBall;
                 let (mut has_twinkle, mut has_trail) = (false, false);
                 let mut colors = Vec::new();
-                for s in &stacks {
+                for s in stacks {
                     if let Some((found, _)) = shapes.iter().find(|(_, ing)| ing.test(s)) {
                         shape = *found;
                     } else if twinkle.test(s) {
@@ -1180,7 +1218,7 @@ impl Special {
             } => {
                 let mut colors = Vec::new();
                 let mut target_stack = None;
-                for s in &stacks {
+                for s in stacks {
                     if dye.test(s) {
                         colors.push(DYE_FIREWORK_COLORS[ctx.dye(s).unwrap_or(0)].1);
                     } else if target.test(s) {
@@ -1222,7 +1260,7 @@ impl Special {
                 out
             }
             Self::RepairItem => {
-                let (first, second) = Self::repair_pair(ctx, &stacks)?;
+                let (first, second) = Self::repair_pair(ctx, stacks)?;
                 let max = |s: &ItemStack| ctx.facts(s).map_or(0, |f| f.max_damage) as i64;
                 let durability = max(first).max(max(second));
                 let remaining = (max(first) - i64::from(first.damage))
@@ -1348,7 +1386,7 @@ pub struct Recipes {
     /// first lookup (furnaces look theirs up every tick).
     cook_index: std::sync::OnceLock<CookIndex>,
 }
-type CookIndex = HashMap<String, crate::fast_hash::FxHashMap<String, Vec<usize>>>;
+type CookIndex = crate::fast_hash::FxHashMap<String, crate::fast_hash::FxHashMap<String, Vec<usize>>>;
 /// `MinMaxBounds.Ints` as (min, max) with the given defaults.
 fn bounds(v: Option<&Value>, default: (i64, i64), open: (i64, i64)) -> (i64, i64) {
     match v {
@@ -1411,9 +1449,24 @@ fn matches_all(ingredients: &[Ingredient], stacks: &[&ItemStack]) -> bool {
     if ingredients.len() != stacks.len() {
         return false;
     }
+    if stacks.len() <= 9 {
+        let mut owner = [None; 9];
+        let mut seen = [false; 9];
+        return (0..ingredients.len()).all(|i| {
+            seen[..stacks.len()].fill(false);
+            augment(
+                i,
+                ingredients,
+                stacks,
+                &mut owner[..stacks.len()],
+                &mut seen[..stacks.len()],
+            )
+        });
+    }
     let mut owner = vec![None; stacks.len()];
+    let mut seen = vec![false; stacks.len()];
     (0..ingredients.len()).all(|i| {
-        let mut seen = vec![false; stacks.len()];
+        seen.fill(false);
         augment(i, ingredients, stacks, &mut owner, &mut seen)
     })
 }
@@ -1583,7 +1636,8 @@ impl Recipes {
                             if *c == ' ' {
                                 cells.push(None);
                             } else {
-                                match Ingredient::parse(&v["key"][c.to_string()], items) {
+                                let mut buf = [0u8; 4];
+                                match Ingredient::parse(&v["key"][c.encode_utf8(&mut buf)], items) {
                                     Some(i) => cells.push(Some(i)),
                                     None => ok = false,
                                 }
@@ -1790,12 +1844,13 @@ impl Recipes {
         map_scale: &dyn Fn(i32) -> Option<u8>,
     ) -> Option<(&str, ItemStack)> {
         let input = Input::of(grid, size)?;
+        let stacks = input.stacks();
         let ctx = Context {
             recipes: self,
             map_scale,
         };
         for (name, recipe) in &self.crafting {
-            if let Some(result) = Self::assemble_if_matches(&ctx, &input, recipe) {
+            if let Some(result) = Self::assemble_if_matches(&ctx, &input, &stacks, recipe) {
                 return result.map(|r| (name.as_str(), r));
             }
         }
@@ -1806,12 +1861,13 @@ impl Recipes {
     fn assemble_if_matches(
         ctx: &Context,
         input: &Input,
+        stacks: &[&ItemStack],
         recipe: &Recipe,
     ) -> Option<Option<ItemStack>> {
         match recipe {
             Recipe::Special(special) => special
-                .matches(ctx, input)
-                .then(|| special.assemble(ctx, input)),
+                .matches_stacks(ctx, input, stacks)
+                .then(|| special.assemble_stacks(ctx, input, stacks)),
             Recipe::Shaped {
                 width,
                 height,
@@ -1841,7 +1897,7 @@ impl Recipes {
             Recipe::Shapeless {
                 ingredients,
                 result,
-            } => matches_all(ingredients, &input.stacks()).then(|| Some(result.create())),
+            } => matches_all(ingredients, stacks).then(|| Some(result.create())),
         }
     }
     /// `recipe.matches(craftSlots.asCraftInput())` for one recipe by id
@@ -1854,11 +1910,12 @@ impl Recipes {
         let Some(input) = Input::of(grid, size) else {
             return false;
         };
+        let stacks = input.stacks();
         let ctx = Context {
             recipes: self,
             map_scale: &|_| None,
         };
-        Self::assemble_if_matches(&ctx, &input, recipe).is_some()
+        Self::assemble_if_matches(&ctx, &input, &stacks, recipe).is_some()
     }
     /// `Recipe.placementInfo` of a crafting or cooking recipe by id; None for
     /// an unknown id, an empty placement when it is impossible to place.
@@ -1933,21 +1990,23 @@ impl Recipes {
                 out[at] = rest;
                 continue;
             }
-            let copy = ItemStack {
-                count: 1,
-                ..(*s).clone()
-            };
             match kind {
                 Some(Recipe::Special(Special::BannerDuplicate { .. }))
                     if !crate::banner::layers(s).is_empty() =>
                 {
-                    out[at] = Some(copy);
+                    out[at] = Some(ItemStack {
+                        count: 1,
+                        ..(*s).clone()
+                    });
                 }
                 // BookCloningRecipe stops at the first copied book.
                 Some(Recipe::Special(Special::BookCloning { .. }))
                     if s.data().is_some_and(|d| d.written.is_some()) =>
                 {
-                    out[at] = Some(copy);
+                    out[at] = Some(ItemStack {
+                        count: 1,
+                        ..(*s).clone()
+                    });
                     break;
                 }
                 _ => {}
@@ -1969,7 +2028,7 @@ impl Recipes {
         // Every recipe an item names, not just the first: a mod's match-time
         // hook may refuse the one the first recipe would take (`Ingredient::test`).
         let index = self.cook_index.get_or_init(|| {
-            let mut index = CookIndex::new();
+            let mut index = CookIndex::default();
             for (i, c) in self.cooking.iter().enumerate() {
                 let of_kind = index.entry(c.kind.clone()).or_default();
                 for item in &c.ingredient.items {

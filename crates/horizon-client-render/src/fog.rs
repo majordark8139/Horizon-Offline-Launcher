@@ -39,6 +39,7 @@ pub struct FogTables {
 }
 impl FogTables {
     pub fn load(root: &Path, biomes: &Biomes) -> Self {
+        const NEEDLE: &[u8] = b"water_fog_end_distance";
         let mut water_fog_end = vec![1.0; biomes.list.len()];
         for (name, &id) in &biomes.index {
             let path = root.join(format!(
@@ -48,6 +49,9 @@ impl FogTables {
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
+            if !bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+                continue;
+            }
             let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 continue;
             };
@@ -122,6 +126,7 @@ impl FogState {
 }
 
 /// `FluidState.getHeightForCamera`.
+#[allow(dead_code)]
 fn camera_fluid_height(world: &World, facts: &BlockFacts, b: [i32; 3]) -> Option<(Fluid, f64)> {
     let s = facts.get(world.block(b[0], b[1], b[2]));
     if s.fluid == Fluid::None {
@@ -139,15 +144,75 @@ fn camera_fluid_height(world: &World, facts: &BlockFacts, b: [i32; 3]) -> Option
 /// `Camera.getFluidInCamera`: water at the camera, then lava or powder snow
 /// at the near plane's centre and corners.
 pub fn fog_type(world: &World, facts: &BlockFacts, camera: [f64; 3], near: &NearPlane) -> FogType {
-    camera_fog_type(
-        camera,
-        near,
-        |b| camera_fluid_height(world, facts, b),
-        |b| &*facts.get(world.block(b[0], b[1], b[2])).name == "minecraft:powder_snow",
-    )
+    let block = |p: [f64; 3]| {
+        [
+            p[0].floor() as i32,
+            p[1].floor() as i32,
+            p[2].floor() as i32,
+        ]
+    };
+    let mut cached_chunk: Option<((i32, i32), Option<&crate::chunk::Chunk>)> = None;
+    let mut block_at = |b: [i32; 3]| {
+        let key = (b[0] >> 4, b[2] >> 4);
+        let chunk = match cached_chunk {
+            Some((k, c)) if k == key => c,
+            _ => {
+                let c = world.chunks.get(&key).map(|c| &**c);
+                cached_chunk = Some((key, c));
+                c
+            }
+        };
+        chunk.map_or_else(|| world.block(b[0], b[1], b[2]), |c| c.block(b[0], b[1], b[2]))
+    };
+    let cam_b = block(camera);
+    let cam_state = block_at(cam_b);
+    if !facts.is_air(cam_state) {
+        let s = facts.get(cam_state);
+        if s.fluid == Fluid::Water {
+            let above = facts.get(world.block(cam_b[0], cam_b[1] + 1, cam_b[2]));
+            let source = s.fluid_level >= 8 && !s.fluid_falling;
+            let h = if (source && above.full_collision) || above.fluid == Fluid::Water {
+                1.0
+            } else {
+                f64::from(s.fluid_level) / 9.0
+            };
+            if camera[1] < f64::from(cam_b[1]) + h {
+                return FogType::Water;
+            }
+        }
+    }
+    for point in near.points() {
+        let p = [
+            camera[0] + point[0],
+            camera[1] + point[1],
+            camera[2] + point[2],
+        ];
+        let b = block(p);
+        let state = if b == cam_b { cam_state } else { block_at(b) };
+        if facts.is_air(state) {
+            continue;
+        }
+        let s = facts.get(state);
+        if s.fluid == Fluid::Lava {
+            let above = facts.get(world.block(b[0], b[1] + 1, b[2]));
+            let source = s.fluid_level >= 8 && !s.fluid_falling;
+            let h = if (source && above.full_collision) || above.fluid == Fluid::Lava {
+                1.0
+            } else {
+                f64::from(s.fluid_level) / 9.0
+            };
+            if p[1] <= f64::from(b[1]) + h {
+                return FogType::Lava;
+            }
+        } else if &*s.name == "minecraft:powder_snow" {
+            return FogType::PowderSnow;
+        }
+    }
+    FogType::Atmospheric
 }
 /// `fog_type` over a block lookup: the fluid and its camera height, and
 /// whether the block is powder snow.
+#[allow(dead_code)]
 fn camera_fog_type(
     camera: [f64; 3],
     near: &NearPlane,
@@ -239,15 +304,15 @@ pub fn setup_fog(tables: &FogTables, state: &FogState, input: &FogInputs) -> Fog
         FogType::Water => input.water_fog_color,
         FogType::Atmospheric => {
             let mut fog = sky.fog_color;
-            if input.skybox && input.render_distance_chunks >= 4 {
+            let alpha = sky.sunrise_color[3];
+            if input.skybox && input.render_distance_chunks >= 4 && alpha > 0.0 {
                 let sun_x = if sky.sun_angle.to_radians().sin() > 0.0 {
                     -1.0
                 } else {
                     1.0
                 };
                 let looking = input.forward[0] * sun_x;
-                let alpha = sky.sunrise_color[3];
-                if looking > 0.0 && alpha > 0.0 {
+                if looking > 0.0 {
                     let t = looking * alpha;
                     fog = std::array::from_fn(|i| fog[i] + (sky.sunrise_color[i] - fog[i]) * t);
                 }
@@ -298,7 +363,7 @@ pub fn setup_fog(tables: &FogTables, state: &FogState, input: &FogInputs) -> Fog
     } else {
         input.night_vision
     };
-    if color.iter().all(|&c| c != 0.0) {
+    if brighten != 0.0 && color[0] != 0.0 && color[1] != 0.0 && color[2] != 0.0 {
         let scale = 1.0 / color[0].max(color[1]).max(color[2]);
         color = color.map(|c| c + (c * scale - c) * brighten);
     }

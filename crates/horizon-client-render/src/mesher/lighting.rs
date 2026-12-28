@@ -10,6 +10,7 @@ use horizon_assets::model::Direction as D;
 pub(super) const FULL_BRIGHT: u32 = 0x00F0_00F0;
 
 /// `CardinalLighting.DEFAULT`/`NETHER` by face.
+#[inline(always)]
 pub(super) fn cardinal(nether: bool, face: D) -> f32 {
     match face {
         D::Down if nether => 0.9,
@@ -23,6 +24,7 @@ pub(super) fn cardinal(nether: bool, face: D) -> f32 {
 /// A face's brightness when a shader pack lights the faces (`Mesher::shader_pack_lighting`): no
 /// directional shading, every face at the dimension's up-face value (1.0, the Nether's 0.9).
 /// Our probe pack's Iris 1.11.7 values fit this: 0.9 on every Nether face, 1.0 in the overworld.
+#[inline(always)]
 pub(super) fn pack_flat(nether: bool) -> f32 {
     cardinal(nether, D::Up)
 }
@@ -35,63 +37,79 @@ const NORMALS: [[i32; 3]; 6] = [
     [-1, 0, 0],
     [1, 0, 0],
 ];
+#[inline(always)]
 fn normal(face: D) -> [i32; 3] {
     NORMALS[face as usize]
 }
+#[inline(always)]
 pub(super) fn step(p: [i32; 3], face: D) -> [i32; 3] {
     let n = normal(face);
     [p[0] + n[0], p[1] + n[1], p[2] + n[2]]
 }
 /// The block state of the padded cell at index `i` (see `pi`, `step_index`).
-#[inline]
+#[inline(always)]
 pub(super) fn state_at<'a>(pad: &Padded, info: &'a [Info], i: usize) -> &'a Info {
     &info[pad.blocks[i] as usize]
 }
 /// `LightCoordsUtil.getLightCoords`: light at `p` as seen through `state`
 /// (block level << 4 | sky level << 20).
+#[inline(always)]
 pub(super) fn coords(pad: &Padded, state: &Info, p: [i32; 3]) -> u32 {
     packed_coords(state, pad.light[pi(p[0], p[1], p[2])])
 }
 /// `coords` of the cell at index `i`, as seen through `state`.
-#[inline]
+#[inline(always)]
 pub(super) fn coords_at(pad: &Padded, state: &Info, i: usize) -> u32 {
     packed_coords(state, pad.light[i])
 }
 /// `coords` of a stored light byte (sky level << 4 | block level).
+#[inline(always)]
 pub(super) fn packed_coords(state: &Info, packed: u8) -> u32 {
     if state.emissive {
         return FULL_BRIGHT;
     }
     let block = u32::from((packed & 15).max(state.emission));
-    block << 4 | u32::from(packed >> 4) << 20
+    (block << 4) | (u32::from(packed >> 4) << 20)
 }
 /// `LightCoordsUtil.max`.
+#[inline(always)]
 pub(super) fn max_coords(a: u32, b: u32) -> u32 {
-    (a >> 4 & 15).max(b >> 4 & 15) << 4 | (a >> 20 & 15).max(b >> 20 & 15) << 20
+    ((a & 0x0000_00F0).max(b & 0x0000_00F0)) | ((a & 0x00F0_0000).max(b & 0x00F0_0000))
 }
 /// `LightCoordsUtil.lightCoordsWithEmission` (a quad's element light emission), with
 /// NeoForge's separate block and sky minimums: `[emission; 2]` is vanilla's.
+#[inline(always)]
 pub(super) fn with_min(coords: u32, [block, sky]: [u8; 2]) -> u32 {
     if block == 0 && sky == 0 {
         return coords;
     }
-    (coords >> 4 & 15).max(u32::from(block)) << 4 | (coords >> 20 & 15).max(u32::from(sky)) << 20
+    ((coords & 0x0000_00F0).max(u32::from(block) << 4))
+        | ((coords & 0x00F0_0000).max(u32::from(sky) << 20))
+}
+#[inline(always)]
+fn fix_light(sample: u32, center: u32, center_sky: u32) -> u32 {
+    if sample == 0 {
+        center
+    } else if (sample & 0x00F0_0000) == 0 {
+        sample | center_sky
+    } else {
+        sample
+    }
 }
 /// `LightCoordsUtil.smoothBlend`: zero samples take the centre; samples without
 /// sky light borrow the centre's sky.
+#[inline(always)]
 pub(super) fn smooth_blend(mut a: u32, mut b: u32, mut c: u32, center: u32) -> u32 {
-    if center >> 20 & 15 > 2 || center >> 4 & 15 > 2 {
-        for n in [&mut a, &mut b, &mut c] {
-            if *n == 0 {
-                *n = center;
-            } else if *n >> 20 & 15 == 0 {
-                *n |= center & 0x00FF_0000;
-            }
-        }
+    if (center & 0x00F0_0000) > 0x0020_0000 || (center & 0x0000_00F0) > 0x0000_0020 {
+        let sky = center & 0x00FF_0000;
+        a = fix_light(a, center, sky);
+        b = fix_light(b, center, sky);
+        c = fix_light(c, center, sky);
     }
-    (a + b + c + center) >> 2 & 0x00FF_00FF
+    ((a + b + c + center) >> 2) & 0x00FF_00FF
 }
 /// `LightCoordsUtil.smoothWeightedBlend` (Java float sums and int narrowing).
+#[cfg(test)]
 fn weighted_blend(c: [u32; 4], w: [f32; 4]) -> u32 {
     let channel = |shift: u32| {
         let v = |i: usize| (c[i] >> shift & 0xFF) as f32 * w[i];
@@ -102,6 +120,7 @@ fn weighted_blend(c: [u32; 4], w: [f32; 4]) -> u32 {
 /// `ARGB.gray` channel: `Mth.floor(brightness * 255)`. Without the `floorf`
 /// call x86-64's baseline instruction set makes of `f32::floor`: truncation,
 /// one lower where that rounded a negative value up (saturating as `as` does).
+#[inline(always)]
 pub(super) fn gray(brightness: f32) -> i32 {
     let v = brightness * 255.0;
     let whole = v as i32;
@@ -112,6 +131,7 @@ pub(super) fn gray(brightness: f32) -> i32 {
     }
 }
 /// One channel of `ARGB.scaleRGB(color, float)`.
+#[inline(always)]
 pub(super) fn scale(channel: i32, by: f32) -> i32 {
     ((channel as f32 * by) as i32).clamp(0, 255)
 }
@@ -248,12 +268,14 @@ const ADJACENCY: [Adjacency; 6] = [
     adjacency(D::West),
     adjacency(D::East),
 ];
+#[inline]
 fn shape(positions: &[[f32; 3]; 4], face: D, full: bool) -> QuadShape {
     QuadShape::new(positions, face, full)
 }
 /// `prepareQuadFlat` for a quad without a cull face: light from the
 /// neighbour when the quad is flush with the face (cubic), else from the block
 /// itself. `shape` is the quad's baked [`QuadShape`].
+#[inline]
 pub(super) fn flat_shaped(
     pad: &Padded,
     own: &Info,
@@ -328,6 +350,7 @@ const SAMPLES: [Samples; 6] = [
 ];
 /// `prepareQuadAmbientOcclusion`: per-vertex AO brightness (before `ARGB.gray`)
 /// and smooth light coords, by vertex index.
+#[inline]
 pub(super) fn ambient_occlusion(
     pad: &Padded,
     info: &[Info],
@@ -346,40 +369,57 @@ pub(super) fn ambient_occlusion(
         cell
     };
     let adjacency = &ADJACENCY[face as usize];
-    let corner = |i: usize| base + samples.corners[i];
     let sample = |i: isize| {
         let i = i as usize;
         let s = state_at(pad, info, i);
         (coords_at(pad, s, i), s.shade)
     };
-    let (light0, shade0) = sample(corner(0));
-    let (light1, shade1) = sample(corner(1));
-    let (light2, shade2) = sample(corner(2));
-    let (light3, shade3) = sample(corner(3));
-    let permeable = |i: usize| state_at(pad, info, (base + samples.out[i]) as usize).permeable;
-    let (p0, p1, p2, p3) = (permeable(0), permeable(1), permeable(2), permeable(3));
-    let diagonal = |a: usize, b: usize, open: bool| {
-        if open {
-            sample(base + samples.diagonal[a][b])
-        } else {
-            (light0, shade0)
-        }
+    let (light0, shade0) = sample(base + samples.corners[0]);
+    let (light1, shade1) = sample(base + samples.corners[1]);
+    let (light2, shade2) = sample(base + samples.corners[2]);
+    let (light3, shade3) = sample(base + samples.corners[3]);
+    // If both p0 and p1 are permeable (the common exposed-surface case), all
+    // four diagonal pairs are open without loading out[2] and out[3].
+    let p0 = state_at(pad, info, (base + samples.out[0]) as usize).permeable;
+    let p1 = state_at(pad, info, (base + samples.out[1]) as usize).permeable;
+    let (open02, open03, open12, open13) = if p0 && p1 {
+        (true, true, true, true)
+    } else {
+        let p2 = state_at(pad, info, (base + samples.out[2]) as usize).permeable;
+        let p3 = state_at(pad, info, (base + samples.out[3]) as usize).permeable;
+        (p0 || p2, p0 || p3, p1 || p2, p1 || p3)
     };
-    let (light02, shade02) = diagonal(0, 2, p2 || p0);
-    let (light03, shade03) = diagonal(0, 3, p3 || p0);
-    let (light12, shade12) = diagonal(1, 2, p2 || p1);
-    let (light13, shade13) = diagonal(1, 3, p3 || p1);
+    let (light02, shade02) = if open02 {
+        sample(base + samples.diagonal[0][2])
+    } else {
+        (light0, shade0)
+    };
+    let (light03, shade03) = if open03 {
+        sample(base + samples.diagonal[0][3])
+    } else {
+        (light0, shade0)
+    };
+    let (light12, shade12) = if open12 {
+        sample(base + samples.diagonal[1][2])
+    } else {
+        (light0, shade0)
+    };
+    let (light13, shade13) = if open13 {
+        sample(base + samples.diagonal[1][3])
+    } else {
+        (light0, shade0)
+    };
     let next = (cell + samples.step) as usize;
     let next_state = state_at(pad, info, next);
-    let light_center = if shape.cubic || !next_state.solid {
-        coords_at(pad, next_state, next)
+    let (light_center, shade_center) = if shape.cubic {
+        (coords_at(pad, next_state, next), next_state.shade)
     } else {
-        coords_at(pad, own, cell as usize)
-    };
-    let shade_center = if shape.cubic {
-        state_at(pad, info, base as usize).shade
-    } else {
-        own.shade
+        let light_center = if !next_state.solid {
+            coords_at(pad, next_state, next)
+        } else {
+            coords_at(pad, own, cell as usize)
+        };
+        (light_center, own.shade)
     };
     let ao = [
         (shade3 + shade0 + shade03 + shade_center) * 0.25,
@@ -387,25 +427,70 @@ pub(super) fn ambient_occlusion(
         (shade2 + shade1 + shade12 + shade_center) * 0.25,
         (shade3 + shade1 + shade13 + shade_center) * 0.25,
     ];
-    let blended = [
-        smooth_blend(light3, light0, light03, light_center),
-        smooth_blend(light2, light0, light02, light_center),
-        smooth_blend(light2, light1, light12, light_center),
-        smooth_blend(light3, light1, light13, light_center),
-    ];
+    // Evaluate center brightness once and fix each shared corner sample once
+    // instead of repeating those checks across all four corners.
+    let blended = if (light_center & 0x00F0_0000) > 0x0020_0000
+        || (light_center & 0x0000_00F0) > 0x0000_0020
+    {
+        let sky = light_center & 0x00FF_0000;
+        let l0 = fix_light(light0, light_center, sky);
+        let l1 = fix_light(light1, light_center, sky);
+        let l2 = fix_light(light2, light_center, sky);
+        let l3 = fix_light(light3, light_center, sky);
+        let l02 = fix_light(light02, light_center, sky);
+        let l03 = fix_light(light03, light_center, sky);
+        let l12 = fix_light(light12, light_center, sky);
+        let l13 = fix_light(light13, light_center, sky);
+        [
+            ((l3 + l0 + l03 + light_center) >> 2) & 0x00FF_00FF,
+            ((l2 + l0 + l02 + light_center) >> 2) & 0x00FF_00FF,
+            ((l2 + l1 + l12 + light_center) >> 2) & 0x00FF_00FF,
+            ((l3 + l1 + l13 + light_center) >> 2) & 0x00FF_00FF,
+        ]
+    } else {
+        [
+            ((light3 + light0 + light03 + light_center) >> 2) & 0x00FF_00FF,
+            ((light2 + light0 + light02 + light_center) >> 2) & 0x00FF_00FF,
+            ((light2 + light1 + light12 + light_center) >> 2) & 0x00FF_00FF,
+            ((light3 + light1 + light13 + light_center) >> 2) & 0x00FF_00FF,
+        ]
+    };
     let mut brightness = [0f32; 4];
     let mut light = [0u32; 4];
+    let [r0, r1, r2, r3] = adjacency.remap;
+    if !shape.partial {
+        brightness[r0] = ao[0];
+        brightness[r1] = ao[1];
+        brightness[r2] = ao[2];
+        brightness[r3] = ao[3];
+        light[r0] = blended[0];
+        light[r1] = blended[1];
+        light[r2] = blended[2];
+        light[r3] = blended[3];
+        return (brightness, light);
+    }
+    let b_lo = [
+        (blended[0] & 0xFF) as f32,
+        (blended[1] & 0xFF) as f32,
+        (blended[2] & 0xFF) as f32,
+        (blended[3] & 0xFF) as f32,
+    ];
+    let b_hi = [
+        ((blended[0] >> 16) & 0xFF) as f32,
+        ((blended[1] >> 16) & 0xFF) as f32,
+        ((blended[2] >> 16) & 0xFF) as f32,
+        ((blended[3] >> 16) & 0xFF) as f32,
+    ];
     for (k, &vertex) in adjacency.remap.iter().enumerate() {
-        if shape.partial {
-            let f = |i: usize| shape.bounds[adjacency.weights[k][i] as usize];
-            let w = [f(0) * f(1), f(2) * f(3), f(4) * f(5), f(6) * f(7)];
-            brightness[vertex] =
-                (ao[0] * w[0] + ao[1] * w[1] + ao[2] * w[2] + ao[3] * w[3]).clamp(0.0, 1.0);
-            light[vertex] = weighted_blend(blended, w);
-        } else {
-            brightness[vertex] = ao[k];
-            light[vertex] = blended[k];
-        }
+        let idx = adjacency.weights[k];
+        let w0 = shape.bounds[idx[0] as usize] * shape.bounds[idx[1] as usize];
+        let w1 = shape.bounds[idx[2] as usize] * shape.bounds[idx[3] as usize];
+        let w2 = shape.bounds[idx[4] as usize] * shape.bounds[idx[5] as usize];
+        let w3 = shape.bounds[idx[6] as usize] * shape.bounds[idx[7] as usize];
+        brightness[vertex] = (ao[0] * w0 + ao[1] * w1 + ao[2] * w2 + ao[3] * w3).clamp(0.0, 1.0);
+        let lo = (b_lo[0] * w0 + b_lo[1] * w1 + b_lo[2] * w2 + b_lo[3] * w3) as i32 as u32 & 0xFF;
+        let hi = (b_hi[0] * w0 + b_hi[1] * w1 + b_hi[2] * w2 + b_hi[3] * w3) as i32 as u32 & 0xFF;
+        light[vertex] = lo | (hi << 16);
     }
     (brightness, light)
 }

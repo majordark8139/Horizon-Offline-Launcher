@@ -37,6 +37,7 @@ const PI: f32 = std::f32::consts::PI;
 const DEG_TO_RAD: f32 = trig::DEG_TO_RAD;
 
 /// `Math.min(float, float)`: NaN wins and -0.0 is below 0.0.
+#[inline]
 pub fn java_min(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
         f32::NAN
@@ -49,6 +50,7 @@ pub fn java_min(a: f32, b: f32) -> f32 {
     }
 }
 /// `Math.max(float, float)`.
+#[inline]
 pub fn java_max(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
         f32::NAN
@@ -61,14 +63,17 @@ pub fn java_max(a: f32, b: f32) -> f32 {
     }
 }
 /// `Mth.lerp(float, float, float)`.
+#[inline(always)]
 pub fn lerp(alpha: f32, p0: f32, p1: f32) -> f32 {
     p0 + alpha * (p1 - p0)
 }
 /// `Mth.lerp(double, double, double)`.
+#[inline(always)]
 pub fn lerp_d(alpha: f64, p0: f64, p1: f64) -> f64 {
     p0 + alpha * (p1 - p0)
 }
 /// `Mth.wrapDegrees(float)`.
+#[inline]
 pub fn wrap_degrees(angle: f32) -> f32 {
     let mut normalized = angle % 360.0;
     if normalized >= 180.0 {
@@ -80,6 +85,7 @@ pub fn wrap_degrees(angle: f32) -> f32 {
     normalized
 }
 /// `Mth.clamp(float, float, float)`.
+#[inline]
 pub fn clamp(value: f32, min: f32, max: f32) -> f32 {
     if value < min {
         min
@@ -95,15 +101,17 @@ pub mod joml {
     const HALF_PI: f32 = std::f32::consts::FRAC_PI_2;
 
     /// `Math.sin(float)`: `java.lang.Math.sin` narrowed.
+    #[inline]
     pub fn sin(rad: f32) -> f32 {
         f64::from(rad).sin() as f32
     }
     /// `Math.cosFromSin(float, float)`.
+    #[inline]
     pub fn cos_from_sin(sin: f32, angle: f32) -> f32 {
         let cos = (1.0 - sin * sin).sqrt();
         let a = angle + HALF_PI;
         let mut b = a - (a / TAU) as i32 as f32 * TAU;
-        if f64::from(b) < 0.0 {
+        if b < 0.0 {
             b += TAU;
         }
         if b >= PI { -cos } else { cos }
@@ -125,6 +133,7 @@ pub mod joml {
             w: 1.0,
         };
         /// `Quaternionf.rotationYXZ(angleY, angleX, angleZ)`.
+        #[inline]
         pub fn rotation_yxz(angle_y: f32, angle_x: f32, angle_z: f32) -> Self {
             let sx = sin(angle_x * 0.5);
             let cx = cos_from_sin(sx, angle_x * 0.5);
@@ -144,6 +153,7 @@ pub mod joml {
             }
         }
         /// `Quaternionf.rotationX(angle)`.
+        #[inline]
         pub fn rotation_x(angle: f32) -> Self {
             let (x, w) = Self::half_turn(angle);
             Self {
@@ -154,6 +164,7 @@ pub mod joml {
             }
         }
         /// `Quaternionf.rotationY(angle)`.
+        #[inline]
         pub fn rotation_y(angle: f32) -> Self {
             let (y, w) = Self::half_turn(angle);
             Self {
@@ -164,6 +175,7 @@ pub mod joml {
             }
         }
         /// `Quaternionf.rotationZ(angle)`.
+        #[inline]
         pub fn rotation_z(angle: f32) -> Self {
             let (z, w) = Self::half_turn(angle);
             Self {
@@ -173,11 +185,13 @@ pub mod joml {
                 w,
             }
         }
+        #[inline]
         fn half_turn(angle: f32) -> (f32, f32) {
             let sin = sin(angle * 0.5);
             (sin, cos_from_sin(sin, angle * 0.5))
         }
         /// `Quaternionf.transform(x, y, z, dest)` (`Vector3f.rotate`).
+        #[inline]
         pub fn transform(&self, v: [f32; 3]) -> [f32; 3] {
             let [x, y, z] = v;
             let xx = self.x * self.x;
@@ -197,6 +211,35 @@ pub mod joml {
                 2.0 * (xz - yw) * k * x + (2.0 * (yz + xw) * k * y + (zz - xx - yy + ww) * k * z),
             ]
         }
+        /// Camera basis `(forwards, up, left)` = `transform([0,0,-1], [0,1,0], [-1,0,0])`
+        /// sharing one `1 / |q|^2` normalization and one set of quaternion products.
+        #[inline]
+        pub(super) fn basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+            let xx = self.x * self.x;
+            let yy = self.y * self.y;
+            let zz = self.z * self.z;
+            let ww = self.w * self.w;
+            let xy = self.x * self.y;
+            let xz = self.x * self.z;
+            let yz = self.y * self.z;
+            let xw = self.x * self.w;
+            let zw = self.z * self.w;
+            let yw = self.y * self.w;
+            let k = 1.0 / (xx + yy + zz + ww);
+            let m00 = (xx - yy - zz + ww) * k;
+            let m01 = 2.0 * (xy - zw) * k;
+            let m02 = 2.0 * (xz + yw) * k;
+            let m10 = 2.0 * (xy + zw) * k;
+            let m11 = (yy - xx - zz + ww) * k;
+            let m12 = 2.0 * (yz - xw) * k;
+            let m20 = 2.0 * (xz - yw) * k;
+            let m21 = 2.0 * (yz + xw) * k;
+            let m22 = (zz - xx - yy + ww) * k;
+            let forwards = [-m02, -m12, -m22];
+            let up = [m01, m11, m21];
+            let left = [-m00, -m10, -m20];
+            (forwards, up, left)
+        }
     }
 
     const PERSPECTIVE: u8 = 1;
@@ -213,6 +256,7 @@ pub mod joml {
         pub properties: u8,
     }
     impl Default for Mat4 {
+        #[inline]
         fn default() -> Self {
             Self::IDENTITY
         }
@@ -225,18 +269,22 @@ pub mod joml {
             ],
             properties: 30,
         };
+        #[inline(always)]
         fn get(&self, column: usize, row: usize) -> f32 {
             self.m[column * 4 + row]
         }
+        #[inline(always)]
         fn set(&mut self, column: usize, row: usize, v: f32) {
             self.m[column * 4 + row] = v;
         }
+        #[inline(always)]
         fn reset_unless_identity(&mut self) {
             if self.properties & IDENTITY == 0 {
                 self.m = Self::IDENTITY.m;
             }
         }
         /// `Matrix4f.translation(x, y, z)`.
+        #[inline]
         pub fn translation(&mut self, x: f32, y: f32, z: f32) {
             self.reset_unless_identity();
             self.set(3, 0, x);
@@ -245,6 +293,7 @@ pub mod joml {
             self.properties = 26;
         }
         /// `Matrix4f.setTranslation(x, y, z)`.
+        #[inline]
         pub fn set_translation(&mut self, x: f32, y: f32, z: f32) {
             self.set(3, 0, x);
             self.set(3, 1, y);
@@ -252,6 +301,7 @@ pub mod joml {
             self.properties &= !(PERSPECTIVE | IDENTITY);
         }
         /// `Matrix4f.translate(x, y, z)`.
+        #[inline]
         pub fn translate(&mut self, x: f32, y: f32, z: f32) {
             if self.properties & IDENTITY != 0 {
                 self.translation(x, y, z);
@@ -264,6 +314,7 @@ pub mod joml {
             }
             self.properties &= !(PERSPECTIVE | IDENTITY);
         }
+        #[inline]
         fn rotation_axis(&mut self, axis: usize, ang: f32) {
             let sin = sin(ang);
             let cos = cos_from_sin(sin, ang);
@@ -292,6 +343,7 @@ pub mod joml {
         }
         /// `Matrix4f.rotateX/rotateY/rotateZ(ang)`, with the identity and
         /// pure-translation shortcuts.
+        #[inline]
         fn rotate_axis(&mut self, axis: usize, ang: f32) {
             if self.properties & IDENTITY != 0 {
                 self.rotation_axis(axis, ang);
@@ -305,18 +357,17 @@ pub mod joml {
             }
             let sin = sin(ang);
             let cos = cos_from_sin(sin, ang);
-            let s = *self;
             match axis {
                 0 => {
                     for row in 0..4 {
-                        let (l1, l2) = (s.get(1, row), s.get(2, row));
+                        let (l1, l2) = (self.get(1, row), self.get(2, row));
                         self.set(2, row, l1 * -sin + l2 * cos);
                         self.set(1, row, l1 * cos + l2 * sin);
                     }
                 }
                 1 => {
                     for row in 0..4 {
-                        let (l0, l2) = (s.get(0, row), s.get(2, row));
+                        let (l0, l2) = (self.get(0, row), self.get(2, row));
                         self.set(0, row, l0 * cos + l2 * -sin);
                         self.set(2, row, l0 * sin + l2 * cos);
                     }
@@ -325,7 +376,7 @@ pub mod joml {
                     // rotateTowardsXY(sin, cos).
                     let (dx, dy) = (sin, cos);
                     for row in 0..4 {
-                        let (l0, l1) = (s.get(0, row), s.get(1, row));
+                        let (l0, l1) = (self.get(0, row), self.get(1, row));
                         self.set(0, row, l0 * dy + l1 * dx);
                         self.set(1, row, l0 * -dx + l1 * dy);
                     }
@@ -333,18 +384,22 @@ pub mod joml {
             }
             self.properties &= !(PERSPECTIVE | IDENTITY | TRANSLATION);
         }
+        #[inline]
         pub fn rotate_x(&mut self, ang: f32) {
             self.rotate_axis(0, ang);
         }
+        #[inline]
         pub fn rotate_y(&mut self, ang: f32) {
             self.rotate_axis(1, ang);
         }
+        #[inline]
         pub fn rotate_z(&mut self, ang: f32) {
             // rotateTowardsXY also short-cuts on identity, but rotateZ has
             // already taken that branch.
             self.rotate_axis(2, ang);
         }
         /// `Matrix4f.rotation(Quaternionfc)`.
+        #[inline]
         pub fn rotation(&mut self, q: Quat) {
             let (w2, x2, y2, z2) = (q.w * q.w, q.x * q.x, q.y * q.y, q.z * q.z);
             let zw = q.z * q.w;
@@ -372,6 +427,7 @@ pub mod joml {
             self.properties = AFFINE | ORTHONORMAL;
         }
         /// An affine matrix of no more specific kind, as JOML's property flags have it.
+        #[inline]
         pub fn affine(m: glam::Mat4) -> Self {
             Self {
                 m: m.to_cols_array(),
@@ -380,6 +436,7 @@ pub mod joml {
         }
         /// `Matrix4f.rotate(Quaternionfc)` of an affine matrix that is neither the identity nor
         /// a pure translation (`rotateAffine`).
+        #[inline]
         pub fn rotate_affine(&mut self, q: Quat) {
             debug_assert!(
                 self.properties & AFFINE != 0 && self.properties & (IDENTITY | TRANSLATION) == 0
@@ -397,34 +454,39 @@ pub mod joml {
             let dyz = yz + yz;
             let xw = q.x * q.w;
             let dxw = xw + xw;
-            let r = [
-                [w2 + x2 - z2 - y2, dxy + dzw, dxz - dyw],
-                [-dzw + dxy, y2 - z2 + w2 - x2, dyz + dxw],
-                [dyw + dxz, dyz - dxw, z2 - y2 - x2 + w2],
-            ];
-            let s = *self;
-            for (column, r) in r.iter().enumerate() {
-                for row in 0..3 {
-                    let v = s.get(0, row) * r[0] + s.get(1, row) * r[1] + s.get(2, row) * r[2];
-                    self.set(column, row, v);
-                }
-                self.set(column, 3, 0.0);
+            let r0 = [w2 + x2 - z2 - y2, dxy + dzw, dxz - dyw];
+            let r1 = [-dzw + dxy, y2 - z2 + w2 - x2, dyz + dxw];
+            let r2 = [dyw + dxz, dyz - dxw, z2 - y2 - x2 + w2];
+            for row in 0..3 {
+                let (s0, s1, s2) = (self.get(0, row), self.get(1, row), self.get(2, row));
+                self.set(0, row, s0 * r0[0] + s1 * r0[1] + s2 * r0[2]);
+                self.set(1, row, s0 * r1[0] + s1 * r1[1] + s2 * r1[2]);
+                self.set(2, row, s0 * r2[0] + s1 * r2[1] + s2 * r2[2]);
             }
+            self.set(0, 3, 0.0);
+            self.set(1, 3, 0.0);
+            self.set(2, 3, 0.0);
             self.properties &= !(PERSPECTIVE | IDENTITY | TRANSLATION);
         }
         /// `Vector4f.mul(Matrix4fc)` of an affine matrix (`mulAffine`, JOML's `Math.fma`
         /// unfused): the matrix times `v`, `w` kept.
+        #[inline]
         pub fn transform_affine(&self, v: [f32; 4]) -> [f32; 3] {
             debug_assert!(self.properties & AFFINE != 0);
             let [x, y, z, w] = v;
-            std::array::from_fn(|row| {
-                self.get(0, row) * x
-                    + (self.get(1, row) * y + (self.get(2, row) * z + self.get(3, row) * w))
-            })
+            [
+                self.get(0, 0) * x
+                    + (self.get(1, 0) * y + (self.get(2, 0) * z + self.get(3, 0) * w)),
+                self.get(0, 1) * x
+                    + (self.get(1, 1) * y + (self.get(2, 1) * z + self.get(3, 1) * w)),
+                self.get(0, 2) * x
+                    + (self.get(1, 2) * y + (self.get(2, 2) * z + self.get(3, 2) * w)),
+            ]
         }
         /// `Matrix4f.invert()` of a rotation and translation (`invertOrthonormal`; with the
         /// identity and pure-translation shortcuts). `None` for any other matrix, which JOML
         /// inverts by other code paths.
+        #[inline]
         pub fn invert_orthonormal(&self) -> Option<Self> {
             if self.properties & IDENTITY != 0 {
                 return Some(Self::IDENTITY);
@@ -463,6 +525,7 @@ pub mod joml {
             out.properties = AFFINE | ORTHONORMAL;
             Some(out)
         }
+        #[inline(always)]
         pub fn to_glam(self) -> glam::Mat4 {
             glam::Mat4::from_cols_array(&self.m)
         }
@@ -697,13 +760,12 @@ impl Camera {
         self.fov_modifier = clamp(self.fov_modifier, 0.1, 1.5);
     }
     /// `Camera.setRotation`.
+    #[inline]
     pub fn set_rotation(&mut self, y_rot: f32, x_rot: f32) {
         self.x_rot = x_rot;
         self.y_rot = y_rot;
         self.rotation = Quat::rotation_yxz(PI - y_rot * DEG_TO_RAD, -x_rot * DEG_TO_RAD, 0.0);
-        self.forwards = self.rotation.transform([0.0, 0.0, -1.0]);
-        self.up = self.rotation.transform([0.0, 1.0, 0.0]);
-        self.left = self.rotation.transform([-1.0, 0.0, 0.0]);
+        (self.forwards, self.up, self.left) = self.rotation.basis();
     }
     /// `Camera.getNearPlane(fov)` for a `width` x `height` window, at the
     /// projection's `zNear` of 0.05.
@@ -719,6 +781,7 @@ impl Camera {
         }
     }
     /// `Camera.move(forwards, up, right)`.
+    #[inline]
     pub fn move_by(&mut self, forwards: f32, up: f32, right: f32) {
         let offset = self.rotation.transform([right, up, -forwards]);
         self.position = [
@@ -803,22 +866,36 @@ impl Camera {
         mut distance: f32,
         clip: &mut impl FnMut([f64; 3], [f64; 3]) -> Option<[f64; 3]>,
     ) -> f32 {
+        const OFF_NEG: f64 = (-0.1_f32) as f64;
+        const OFF_POS: f64 = 0.1_f32 as f64;
         let at = self.position;
+        let fwd = [
+            f64::from(self.forwards[0]),
+            f64::from(self.forwards[1]),
+            f64::from(self.forwards[2]),
+        ];
+        let mut dist_sq_limit = distance * distance;
+        let mut back = f64::from(-distance);
         for i in 0..8 {
-            let offset = [
-                ((i & 1) * 2 - 1) as f32,
-                ((i >> 1 & 1) * 2 - 1) as f32,
-                ((i >> 2 & 1) * 2 - 1) as f32,
+            let from = [
+                at[0] + if (i & 1) == 0 { OFF_NEG } else { OFF_POS },
+                at[1] + if (i & 2) == 0 { OFF_NEG } else { OFF_POS },
+                at[2] + if (i & 4) == 0 { OFF_NEG } else { OFF_POS },
             ];
-            let from: [f64; 3] = std::array::from_fn(|a| at[a] + f64::from(offset[a] * 0.1));
-            let back = f64::from(-distance);
-            let to: [f64; 3] =
-                std::array::from_fn(|a| from[a] + f64::from(self.forwards[a]) * back);
+            let to = [
+                from[0] + fwd[0] * back,
+                from[1] + fwd[1] * back,
+                from[2] + fwd[2] * back,
+            ];
             if let Some(hit) = clip(from, to) {
-                let d = [hit[0] - at[0], hit[1] - at[1], hit[2] - at[2]];
-                let dist_sq = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as f32;
-                if dist_sq < distance * distance {
+                let dx = hit[0] - at[0];
+                let dy = hit[1] - at[1];
+                let dz = hit[2] - at[2];
+                let dist_sq = (dx * dx + dy * dy + dz * dz) as f32;
+                if dist_sq < dist_sq_limit {
                     distance = dist_sq.sqrt();
+                    dist_sq_limit = distance * distance;
+                    back = f64::from(-distance);
                 }
             }
         }
@@ -1046,6 +1123,7 @@ pub struct HurtBob {
     pub death_time: Option<f32>,
 }
 /// `PoseStack.rotateDegrees` on the pose with an `Axis`.
+#[inline]
 fn rotate_degrees(m: &mut Mat4, axis: usize, degrees: f32) {
     let ang = degrees * DEG_TO_RAD;
     match axis {
@@ -1055,6 +1133,7 @@ fn rotate_degrees(m: &mut Mat4, axis: usize, degrees: f32) {
     }
 }
 /// `GameRenderer.bobHurt`.
+#[inline]
 pub fn bob_hurt(state: &BobState, damage_tilt_strength: f64, pose: &mut Mat4) {
     let Some(living) = state.living else { return };
     let mut hurt = living.hurt_time;
@@ -1074,16 +1153,19 @@ pub fn bob_hurt(state: &BobState, damage_tilt_strength: f64, pose: &mut Mat4) {
     rotate_degrees(pose, 1, rr);
 }
 /// `GameRenderer.bobView`.
+#[inline]
 pub fn bob_view(state: &BobState, pose: &mut Mat4) {
     let Some((walk, bob)) = state.player else {
         return;
     };
+    let walk_pi = f64::from(walk * PI);
+    let sin_walk = trig::sin(walk_pi);
     pose.translate(
-        trig::sin(f64::from(walk * PI)) * bob * 0.5,
-        -(trig::cos(f64::from(walk * PI)) * bob).abs(),
+        sin_walk * bob * 0.5,
+        -(trig::cos(walk_pi) * bob).abs(),
         0.0,
     );
-    rotate_degrees(pose, 2, trig::sin(f64::from(walk * PI)) * bob * 3.0);
+    rotate_degrees(pose, 2, sin_walk * bob * 3.0);
     rotate_degrees(
         pose,
         0,
@@ -1092,6 +1174,7 @@ pub fn bob_view(state: &BobState, pose: &mut Mat4) {
 }
 /// The bob matrix `GameRenderer.renderLevel` multiplies into the projection
 /// (and `renderItemInHand` into the hand's pose).
+#[inline]
 pub fn bob_matrix(state: &BobState, damage_tilt_strength: f64, bob_view_option: bool) -> Mat4 {
     let mut pose = Mat4::IDENTITY;
     bob_hurt(state, damage_tilt_strength, &mut pose);
@@ -1105,6 +1188,7 @@ pub fn bob_matrix(state: &BobState, damage_tilt_strength: f64, bob_view_option: 
 /// projection after the bob: a skew about a tilted axis, from a portal's or
 /// Nausea's intensity (already scaled by Distortion Effects) and the angle in
 /// degrees. The first-person hand keeps its own projection without it.
+#[inline]
 pub fn spinning_effect_matrix(intensity: f32, angle_degrees: f32) -> glam::Mat4 {
     if intensity <= 0.0 {
         return glam::Mat4::IDENTITY;

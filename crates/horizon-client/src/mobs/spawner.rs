@@ -152,6 +152,7 @@ pub fn equipment_table(tag: &Tag) -> Option<(String, [Option<f32>; 8])> {
     Some((table.to_string_lossy(), chances))
 }
 /// A whole number from any numeric tag (`NumericTag.intValue`: floats floor).
+#[inline]
 pub(crate) fn number(tag: Option<&Tag>) -> Option<i64> {
     Some(match tag? {
         Tag::Byte(v) => i64::from(*v),
@@ -482,18 +483,38 @@ impl SpawnerExt for Spawner {
         let Some(data) = self.next_data().cloned() else {
             return;
         };
+        if self.spawn_count <= 0 {
+            return;
+        }
+        // EntityType.by: an unknown type delays.
+        let Some(id) = data.id().filter(|id| l.entity_exists(id)) else {
+            self.delay(random, events);
+            return;
+        };
+        let fixed_pos = read_pos(data.entity.get(&JavaString::from("Pos")));
+        let range = f64::from(self.spawn_range);
+        let (species, width, height, category) = match l.mob_type(&id) {
+            Some((s, w, h, c)) => (Some(s), w, h, c),
+            // Entity types Horizon cannot create: a unit box, misc.
+            None => (None, 1.0, 1.0, Category::Misc),
+        };
+        let around = Aabb::new(
+            Vec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])),
+            Vec3::new(
+                f64::from(pos[0] + 1),
+                f64::from(pos[1] + 1),
+                f64::from(pos[2] + 1),
+            ),
+        )
+        .inflate(Vec3::new(range, range, range));
+        let scale = cube_scale(&id, &data.entity);
+        let finalize = data.entity.len() == 1;
         // Boxes of what this tick added, for the obstruction test.
         let mut added: Vec<Aabb> = Vec::new();
         for _ in 0..self.spawn_count {
-            // EntityType.by: an unknown type delays.
-            let Some(id) = data.id().filter(|id| l.entity_exists(id)) else {
-                self.delay(random, events);
-                return;
-            };
-            let at = match read_pos(data.entity.get(&JavaString::from("Pos"))) {
+            let at = match fixed_pos {
                 Some(p) => p,
                 None => {
-                    let range = f64::from(self.spawn_range);
                     let x = f64::from(pos[0])
                         + (random.next_double() - random.next_double()) * range
                         + 0.5;
@@ -503,12 +524,6 @@ impl SpawnerExt for Spawner {
                         + 0.5;
                     [x, y, z]
                 }
-            };
-            let kind = l.mob_type(&id);
-            let (species, width, height, category) = match kind {
-                Some((s, w, h, c)) => (Some(s), w, h, c),
-                // Entity types Horizon cannot create: a unit box, misc.
-                None => (None, 1.0, 1.0, Category::Misc),
             };
             let spawn_box = match species {
                 Some(s) => spawn_selection::spawn_aabb(s, at[0], at[1], at[2], width, height),
@@ -547,19 +562,6 @@ impl SpawnerExt for Spawner {
                 self.delay(random, events);
                 return;
             };
-            let around = Aabb::new(
-                Vec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])),
-                Vec3::new(
-                    f64::from(pos[0] + 1),
-                    f64::from(pos[1] + 1),
-                    f64::from(pos[2] + 1),
-                ),
-            )
-            .inflate(Vec3::new(
-                f64::from(self.spawn_range),
-                f64::from(self.spawn_range),
-                f64::from(self.spawn_range),
-            ));
             if l.count_entities(&id, around) as i64 >= i64::from(self.max_nearby_entities) {
                 self.delay(random, events);
                 return;
@@ -573,7 +575,6 @@ impl SpawnerExt for Spawner {
                 placed[1].floor() as i32,
                 placed[2].floor() as i32,
             ];
-            let scale = cube_scale(&id, &data.entity);
             let bounds = spawn_selection::spawn_box(
                 placed[0],
                 placed[1],
@@ -601,7 +602,7 @@ impl SpawnerExt for Spawner {
                 id: &id,
                 position: placed,
                 yaw,
-                finalize: data.unconfigured(),
+                finalize,
                 equipment: data.equipment.as_ref(),
                 trial: false,
             };
@@ -666,6 +667,7 @@ impl SpawnerExt for Spawner {
 
 /// `TrialSpawnerRenderer.extractSpawnerData`: the spin in degrees and the
 /// scale of a display mob of the given size, between the last two spins.
+#[inline]
 pub fn display_pose(o_spin: f64, spin: f64, alpha: f32, width: f32, height: f32) -> (f32, f32) {
     let spin = (o_spin + f64::from(alpha) * (spin - o_spin)) as f32 * 10.0;
     let longest = width.max(height);
@@ -702,6 +704,7 @@ pub fn weighted_index(
 }
 
 /// `Entity.setPos` of a fresh mob: a shulker sits at the centre of its block.
+#[inline]
 pub fn entity_position(s: Species, at: [f64; 3]) -> [f64; 3] {
     if s == Species::Shulker {
         [

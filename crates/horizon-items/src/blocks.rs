@@ -2,12 +2,13 @@
 //! (`gameplay-facts.json`), indexed by registry state ID.
 mod decode;
 use crate::Result;
+use horizon_core::fast_hash::FxHashMap;
 use horizon_world::{
     level::{Behaviours, GameplayStateSource},
     registry::{BlockRegistry, BlockStateId},
 };
 use serde_json::Value;
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::{Arc, LazyLock}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderShape {
@@ -109,6 +110,7 @@ pub struct SignForm {
 }
 impl SignForm {
     /// The block entity type its `newBlockEntity` makes.
+    #[inline]
     pub fn block_entity_type(self) -> &'static str {
         if self.hanging {
             "minecraft:hanging_sign"
@@ -118,11 +120,13 @@ impl SignForm {
     }
 }
 impl StateFacts {
+    #[inline]
     pub fn has_class(&self, name: &str) -> bool {
         self.classes.iter().any(|c| &**c == name)
     }
     /// A `SignBlock`'s form, by class: a mod's sign has its template's,
     /// whatever its name.
+    #[inline]
     pub fn sign_form(&self) -> Option<SignForm> {
         self.has_class("SignBlock").then(|| SignForm {
             hanging: self.has_class("CeilingHangingSignBlock")
@@ -147,8 +151,8 @@ pub struct GameplayProjection {
 }
 
 impl GameplayProjection {
-    fn from_entry(entry: &decode::Entry<'_>, strings: &mut HashMap<String, Arc<str>>) -> Self {
-        fn intern(strings: &mut HashMap<String, Arc<str>>, value: &str) -> Arc<str> {
+    fn from_entry(entry: &decode::Entry<'_>, strings: &mut FxHashMap<String, Arc<str>>) -> Self {
+        fn intern(strings: &mut FxHashMap<String, Arc<str>>, value: &str) -> Arc<str> {
             if let Some(existing) = strings.get(value) {
                 return Arc::clone(existing);
             }
@@ -187,24 +191,23 @@ impl GameplayProjection {
 }
 
 impl GameplayStateSource for GameplayProjection {
+    #[inline]
     fn flag(&self, name: &str) -> bool {
-        const FLAGS: [&str; 11] = [
-            "replaceable",
-            "random_ticks",
-            "solid_render",
-            "liquid",
-            "block_entity",
-            "ignited_by_lava",
-            "can_occlude",
-            "full_collision",
-            "skylight_down",
-            "requires_tool",
-            "shape_occlusion",
-        ];
-        FLAGS
-            .iter()
-            .position(|field| *field == name)
-            .is_some_and(|index| self.flags & (1 << index) != 0)
+        let index = match name {
+            "replaceable" => 0,
+            "random_ticks" => 1,
+            "solid_render" => 2,
+            "liquid" => 3,
+            "block_entity" => 4,
+            "ignited_by_lava" => 5,
+            "can_occlude" => 6,
+            "full_collision" => 7,
+            "skylight_down" => 8,
+            "requires_tool" => 9,
+            "shape_occlusion" => 10,
+            _ => return false,
+        };
+        self.flags & (1 << index) != 0
     }
     fn unsigned(&self, name: &str) -> u64 {
         match name {
@@ -270,7 +273,7 @@ impl BlockFacts {
         parallel: bool,
     ) -> Result<(Self, Vec<GameplayProjection>)> {
         Self::load_with_callback(root, registry, behaviours, parallel, |entries| {
-            let mut strings = HashMap::new();
+            let mut strings = FxHashMap::default();
             Ok(entries
                 .iter()
                 .map(|entry| GameplayProjection::from_entry(entry, &mut strings))
@@ -347,8 +350,8 @@ impl BlockFacts {
             .as_array()
             .filter(|s| s.len() == registry.len())
             .ok_or("block behaviour facts do not match the block registry")?;
-        let mut class_names: HashMap<String, Arc<str>> = HashMap::new();
-        let classes: HashMap<&str, Arc<[Arc<str>]>> = behaviours["blocks"]
+        let mut class_names: FxHashMap<&str, Arc<str>> = FxHashMap::default();
+        let classes: FxHashMap<&str, Arc<[Arc<str>]>> = behaviours["blocks"]
             .as_array()
             .ok_or("missing block behaviour classes")?
             .iter()
@@ -357,12 +360,7 @@ impl BlockFacts {
                     .as_array()?
                     .iter()
                     .filter_map(Value::as_str)
-                    .map(|c| {
-                        class_names
-                            .entry(c.to_owned())
-                            .or_insert_with(|| Arc::from(c))
-                            .clone()
-                    });
+                    .map(|c| class_names.entry(c).or_insert_with(|| Arc::from(c)).clone());
                 Some((b["name"].as_str()?, chain.collect()))
             })
             .collect();
@@ -382,7 +380,7 @@ impl BlockFacts {
                 ))
             })
             .collect();
-        let mut names: HashMap<String, Arc<str>> = HashMap::new();
+        let mut names: FxHashMap<String, Arc<str>> = FxHashMap::default();
         let mut intern = |s: &str| -> Arc<str> {
             if let Some(name) = names.get(s) {
                 return name.clone();
@@ -401,6 +399,7 @@ impl BlockFacts {
             let state = registry.state(id).ok_or("missing registry state")?;
             let sound = &entry.sound;
             let prop = |k: &str| state.properties.get(k).map(String::as_str);
+            let waterlogged = prop("waterlogged") == Some("true");
             let (fluid, fluid_level, fluid_falling) = match state.name.as_str() {
                 "minecraft:water" | "minecraft:lava" => {
                     let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -423,7 +422,7 @@ impl BlockFacts {
                 | "minecraft:kelp_plant"
                 | "minecraft:seagrass"
                 | "minecraft:tall_seagrass" => (Fluid::Water, 8, false),
-                _ if prop("waterlogged") == Some("true") => (Fluid::Water, 8, false),
+                _ if waterlogged => (Fluid::Water, 8, false),
                 _ => (Fluid::None, 0, false),
             };
             let air = matches!(
@@ -442,10 +441,20 @@ impl BlockFacts {
             let outline_edges = shapes.intern(entry.outline_edges, edges)?;
             // The export holds MapColor.col; ids are positions in MAP_COLORS.
             let col = entry.map_color.unwrap_or(0) as u32;
+            static MAP_COLOR_INDEX: LazyLock<FxHashMap<u32, u8>> = LazyLock::new(|| {
+                let mut map = FxHashMap::with_capacity_and_hasher(
+                    MAP_COLORS.len(),
+                    Default::default(),
+                );
+                for (i, &c) in MAP_COLORS.iter().enumerate() {
+                    map.entry(c).or_insert(i as u8);
+                }
+                map
+            });
             let map_color = if col == 0 {
                 0
             } else {
-                MAP_COLORS.iter().position(|c| *c == col).unwrap_or(0) as u8
+                MAP_COLOR_INDEX.get(&col).copied().unwrap_or(0)
             };
             states.push(StateFacts {
                 map_color,
@@ -484,7 +493,7 @@ impl BlockFacts {
                 fluid,
                 fluid_level,
                 fluid_falling,
-                waterlogged: prop("waterlogged") == Some("true"),
+                waterlogged,
                 random_offset: entry.offset,
                 outline_offset: entry.outline_offset.unwrap_or(entry.offset),
                 legacy_solid: behaviour_states[index][1].as_u64().unwrap_or(0) & 1 != 0,
@@ -516,9 +525,11 @@ impl BlockFacts {
             .unwrap_or_else(|| &self.states[self.air.0 as usize])
     }
     /// `SignBlock.getWoodType`'s name for a sign block.
+    #[inline]
     pub fn wood_type(&self, block: &str) -> Option<&str> {
         self.woods.get(block).map(|wood| &**wood)
     }
+    #[inline]
     pub fn is_air(&self, id: BlockStateId) -> bool {
         matches!(
             &*self.get(id).name,

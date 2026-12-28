@@ -22,6 +22,7 @@ pub enum Holder {
     Knot([i32; 3]),
 }
 impl Holder {
+    #[inline]
     pub fn who(self) -> Option<Who> {
         match self {
             Holder::Player => Some(Who::Player),
@@ -64,6 +65,7 @@ pub struct HolderState {
     pub velocity: Vec3,
 }
 /// `LeashFenceKnotEntity`: 0.375 wide, 0.5 tall, centred a block's 0.375 up.
+#[inline]
 pub fn knot_state(pos: [i32; 3]) -> HolderState {
     let position = Vec3::new(
         f64::from(pos[0]) + 0.5,
@@ -123,8 +125,9 @@ pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
     }
 }
 /// `Entity.yRot(angle)` on a vector (rotation about the Y axis).
+#[inline]
 fn rot_y(v: [f64; 3], angle: f64) -> [f64; 3] {
-    let (s, c) = (angle.sin(), angle.cos());
+    let (s, c) = angle.sin_cos();
     [v[0] * c + v[2] * s, v[1], v[2] * c - v[0] * s]
 }
 /// `Leashable.computeDampenedSpringInteraction` for the single attachment
@@ -139,38 +142,27 @@ pub fn spring(
 ) -> Option<([f64; 3], f64)> {
     let (w, h) = size;
     let lever = rot_y([0.0, 0.5 * h, 0.5 * w], -f64::from(yaw.to_radians()));
-    let object = [
-        position.x + lever[0],
-        position.y + lever[1],
-        position.z + lever[2],
-    ];
-    let arm = rot_y(
-        [0.0, 0.5 * holder.height, 0.0],
-        -f64::from(holder.yaw.to_radians()),
-    );
-    let pivot = [
-        holder.position.x + arm[0],
-        holder.position.y + arm[1],
-        holder.position.z + arm[2],
-    ];
     let d = [
-        pivot[0] - object[0],
-        pivot[1] - object[1],
-        pivot[2] - object[2],
+        holder.position.x - (position.x + lever[0]),
+        (holder.position.y + 0.5 * holder.height) - (position.y + lever[1]),
+        holder.position.z - (position.z + lever[2]),
     ];
-    let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    if distance < ELASTIC {
+    let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    // ELASTIC is exactly 6.0: the squared test needs no sqrt while slack.
+    if dist_sq < ELASTIC * ELASTIC {
         return None;
     }
+    let distance = dist_sq.sqrt();
     let scale = (distance - ELASTIC) / distance;
     let mut force = [d[0] * scale, d[1] * scale, d[2] * scale];
     let torque = lever[2] * force[0] - lever[0] * force[2];
     let same_direction =
         own_motion.x * force[0] + own_motion.y * force[1] + own_motion.z * force[2] >= 0.0;
     if same_direction {
-        for f in &mut force {
-            *f *= f64::from(0.3_f32);
-        }
+        let damp = f64::from(0.3_f32);
+        force[0] *= damp;
+        force[1] *= damp;
+        force[2] *= damp;
     }
     Some((force, torque))
 }
@@ -179,6 +171,7 @@ pub fn spring(
 /// and the torque, or `None` while every spring is slack. With `quad` (a
 /// holder that `supportQuadLeashAsHolder` and a leashee that supports one)
 /// the four corners pull, a quarter each.
+#[inline]
 pub fn elastic_pull(
     position: Vec3,
     yaw: f32,
@@ -198,98 +191,98 @@ fn elastic_pull_with_distance(
     quad: bool,
     elastic_distance: f64,
 ) -> Option<([f64; 3], f64)> {
-    // SHARED_QUAD_ATTACHMENT_POINTS, ENTITY_ATTACHMENT_POINT, LEASHER_ATTACHMENT_POINT.
+    let (w, h) = size;
+    let own_yaw = f64::from(yaw.to_radians());
+    let damp = f64::from(0.3_f32);
+    if !quad {
+        // The single attachment: one rotation each end, no loop.
+        let lever = rot_y([0.0, 0.5 * h, 0.5 * w], -own_yaw);
+        let d = [
+            holder.position.x - (position.x + lever[0]),
+            (holder.position.y + 0.5 * holder.height) - (position.y + lever[1]),
+            holder.position.z - (position.z + lever[2]),
+        ];
+        let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if distance < elastic_distance {
+            return None;
+        }
+        // Vec3.normalize, then scale(distance - slack).
+        let unit = if distance < 1.0e-5 {
+            [0.0; 3]
+        } else {
+            [d[0] / distance, d[1] / distance, d[2] / distance]
+        };
+        let pull = distance - elastic_distance;
+        let mut f = [unit[0] * pull, unit[1] * pull, unit[2] * pull];
+        let t = lever[2] * f[0] - lever[0] * f[2];
+        if motion.x * f[0] + motion.y * f[1] + motion.z * f[2] >= 0.0 {
+            f[0] *= damp;
+            f[1] *= damp;
+            f[2] *= damp;
+        }
+        return Some((f, t));
+    }
+    // SHARED_QUAD_ATTACHMENT_POINTS.
     const SHARED_QUAD: [[f64; 3]; 4] = [
         [-0.5, 0.5, 0.5],
         [-0.5, 0.5, -0.5],
         [0.5, 0.5, -0.5],
         [0.5, 0.5, 0.5],
     ];
-    const OWN: [[f64; 3]; 1] = [[0.0, 0.5, 0.5]];
-    const THEIRS: [[f64; 3]; 1] = [[0.0, 0.5, 0.0]];
-    let (own, theirs): (&[[f64; 3]], &[[f64; 3]]) = if quad {
-        (&SHARED_QUAD, &SHARED_QUAD)
-    } else {
-        (&OWN, &THEIRS)
-    };
     // Vec3.yRot takes a float angle and widens Mth's float lookup results.
-    // Bound the repair to quad attachment physics; retain the single spring.
-    let rotate = |v: [f64; 3], angle: f64| {
-        if quad {
-            let v = Vec3::new(v[0], v[1], v[2]).rotate_y(angle as f32);
-            [v.x, v.y, v.z]
-        } else {
-            rot_y(v, angle)
-        }
-    };
-    let (w, h) = size;
-    let own_yaw = f64::from(yaw.to_radians());
-    let holder_yaw = f64::from(holder.yaw.to_radians());
+    let own_angle = (-own_yaw) as f32;
+    let holder_angle = (-f64::from(holder.yaw.to_radians())) as f32;
     let mut force = [0.0; 3];
     let mut torque = 0.0;
     let mut any = false;
-    for (mine, other) in own.iter().zip(theirs) {
-        let lever = rotate([mine[0] * w, mine[1] * h, mine[2] * w], -own_yaw);
-        let object = [
-            position.x + lever[0],
-            position.y + lever[1],
-            position.z + lever[2],
-        ];
-        let arm = rotate(
-            [
-                other[0] * holder.width,
-                other[1] * holder.height,
-                other[2] * holder.width,
-            ],
-            -holder_yaw,
-        );
-        let pivot = [
-            holder.position.x + arm[0],
-            holder.position.y + arm[1],
-            holder.position.z + arm[2],
-        ];
+    for pt in SHARED_QUAD {
+        let lever = Vec3::new(pt[0] * w, pt[1] * h, pt[2] * w).rotate_y(own_angle);
+        let arm = Vec3::new(
+            pt[0] * holder.width,
+            pt[1] * holder.height,
+            pt[2] * holder.width,
+        )
+        .rotate_y(holder_angle);
         let d = [
-            pivot[0] - object[0],
-            pivot[1] - object[1],
-            pivot[2] - object[2],
+            (holder.position.x + arm.x) - (position.x + lever.x),
+            (holder.position.y + arm.y) - (position.y + lever.y),
+            (holder.position.z + arm.z) - (position.z + lever.z),
         ];
         let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         if distance < elastic_distance {
             continue;
         }
         // Vec3.normalize, then scale(distance - slack).
-        let length = distance;
-        let unit = if length < 1.0e-5 {
+        let unit = if distance < 1.0e-5 {
             [0.0; 3]
         } else {
-            [d[0] / length, d[1] / length, d[2] / length]
+            [d[0] / distance, d[1] / distance, d[2] / distance]
         };
         let pull = distance - elastic_distance;
         let mut f = [unit[0] * pull, unit[1] * pull, unit[2] * pull];
-        let t = lever[2] * f[0] - lever[0] * f[2];
+        let t = lever.z * f[0] - lever.x * f[2];
         if motion.x * f[0] + motion.y * f[1] + motion.z * f[2] >= 0.0 {
-            for v in &mut f {
-                *v *= f64::from(0.3_f32);
-            }
+            f[0] *= damp;
+            f[1] *= damp;
+            f[2] *= damp;
         }
-        for k in 0..3 {
-            force[k] += f[k];
-        }
+        force[0] += f[0];
+        force[1] += f[1];
+        force[2] += f[2];
         torque += t;
         any = true;
     }
     if !any {
         return None;
     }
-    if quad {
-        for v in &mut force {
-            *v *= 0.25;
-        }
-        torque *= 0.25;
-    }
+    force[0] *= 0.25;
+    force[1] *= 0.25;
+    force[2] *= 0.25;
+    torque *= 0.25;
     Some((force, torque))
 }
 /// `Entity.checkFallDistanceAccumulation`.
+#[inline]
 fn check_fall_distance(m: &mut Mob) {
     if m.velocity.y > -0.5 && m.fall_distance > 1.0 {
         m.fall_distance = 1.0;
@@ -326,7 +319,9 @@ pub fn can_be_leashed(m: &Mob) -> bool {
 /// `Leashable.tickLeash` at the end of `Entity.baseTick`.
 pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let Some(holder) = m.extra.leash else {
-        m.extra.leash_spin = 0.0;
+        if m.extra.leash_spin != 0.0 {
+            m.extra.leash_spin = 0.0;
+        }
         return;
     };
     // Leashable.tickLeash: a dying entity cannot interact with the level.
@@ -338,40 +333,80 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         });
         return;
     }
-    // Leashable.tickLeash: a holder that cannot interact with the level (dead
-    // or spectating, `Entity.canInteractWithLevel`) drops the lead.
-    if holder == Holder::Player
-        && let Some(p) = w.player.as_ref()
-        && m.extra.leash_player.is_none_or(|u| p.uuid == u)
-        && (p.spectator || !p.alive)
-    {
-        events.push(MobEvent::LeashBreak {
-            mob: m.id,
-            drop: true,
-            sound: false,
-        });
-        return;
-    }
-    let state = holder_state(w, holder).filter(|_| {
-        holder != Holder::Player
-            || m.extra
-                .leash_player
-                .is_none_or(|u| w.player.as_ref().is_some_and(|p| p.uuid == u))
-    });
-    let Some(state) = state else {
-        // The holder is gone: the lead drops.
-        if !matches!(holder, Holder::Player) {
-            events.push(MobEvent::LeashBreak {
-                mob: m.id,
-                drop: true,
-                sound: false,
-            });
+    let (state, holder_quad) = match holder {
+        Holder::Player => {
+            let Some(p) = w.player.as_ref() else {
+                return;
+            };
+            if m.extra.leash_player.is_some_and(|u| p.uuid != u) {
+                return;
+            }
+            // Leashable.tickLeash: a holder that cannot interact with the level
+            // (dead or spectating, `Entity.canInteractWithLevel`) drops the lead.
+            if p.spectator || !p.alive {
+                events.push(MobEvent::LeashBreak {
+                    mob: m.id,
+                    drop: true,
+                    sound: false,
+                });
+                return;
+            }
+            let size = p.bounds.max_position().subtract(p.bounds.min_position());
+            (
+                HolderState {
+                    position: p.position,
+                    center: Vec3::new(p.position.x, p.position.y + size.y / 2.0, p.position.z),
+                    width: size.x,
+                    height: size.y,
+                    yaw: p.yaw,
+                    velocity: p.velocity,
+                },
+                false,
+            )
         }
-        return;
+        Holder::Mob(id) => {
+            let Some(s) = w.seen(id).filter(|s| s.alive) else {
+                events.push(MobEvent::LeashBreak {
+                    mob: m.id,
+                    drop: true,
+                    sound: false,
+                });
+                return;
+            };
+            let lo = s.bounds.min_position();
+            let hi = s.bounds.max_position();
+            (
+                HolderState {
+                    position: s.position,
+                    center: Vec3::new(
+                        (lo.x + hi.x) / 2.0,
+                        (lo.y + hi.y) / 2.0,
+                        (lo.z + hi.z) / 2.0,
+                    ),
+                    width: hi.x - lo.x,
+                    height: hi.y - lo.y,
+                    yaw: s.yaw,
+                    velocity: s.velocity,
+                },
+                matches!(s.species, Species::Ghast | Species::HappyGhast),
+            )
+        }
+        Holder::Boat(_) | Holder::Knot(_) => {
+            let Some(state) = holder_state(w, holder) else {
+                events.push(MobEvent::LeashBreak {
+                    mob: m.id,
+                    drop: true,
+                    sound: false,
+                });
+                return;
+            };
+            (state, false)
+        }
     };
+    let species = m.species();
     // PathfinderMob.whenLeashedTo: home is the holder's block, within the
     // elastic distance less one.
-    let (elastic, snap) = if m.species() == Species::HappyGhast {
+    let (elastic, snap) = if species == Species::HappyGhast {
         (10.0, 16.0)
     } else {
         (ELASTIC, SNAP)
@@ -384,9 +419,10 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         ],
         elastic as i32 - 1,
     ));
+    let self_quad = supports_quad_leash(species);
     // Leashable.whenLeashedTo: `leashHolder.notifyLeashHolder(this)`.
     if let Holder::Mob(id) = holder
-        && supports_quad_leash(m.species())
+        && self_quad
     {
         events.push(MobEvent::NotifyLeashHolder { holder: id });
     }
@@ -397,10 +433,10 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         (lo.y + hi.y) / 2.0,
         (lo.z + hi.z) / 2.0,
     );
-    let distance = ((state.center.x - center.x).powi(2)
-        + (state.center.y - center.y).powi(2)
-        + (state.center.z - center.z).powi(2))
-    .sqrt();
+    let dx = state.center.x - center.x;
+    let dy = state.center.y - center.y;
+    let dz = state.center.z - center.z;
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
     if distance > snap {
         events.push(MobEvent::LeashBreak {
             mob: m.id,
@@ -409,18 +445,17 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         });
         return;
     }
-    let stretched = distance > elastic - state.width - f64::from(m.width());
+    let m_width = f64::from(m.width());
+    let stretched = distance > elastic - state.width - m_width;
     // Leashable.checkElasticInteractions: both ends must support the shared
     // quad attachment points. The live holder was resolved and checked above;
     // these physics points are independent of the rendered rope offsets.
-    let quad = supports_quad_leash(m.species())
-        && matches!(holder, Holder::Mob(id) if w.seen(id).is_some_and(|s|
-            matches!(s.species, Species::Ghast | Species::HappyGhast)));
+    let quad = self_quad && holder_quad;
     let pulled = stretched
         && elastic_pull_with_distance(
             m.position,
             m.yaw,
-            (f64::from(m.width()), f64::from(m.height())),
+            (m_width, f64::from(m.height())),
             &state,
             m.velocity,
             quad,
@@ -442,7 +477,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             super::equine::on_elastic_leash_pull(m, w, events);
             // HappyGhast.onElasticLeashPull: let the rope move it without
             // competing with the current flight target.
-            if m.species() == Species::HappyGhast {
+            if species == Species::HappyGhast {
                 m.ai.mov.operation = super::control::Operation::Wait;
             }
             true
@@ -450,32 +485,31 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if !pulled {
         close_range(m, w, &state);
     }
-    // tickLeash widens the float yaw before subtracting double momentum.
-    if quad {
-        m.yaw = (f64::from(m.yaw) - m.extra.leash_spin) as f32;
-    } else {
-        m.yaw -= m.extra.leash_spin as f32;
-    }
-    let friction = if m.on_ground {
-        0.6 * 0.91
-    } else if m.is_in_liquid() {
-        0.8
-    } else {
-        0.91
-    };
-    if quad {
-        // angularFriction returns a float, including the ground product.
-        let friction = if m.on_ground {
-            let [x, y, z] = m.on_pos(0.500_001);
-            w.facts.get(w.world.block(x, y, z)).friction * 0.91_f32
-        } else if m.is_in_liquid() {
-            0.8_f32
+    if m.extra.leash_spin != 0.0 {
+        // tickLeash widens the float yaw before subtracting double momentum.
+        if quad {
+            m.yaw = (f64::from(m.yaw) - m.extra.leash_spin) as f32;
+            // angularFriction returns a float, including the ground product.
+            let friction = if m.on_ground {
+                let [x, y, z] = m.on_pos(0.500_001);
+                w.facts.get(w.world.block(x, y, z)).friction * 0.91_f32
+            } else if m.is_in_liquid() {
+                0.8_f32
+            } else {
+                0.91_f32
+            };
+            m.extra.leash_spin *= f64::from(friction);
         } else {
-            0.91_f32
-        };
-        m.extra.leash_spin *= f64::from(friction);
-    } else {
-        m.extra.leash_spin *= friction;
+            m.yaw -= m.extra.leash_spin as f32;
+            let friction = if m.on_ground {
+                0.6 * 0.91
+            } else if m.is_in_liquid() {
+                0.8
+            } else {
+                0.91
+            };
+            m.extra.leash_spin *= friction;
+        }
     }
 }
 /// The lead comes off (`Mob.onLeashRemoved`): no more home.
@@ -498,22 +532,22 @@ fn close_range(m: &mut Mob, w: &MobWorld, holder: &HolderState) {
         holder.position.y - m.position.y,
         holder.position.z - m.position.z,
     );
-    let dist = d.length();
     let len = d.length();
-    let scale = if len > 0.0 {
-        (dist - 2.0).max(0.0) / len
+    let target = if len > 2.0 {
+        let scale = (len - 2.0) / len;
+        [
+            m.position.x + d.x * scale,
+            m.position.y + d.y * scale,
+            m.position.z + d.z * scale,
+        ]
     } else {
-        0.0
+        [m.position.x, m.position.y, m.position.z]
     };
-    let target = [
-        m.position.x + d.x * scale,
-        m.position.y + d.y * scale,
-        m.position.z + d.z * scale,
-    ];
     let speed = follow_speed(m);
     m.nav_move_to(w, target, speed);
 }
 /// `followLeashSpeed`: 1.0, 2.0 for llamas.
+#[inline]
 pub fn follow_speed(m: &Mob) -> f64 {
     if super::llama::is_llama(m.species()) {
         2.0
@@ -523,79 +557,61 @@ pub fn follow_speed(m: &Mob) -> f64 {
 }
 /// `Mob.leashable` position of the rope on a mob (`getLeashOffset`).
 pub fn leash_offset(m: &Mob) -> [f64; 3] {
-    if super::llama::is_llama(m.species()) {
-        // Llama.getLeashOffset.
-        [0.0, 0.75 * m.eye_height(), f64::from(m.width()) * 0.5]
-    } else if m.species() == super::Species::Wolf {
-        // Wolf.getLeashOffset: 0.6 of the eye height.
-        [
+    use Species as S;
+    let s = m.species();
+    match s {
+        // Wolf, Pig, Rabbit, Strider: 0.6 of the eye height.
+        S::Wolf | S::Pig | S::Rabbit | S::Strider => [
             0.0,
             f64::from(0.6_f32 * m.eye_height() as f32),
             f64::from(m.width() * 0.4),
-        ]
-    } else if m.species() == super::Species::Allay {
+        ],
+        // Parrot, Ocelot: half of the eye height.
+        S::Parrot | S::Ocelot => [
+            0.0,
+            f64::from(0.5_f32 * m.eye_height() as f32),
+            f64::from(m.width() * 0.4),
+        ],
         // Allay.getLeashOffset.
-        [0.0, m.eye_height() * 0.6, f64::from(m.width()) * 0.1]
-    } else if matches!(
-        m.species(),
-        super::Species::Camel | super::Species::CamelHusk
-    ) {
-        super::camel::leash_offset(m)
-    } else if m.species() == super::Species::Bee {
+        S::Allay => [0.0, m.eye_height() * 0.6, f64::from(m.width()) * 0.1],
+        S::Camel | S::CamelHusk => super::camel::leash_offset(m),
         // Bee.getLeashOffset: half the eye height, a fifth of the width ahead.
-        [0.0, 0.5 * m.eye_height(), f64::from(m.width() * 0.2)]
-    } else if m.species() == super::Species::IronGolem {
+        S::Bee => [0.0, 0.5 * m.eye_height(), f64::from(m.width() * 0.2)],
         // IronGolem.getLeashOffset: 0.875 of the eye height.
-        [
+        S::IronGolem => [
             0.0,
             f64::from(0.875_f32 * m.eye_height() as f32),
             f64::from(m.width() * 0.4),
-        ]
-    } else if m.species() == super::Species::SnowGolem {
+        ],
         // SnowGolem.getLeashOffset: 0.75 of the eye height.
-        [
+        S::SnowGolem => [
             0.0,
             f64::from(0.75_f32 * m.eye_height() as f32),
             f64::from(m.width() * 0.4),
-        ]
-    } else if m.species() == super::Species::CopperGolem {
+        ],
         // CopperGolem.getLeashOffset: 0.75 of the eye height, on the centre
         // rather than the default `bbWidth / 2` in front.
-        [0.0, f64::from(0.75_f32 * m.eye_height() as f32), 0.0]
-    } else if m.species() == super::Species::SulfurCube {
+        S::CopperGolem => [0.0, f64::from(0.75_f32 * m.eye_height() as f32), 0.0],
         // SulfurCube.getLeashOffset: half of `getBbHeight`, on the centre
         // rather than the default `bbWidth / 2` in front.
-        [0.0, f64::from(m.height() / 2.0), 0.0]
-    } else if m.species() == super::Species::Fox {
+        S::SulfurCube => [0.0, f64::from(m.height() / 2.0), 0.0],
         // Fox.getLeashOffset: 0.55 of the eye height.
-        [
+        S::Fox => [
             0.0,
             f64::from(0.55_f32 * m.eye_height() as f32),
             f64::from(m.width() * 0.4),
-        ]
-    } else if let Some(factor) = match m.species() {
-        // Pig.getLeashOffset, Rabbit.getLeashOffset and
-        // Strider.getLeashOffset: 0.6 of the eye height; Parrot.getLeashOffset
-        // and Ocelot.getLeashOffset: half of it.
-        super::Species::Pig | super::Species::Rabbit | super::Species::Strider => Some(0.6_f32),
-        super::Species::Parrot | super::Species::Ocelot => Some(0.5_f32),
-        _ => None,
-    } {
-        [
-            0.0,
-            f64::from(factor * m.eye_height() as f32),
-            f64::from(m.width() * 0.4),
-        ]
-    } else if m.species() == super::Species::HappyGhast {
+        ],
         // HappyGhast.getLeashOffset: the origin, so the rope hangs at the
         // ghast's feet rather than an eye height up.
-        [0.0, 0.0, 0.0]
-    } else {
-        [0.0, m.eye_height(), f64::from(m.width() * 0.4)]
+        S::HappyGhast => [0.0, 0.0, 0.0],
+        // Llama.getLeashOffset.
+        s if super::llama::is_llama(s) => [0.0, 0.75 * m.eye_height(), f64::from(m.width()) * 0.5],
+        _ => [0.0, m.eye_height(), f64::from(m.width() * 0.4)],
     }
 }
 /// `Leashable.createQuadLeashOffsets`: four attachment points around an
 /// entity of this size, front-left first, turning clockwise from above.
+#[inline]
 pub fn create_quad_leash_offsets(
     width: f32,
     height: f32,
@@ -604,9 +620,10 @@ pub fn create_quad_leash_offsets(
     left_right: f64,
     up: f64,
 ) -> [[f64; 3]; 4] {
-    let front = front_offset * f64::from(width);
-    let front_back = front_back * f64::from(width);
-    let left_right = left_right * f64::from(width);
+    let w = f64::from(width);
+    let front = front_offset * w;
+    let front_back = front_back * w;
+    let left_right = left_right * w;
     let y = up * f64::from(height);
     [
         [-left_right, y, front_back + front],

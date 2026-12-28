@@ -14,11 +14,9 @@ use horizon_core::density::{
     DensitySampler,
     graph::{DensityCompiler, FunctionId},
 };
+use horizon_core::fast_hash::{FxHashMap, FxHashSet};
 use serde_json::value::RawValue;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Debug)]
 enum Definition {
@@ -42,7 +40,7 @@ pub struct MaterialRuleLibrary {
     definitions: BTreeMap<String, Arc<Definition>>,
     roots: Vec<FunctionId>,
     compiler: DensityCompiler,
-    compiled: BTreeMap<usize, Arc<MaterialRule>>,
+    compiled: FxHashMap<usize, Arc<MaterialRule>>,
 }
 impl MaterialRuleLibrary {
     pub fn from_json(
@@ -66,7 +64,7 @@ impl MaterialRuleLibrary {
         let mut loader = Loader {
             raw,
             values: BTreeMap::new(),
-            active: BTreeSet::new(),
+            active: FxHashSet::default(),
             conditions,
             blocks,
             roots: Vec::new(),
@@ -81,7 +79,7 @@ impl MaterialRuleLibrary {
             definitions: loader.values,
             roots,
             compiler: DensityCompiler::new_seeded(densities.into_graph(), seed, legacy),
-            compiled: BTreeMap::new(),
+            compiled: FxHashMap::default(),
         })
     }
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -172,7 +170,7 @@ impl MaterialRuleLibrary {
 struct Loader<'a, 'b> {
     raw: BTreeMap<String, Box<RawValue>>,
     values: BTreeMap<String, Arc<Definition>>,
-    active: BTreeSet<String>,
+    active: FxHashSet<String>,
     conditions: &'a MaterialConditionRegistry,
     blocks: &'a BlockStateJsonCodec<'b>,
     roots: Vec<String>,

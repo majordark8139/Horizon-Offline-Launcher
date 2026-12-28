@@ -18,6 +18,7 @@
 //! - word 5: corner 3's light, the face (block x, y, z, the axis it faces along, which side
 //!   of the block, and where and which way its corners go round), and `FULL` clear.
 use super::TerrainVertex;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A solid quad's tint the mesher does not know (fluids): only untinted colours pack.
@@ -39,6 +40,7 @@ pub fn pack_quads(on: bool) {
     PACK.store(on, Ordering::Relaxed);
 }
 
+#[inline]
 pub fn packing() -> bool {
     PACK.load(Ordering::Relaxed)
 }
@@ -46,135 +48,277 @@ pub fn packing() -> bool {
 /// The order corners go round a face: (du, dw) of each step.
 const ROUND: [[u32; 2]; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]];
 
+thread_local! {
+    /// Per-worker scratch for indices of unpacked quads during `layout`.
+    static UNPACKED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Exact integer coordinate in `0..=16`, rejecting NaN, `-0.0`, out-of-range
+/// values, and non-integers without calling libm `truncf`.
+#[inline(always)]
+fn grid_coord(x: f32) -> Option<u32> {
+    if !(0.0..=16.0).contains(&x) {
+        return None;
+    }
+    let c = x as u32;
+    ((c as f32).to_bits() == x.to_bits()).then_some(c)
+}
+
 /// `quad`'s record, if one gives back its four vertices exactly. `tint`: what the mesher
 /// multiplied its grey levels by (`UNKNOWN_TINT` when it does not say).
+#[inline]
 pub fn pack_quad(quad: &[TerrainVertex; 4], tint: u32) -> Option<[u32; 6]> {
+    // Cheap integer prechecks before float/grid decoding or colour inversion.
+    let layer = quad[0].layer;
+    if quad[1].layer != layer || quad[2].layer != layer || quad[3].layer != layer {
+        return None;
+    }
+    let alpha = quad[0].color & 0xFF00_0000;
+    if ((quad[1].color ^ alpha) | (quad[2].color ^ alpha) | (quad[3].color ^ alpha)) & 0xFF00_0000
+        != 0
+    {
+        return None;
+    }
+    if ((quad[0].light | quad[1].light | quad[2].light | quad[3].light) & 0x0303) != 0 {
+        return None;
+    }
+    if ((quad[0].uv[0]
+        | quad[0].uv[1]
+        | quad[1].uv[0]
+        | quad[1].uv[1]
+        | quad[2].uv[0]
+        | quad[2].uv[1]
+        | quad[3].uv[0]
+        | quad[3].uv[1])
+        & 1023)
+        != 0
+    {
+        return None;
+    }
+
     // Corners on the block grid of the section.
     let mut p = [[0u32; 3]; 4];
-    for (to, v) in p.iter_mut().zip(quad) {
-        for (c, &x) in to.iter_mut().zip(&v.pos) {
-            if !(0.0..=16.0).contains(&x) || x.fract() != 0.0 {
-                return None;
-            }
-            *c = x as u32;
-        }
+    for i in 0..4 {
+        p[i][0] = grid_coord(quad[i].pos[0])?;
+        p[i][1] = grid_coord(quad[i].pos[1])?;
+        p[i][2] = grid_coord(quad[i].pos[2])?;
     }
-    let axis = (0..3).find(|&a| p.iter().all(|c| c[a] == p[0][a]))?;
-    let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
-    let lo = [u, w].map(|k| p.iter().map(|c| c[k]).min().unwrap_or(0));
-    if lo.iter().any(|&l| l > 15) {
+    let axis = if p[0][0] == p[1][0] && p[0][0] == p[2][0] && p[0][0] == p[3][0] {
+        0usize
+    } else if p[0][1] == p[1][1] && p[0][1] == p[2][1] && p[0][1] == p[3][1] {
+        1usize
+    } else if p[0][2] == p[1][2] && p[0][2] == p[2][2] && p[0][2] == p[3][2] {
+        2usize
+    } else {
+        return None;
+    };
+    let (u, w) = match axis {
+        0 => (1, 2),
+        1 => (2, 0),
+        _ => (0, 1),
+    };
+    let lo_u = p[0][u].min(p[1][u]).min(p[2][u].min(p[3][u]));
+    let lo_w = p[0][w].min(p[1][w]).min(p[2][w].min(p[3][w]));
+    if lo_u > 15 || lo_w > 15 {
         return None;
     }
     let mut steps = [0u32; 4];
-    for (step, c) in steps.iter_mut().zip(&p) {
-        let d = [c[u] - lo[0], c[w] - lo[1]];
-        *step = ROUND.iter().position(|r| *r == d)? as u32;
+    for i in 0..4 {
+        let du = p[i][u] - lo_u;
+        let dw = p[i][w] - lo_w;
+        if (du | dw) > 1 {
+            return None;
+        }
+        // Maps (0,0)->0, (1,0)->1, (1,1)->2, (0,1)->3 to match ROUND.
+        steps[i] = (dw << 1) | (du ^ dw);
     }
-    let (start, dir) = (0..8u32).map(|n| (n & 3, n >> 2)).find(|&(start, dir)| {
-        (0..4u32).all(|i| {
-            let step = if dir == 1 { 4 - i } else { i };
-            steps[i as usize] == (start + step) & 3
-        })
-    })?;
+    let start = steps[0];
+    let dir = if steps[1] == ((start + 1) & 3)
+        && steps[2] == ((start + 2) & 3)
+        && steps[3] == ((start + 3) & 3)
+    {
+        0u32
+    } else if steps[1] == ((start + 3) & 3)
+        && steps[2] == ((start + 2) & 3)
+        && steps[3] == ((start + 1) & 3)
+    {
+        1u32
+    } else {
+        return None;
+    };
     let plane = p[0][axis];
     let mut block = [0u32; 3];
     block[axis] = plane.min(15);
-    block[u] = lo[0];
-    block[w] = lo[1];
+    block[u] = lo_u;
+    block[w] = lo_w;
     let side = plane - block[axis];
     let orient = block[0]
-        | block[1] << 4
-        | block[2] << 8
-        | (axis as u32) << 12
-        | side << 14
-        | start << 15
-        | dir << 17;
+        | (block[1] << 4)
+        | (block[2] << 8)
+        | ((axis as u32) << 12)
+        | (side << 14)
+        | (start << 15)
+        | (dir << 17);
+
     // UVs in 1/32 of the sprite, at most two values each way.
-    let mut ranges = [[u32::MAX, 0u32]; 2];
-    let mut uvs = [[0u32; 2]; 4];
-    for (uv, v) in uvs.iter_mut().zip(quad) {
-        for k in 0..2 {
-            let raw = u32::from(v.uv[k]);
-            if raw & 1023 != 0 {
-                return None;
-            }
-            uv[k] = raw >> 10;
-            ranges[k] = [ranges[k][0].min(uv[k]), ranges[k][1].max(uv[k])];
-        }
+    let u0 = u32::from(quad[0].uv[0]) >> 10;
+    let v0 = u32::from(quad[0].uv[1]) >> 10;
+    let u1 = u32::from(quad[1].uv[0]) >> 10;
+    let v1 = u32::from(quad[1].uv[1]) >> 10;
+    let u2 = u32::from(quad[2].uv[0]) >> 10;
+    let v2 = u32::from(quad[2].uv[1]) >> 10;
+    let u3 = u32::from(quad[3].uv[0]) >> 10;
+    let v3 = u32::from(quad[3].uv[1]) >> 10;
+    let u_min = u0.min(u1).min(u2.min(u3));
+    let u_max = u0.max(u1).max(u2.max(u3));
+    let v_min = v0.min(v1).min(v2.min(v3));
+    let v_max = v0.max(v1).max(v2.max(v3));
+    if (u0 != u_min && u0 != u_max)
+        || (u1 != u_min && u1 != u_max)
+        || (u2 != u_min && u2 != u_max)
+        || (u3 != u_min && u3 != u_max)
+        || (v0 != v_min && v0 != v_max)
+        || (v1 != v_min && v1 != v_max)
+        || (v2 != v_min && v2 != v_max)
+        || (v3 != v_min && v3 != v_max)
+    {
+        return None;
     }
-    let mut select = 0u32;
-    for (i, uv) in uvs.iter().enumerate() {
-        for k in 0..2 {
-            if uv[k] == ranges[k][1] && uv[k] != ranges[k][0] {
-                select |= 1 << (2 * i + k);
-            } else if uv[k] != ranges[k][0] {
-                return None;
-            }
-        }
-    }
-    let rect = ranges[0][0] | ranges[0][1] << 6 | ranges[1][0] << 12 | ranges[1][1] << 18;
+    let select = u32::from(u0 != u_min)
+        | (u32::from(v0 != v_min) << 1)
+        | (u32::from(u1 != u_min) << 2)
+        | (u32::from(v1 != v_min) << 3)
+        | (u32::from(u2 != u_min) << 4)
+        | (u32::from(v2 != v_min) << 5)
+        | (u32::from(u3 != u_min) << 6)
+        | (u32::from(v3 != v_min) << 7);
+    let rect = u_min | (u_max << 6) | (v_min << 12) | (v_max << 18);
+
     // Light in steps of 4 (smooth light averages four levels of 16).
-    let mut light = [0u32; 4];
-    for (l, v) in light.iter_mut().zip(quad) {
-        let (sky, block) = (u32::from(v.light & 0xFF), u32::from(v.light >> 8));
-        if sky & 3 != 0 || block & 3 != 0 {
-            return None;
-        }
-        *l = sky >> 2 | (block >> 2) << 6;
-    }
+    let pack_light = |raw: u16| -> u32 {
+        let sky = u32::from(raw & 0xFF) >> 2;
+        let block = u32::from(raw >> 8) >> 2;
+        sky | (block << 6)
+    };
+    let l0 = pack_light(quad[0].light);
+    let l1 = pack_light(quad[1].light);
+    let l2 = pack_light(quad[2].light);
+    let l3 = pack_light(quad[3].light);
+
     // The colour: each channel the grey level times the tint's, over 255.
     let tint = if tint == UNKNOWN_TINT {
         WHITE
     } else {
         tint & WHITE
     };
-    let alpha = quad[0].color & 0xFF00_0000;
-    let mut grays = 0u32;
-    for (i, v) in quad.iter().enumerate() {
-        grays |= gray_of(v.color, tint)? << (8 * i);
-    }
+    let grays = if tint == WHITE {
+        let g0 = gray_of_white(quad[0].color)?;
+        let g1 = gray_of_white(quad[1].color)?;
+        let g2 = gray_of_white(quad[2].color)?;
+        let g3 = gray_of_white(quad[3].color)?;
+        g0 | (g1 << 8) | (g2 << 16) | (g3 << 24)
+    } else {
+        let t = channels(tint);
+        let max_k = if t[0] >= t[1] && t[0] >= t[2] {
+            0
+        } else if t[1] >= t[2] {
+            1
+        } else {
+            2
+        };
+        let max_t = t[max_k];
+        let c0 = quad[0].color;
+        let g0 = gray_of_tinted(c0, t, max_k, max_t)?;
+        let c1 = quad[1].color;
+        let g1 = if c1 == c0 {
+            g0
+        } else {
+            gray_of_tinted(c1, t, max_k, max_t)?
+        };
+        let c2 = quad[2].color;
+        let g2 = if c2 == c1 {
+            g1
+        } else if c2 == c0 {
+            g0
+        } else {
+            gray_of_tinted(c2, t, max_k, max_t)?
+        };
+        let c3 = quad[3].color;
+        let g3 = if c3 == c2 {
+            g2
+        } else if c3 == c0 {
+            g0
+        } else {
+            gray_of_tinted(c3, t, max_k, max_t)?
+        };
+        g0 | (g1 << 8) | (g2 << 16) | (g3 << 24)
+    };
+
     let words = [
         tint | alpha,
         grays,
-        rect | select << 24,
-        u32::from(quad[0].layer) | light[0] << 16,
-        light[1] | light[2] << 12,
-        light[3] | orient << 12,
+        rect | (select << 24),
+        u32::from(layer) | (l0 << 16),
+        l1 | (l2 << 12),
+        l3 | (orient << 12),
     ];
-    let exact = (0..4).all(|c| {
+    debug_assert!((0..4).all(|c| {
         let (a, b) = (packed_vertex(&words, c), quad[c]);
         bytemuck::bytes_of(&a) == bytemuck::bytes_of(&b)
-    });
-    exact.then_some(words)
+    }));
+    Some(words)
 }
 
 /// The tint's channels, as the mesher takes them for red, green and blue.
+#[inline(always)]
 fn channels(tint: u32) -> [u32; 3] {
-    [tint >> 16 & 255, tint >> 8 & 255, tint & 255]
+    [(tint >> 16) & 255, (tint >> 8) & 255, tint & 255]
 }
 
-/// A grey level that `tint` turns into `color`'s red, green and blue.
-fn gray_of(color: u32, tint: u32) -> Option<u32> {
-    let want = [color & 255, color >> 8 & 255, color >> 16 & 255];
-    let t = channels(tint);
-    let gives = |g: u32| (0..3).all(|k| g * t[k] / 255 == want[k]);
-    let k = (0..3).max_by_key(|&k| t[k]).unwrap_or(0);
-    if t[k] == 0 {
-        return gives(0).then_some(0);
+/// Fast path for untinted quads (`tint == WHITE`): RGB channels must match.
+#[inline(always)]
+fn gray_of_white(color: u32) -> Option<u32> {
+    let r = color & 255;
+    let gr = (color >> 8) & 255;
+    let b = (color >> 16) & 255;
+    (r == gr && r == b).then_some(r)
+}
+
+/// A grey level that `t` turns into `color`'s red, green and blue.
+#[inline]
+fn gray_of_tinted(color: u32, t: [u32; 3], max_k: usize, max_t: u32) -> Option<u32> {
+    let want = [color & 255, (color >> 8) & 255, (color >> 16) & 255];
+    if want[0] > t[0] || want[1] > t[1] || want[2] > t[2] {
+        return None;
     }
-    let lo = (want[k] * 255).div_ceil(t[k]);
-    let hi = ((want[k] * 255 + 254) / t[k]).min(255);
-    (lo..=hi).find(|&g| gives(g))
+    if max_t == 0 {
+        return Some(0);
+    }
+    let num = want[max_k] * 255 + max_t - 1;
+    let lo = num / max_t;
+    let hi = if max_t >= 128 {
+        let rem = num % max_t;
+        (lo + u32::from(rem + 255 >= max_t * 2)).min(255)
+    } else {
+        ((want[max_k] * 255 + 254) / max_t).min(255)
+    };
+    for g in lo..=hi {
+        if g * t[0] / 255 == want[0] && g * t[1] / 255 == want[1] && g * t[2] / 255 == want[2] {
+            return Some(g);
+        }
+    }
+    None
 }
 
 /// Corner `corner` of the quad `words` holds, as terrain.wgsl's `packed_corner` expands it.
+#[inline]
 pub fn packed_vertex(words: &[u32; 6], corner: usize) -> TerrainVertex {
     let [w0, w1, w2, w3, w4, w5] = *words;
-    let orient = w5 >> 12 & 0x3_FFFF;
-    let block = [orient & 15, orient >> 4 & 15, orient >> 8 & 15];
-    let axis = (orient >> 12 & 3) as usize;
-    let side = orient >> 14 & 1;
-    let (start, dir) = (orient >> 15 & 3, orient >> 17 & 1);
+    let orient = (w5 >> 12) & 0x3_FFFF;
+    let block = [orient & 15, (orient >> 4) & 15, (orient >> 8) & 15];
+    let axis = ((orient >> 12) & 3) as usize;
+    let side = (orient >> 14) & 1;
+    let (start, dir) = ((orient >> 15) & 3, (orient >> 17) & 1);
     let i = corner as u32;
     let step = (start + if dir == 1 { 4 - i } else { i }) & 3;
     let [du, dw] = ROUND[step as usize];
@@ -183,19 +327,27 @@ pub fn packed_vertex(words: &[u32; 6], corner: usize) -> TerrainVertex {
     pos[(axis + 1) % 3] += du;
     pos[(axis + 2) % 3] += dw;
     let select = w2 >> 24;
-    let us = select >> (2 * i) & 1;
-    let vs = select >> (2 * i + 1) & 1;
-    let uv = [w2 >> (6 * us) & 63, w2 >> (12 + 6 * vs) & 63].map(|k| (k << 10) as u16);
-    let light = [w3 >> 16, w4, w4 >> 12, w5][corner] & 0xFFF;
-    let light = ((light & 63) << 2 | (light >> 6 & 63) << 10) as u16;
-    let g = w1 >> (8 * i) & 255;
+    let us = (select >> (2 * i)) & 1;
+    let vs = (select >> (2 * i + 1)) & 1;
+    let uv = [
+        (((w2 >> (6 * us)) & 63) << 10) as u16,
+        (((w2 >> (12 + 6 * vs)) & 63) << 10) as u16,
+    ];
+    let light = match corner {
+        0 => w3 >> 16,
+        1 => w4,
+        2 => w4 >> 12,
+        _ => w5,
+    } & 0xFFF;
+    let light = (((light & 63) << 2) | (((light >> 6) & 63) << 10)) as u16;
+    let g = (w1 >> (8 * i)) & 255;
     let [r, gr, b] = channels(w0).map(|t| g * t / 255);
     TerrainVertex {
-        pos: pos.map(|c| c as f32),
+        pos: [pos[0] as f32, pos[1] as f32, pos[2] as f32],
         uv,
         layer: (w3 & 0xFFFF) as u16,
         light,
-        color: r | gr << 8 | b << 16 | (w0 & 0xFF00_0000),
+        color: r | (gr << 8) | (b << 16) | (w0 & 0xFF00_0000),
     }
 }
 
@@ -203,44 +355,57 @@ pub fn packed_vertex(words: &[u32; 6], corner: usize) -> TerrainVertex {
 /// nothing when it would be no smaller than their vertices.
 pub fn layout(solid: &[TerrainVertex], tints: &[u32]) -> Vec<[u32; 6]> {
     let quads = solid.as_chunks::<4>().0;
-    let records: Vec<Option<[u32; 6]>> = quads
-        .iter()
-        .zip(tints)
-        .map(|(q, &t)| pack_quad(q, t))
-        .collect();
     let n = quads.len();
-    let packed = records.iter().filter(|r| r.is_some()).count();
-    let full = n - packed;
-    let pad = if full > 0 {
-        n.next_multiple_of(4) - n
-    } else {
-        0
-    };
-    if n + pad + 4 * full >= 4 * n {
+    if n == 0 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(n + pad + 4 * full);
-    let mut next = n + pad;
-    for (i, record) in records.iter().enumerate() {
-        out.push(record.unwrap_or_else(|| {
-            let at = next;
-            next += 4;
-            [(at - i) as u32, 0, 0, 0, 0, FULL]
-        }));
+    let m = n.min(tints.len());
+    let pad_if_full = n.next_multiple_of(4) - n;
+    let mut full = n - m;
+    if full > 0 && n + pad_if_full + 4 * full >= 4 * n {
+        return Vec::new();
     }
-    out.resize(n + pad, [0; 6]);
-    for (q, record) in quads.iter().zip(&records) {
-        if record.is_none() {
-            out.extend(
-                q.iter()
-                    .map(|v| bytemuck::cast::<TerrainVertex, [u32; 6]>(*v)),
-            );
+
+    UNPACKED.with_borrow_mut(|unpacked| {
+        unpacked.clear();
+        let mut out = Vec::with_capacity(n);
+        for (i, (q, &t)) in quads[..m].iter().zip(&tints[..m]).enumerate() {
+            if let Some(record) = pack_quad(q, t) {
+                out.push(record);
+            } else {
+                full += 1;
+                if n + pad_if_full + 4 * full >= 4 * n {
+                    unpacked.clear();
+                    return Vec::new();
+                }
+                out.push([0, 0, 0, 0, 0, FULL]);
+                unpacked.push(i as u32);
+            }
         }
-    }
-    out
+        if full == 0 {
+            return out;
+        }
+        let pad = pad_if_full;
+        let final_len = n + pad + 4 * unpacked.len();
+        out.reserve_exact(final_len.saturating_sub(out.len()));
+        let mut next = n + pad;
+        for &idx in unpacked.iter() {
+            let i = idx as usize;
+            out[i][0] = (next - i) as u32;
+            next += 4;
+        }
+        out.resize(n + pad, [0; 6]);
+        for &idx in unpacked.iter() {
+            let q = &quads[idx as usize];
+            out.extend_from_slice(bytemuck::cast_slice::<TerrainVertex, [u32; 6]>(q));
+        }
+        unpacked.clear();
+        out
+    })
 }
 
 /// Quads `layout` gave a record of their own.
+#[inline]
 pub fn packed_quads(layout: &[[u32; 6]], quads: usize) -> usize {
     layout
         .iter()

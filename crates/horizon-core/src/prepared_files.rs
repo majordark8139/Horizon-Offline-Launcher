@@ -43,11 +43,13 @@ const ENTRY: usize = 24;
 
 /// Whether `name` (from the root) is a file this holds: under its folders,
 /// and not a sound (hundreds of MB, read one at a time while playing).
+#[inline]
 fn holds_file(name: &str) -> bool {
     holds_folder(name) && !name.ends_with(".ogg")
 }
 
 /// Whether `dir` (from the root) is one of the folders this holds, or under one.
+#[inline]
 fn holds_folder(dir: &str) -> bool {
     FOLDERS
         .iter()
@@ -67,6 +69,7 @@ pub struct PreparedFiles {
 }
 
 impl PreparedFiles {
+    #[inline]
     fn name(&self, entry: &Entry) -> &str {
         &self.names[entry.name.0 as usize..][..entry.name.1 as usize]
     }
@@ -92,14 +95,21 @@ impl PreparedFiles {
         if !holds_folder(dir) {
             return None;
         }
-        let prefix = format!("{dir}/");
-        let start = self
-            .entries
-            .partition_point(|e| self.name(e) < prefix.as_str());
+        let dir_bytes = dir.as_bytes();
+        let start = self.entries.partition_point(|e| {
+            let nb = self.name(e).as_bytes();
+            match nb.get(..dir_bytes.len()) {
+                Some(head) => match head.cmp(dir_bytes) {
+                    std::cmp::Ordering::Equal => nb.get(dir_bytes.len()).is_none_or(|&b| b < b'/'),
+                    ord => ord.is_lt(),
+                },
+                None => nb <= dir_bytes,
+            }
+        });
         let names: Vec<&str> = self.entries[start..]
             .iter()
             .map(|e| self.name(e))
-            .take_while(|n| n.starts_with(&prefix))
+            .take_while(|n| n.strip_prefix(dir).is_some_and(|r| r.starts_with('/')))
             .collect();
         (!names.is_empty()).then_some(names)
     }
@@ -209,7 +219,15 @@ pub fn find(path: &Path) -> Option<(Arc<PreparedFiles>, String)> {
     path.ancestors().skip(1).find_map(|root| {
         // Only a root holding one of the folders: no lookup for other paths.
         let rel = path.strip_prefix(root).ok()?;
-        let rel = rel.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+        let raw = rel.to_str()?;
+        if !(raw.starts_with("data") || raw.starts_with("assets") || raw.starts_with("worldgen")) {
+            return None;
+        }
+        let rel = if std::path::MAIN_SEPARATOR != '/' && raw.contains(std::path::MAIN_SEPARATOR) {
+            raw.replace(std::path::MAIN_SEPARATOR, "/")
+        } else {
+            raw.to_owned()
+        };
         holds_folder(&rel).then_some(())?;
         Some((open(root)?, rel))
     })
@@ -305,14 +323,11 @@ pub fn write(root: &Path) -> io::Result<()> {
             name_at += name.len() as u32;
             data_at += len;
         }
-        write_padded(
-            &mut out,
-            files
-                .iter()
-                .flat_map(|(n, _, _)| n.bytes())
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )?;
+        let mut pool = Vec::with_capacity(pool_len);
+        for (n, _, _) in &files {
+            pool.extend_from_slice(n.as_bytes());
+        }
+        write_padded(&mut out, &pool)?;
         for (_, path, len) in &files {
             let bytes = fs::read(path)?;
             // Changed since it was listed: the offsets would be wrong.
@@ -358,6 +373,7 @@ fn walk(dir: &Path, name: &str, out: &mut Vec<(String, PathBuf, u64)>) -> io::Re
     Ok(())
 }
 
+#[inline]
 fn pad(len: u64) -> u64 {
     len.next_multiple_of(8)
 }

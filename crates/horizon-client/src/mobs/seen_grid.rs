@@ -17,12 +17,17 @@ pub struct SeenGrid {
     reach: f64,
 }
 
+const INV_CELL: f64 = 1.0 / CELL;
+
+#[inline(always)]
 fn column(x: f64, z: f64) -> (i32, i32) {
-    ((x / CELL).floor() as i32, (z / CELL).floor() as i32)
+    ((x * INV_CELL).floor() as i32, (z * INV_CELL).floor() as i32)
 }
+#[inline(always)]
 fn corner(b: Aabb) -> (i32, i32) {
     column(b.min(Axis::X), b.min(Axis::Z))
 }
+#[inline(always)]
 fn width(b: Aabb) -> f64 {
     (b.max(Axis::X) - b.min(Axis::X)).max(b.max(Axis::Z) - b.min(Axis::Z))
 }
@@ -30,16 +35,27 @@ fn width(b: Aabb) -> f64 {
 impl SeenGrid {
     /// The boxes of the snapshot's entries, in order.
     pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self {
-        let mut grid = Self::default();
+        let (hint, _) = boxes.size_hint();
+        let mut cells = FxHashMap::default();
+        if hint > 0 {
+            cells.reserve(hint);
+        }
+        let mut cell_of = Vec::with_capacity(hint);
+        let mut reach = 0.0f64;
         for (i, b) in boxes.enumerate() {
             let at = corner(b);
-            grid.reach = grid.reach.max(width(b));
-            grid.cells.entry(at).or_default().push(i as u32);
-            grid.cell_of.push(at);
+            reach = reach.max(width(b));
+            cells.entry(at).or_insert_with(Vec::new).push(i as u32);
+            cell_of.push(at);
         }
-        grid
+        Self {
+            cells,
+            cell_of,
+            reach,
+        }
     }
     /// Entry `i`'s box is now `b` (the mob moved or resized).
+    #[inline]
     pub fn update(&mut self, i: usize, b: Aabb) {
         self.reach = self.reach.max(width(b));
         let at = corner(b);
@@ -57,6 +73,7 @@ impl SeenGrid {
     /// The indices, ascending, of every entry whose box can meet `area`
     /// (a superset: callers still test it). False when the area spans more
     /// columns than the grid holds (or is not finite): scan them all.
+    #[inline]
     pub fn candidates(&self, area: Aabb, out: &mut Vec<u32>) -> bool {
         out.clear();
         // A box meets `area` only if its minimum corner is below area.max
@@ -71,12 +88,16 @@ impl SeenGrid {
         }
         for x in lo.0..=hi.0 {
             for z in lo.1..=hi.1 {
-                if let Some(list) = self.cells.get(&(x, z)) {
+                if let Some(list) = self.cells.get(&(x, z))
+                    && !list.is_empty()
+                {
                     out.extend_from_slice(list);
                 }
             }
         }
-        out.sort_unstable();
+        if out.len() > 1 {
+            out.sort_unstable();
+        }
         true
     }
 }

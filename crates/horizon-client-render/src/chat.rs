@@ -154,9 +154,11 @@ impl Default for ChatOptions {
 }
 impl ChatOptions {
     /// ChatComponent.getWidth/getHeight.
+    #[inline]
     pub fn width_px(&self) -> i32 {
         (self.width * 280.0 + 40.0).floor() as i32
     }
+    #[inline]
     pub fn height_px(&self, focused: bool) -> i32 {
         ((if focused {
             self.height_focused
@@ -167,6 +169,7 @@ impl ChatOptions {
             .floor() as i32
     }
     /// `getLineHeight`.
+    #[inline]
     pub fn line_height(&self) -> i32 {
         (9.0 * (self.line_spacing + 1.0)) as i32
     }
@@ -269,6 +272,7 @@ impl Tag {
 
 /// `ChatComponent.AlphaCalculator.timeBased`: opaque for 180 ticks, then
 /// fading out quadratically over 20.
+#[inline]
 fn time_alpha(ticks: f32, added: u64) -> f32 {
     let mut t = 1.0 - (ticks - added as f32) / 200.0;
     t = (t * 10.0).clamp(0.0, 1.0);
@@ -312,10 +316,12 @@ pub struct Chat {
     clock: Option<(u8, u8)>,
 }
 impl Chat {
+    #[inline]
     pub fn lines_per_page(&self, focused: bool) -> usize {
         (self.options.height_px(focused) / self.options.line_height().max(1)) as usize
     }
     /// The wrapping width, `Mth.floor(getWidth() / getScale())`.
+    #[inline]
     fn max_width(&self) -> i32 {
         (f64::from(self.options.width_px()) / self.options.scale).floor() as i32
     }
@@ -749,19 +755,26 @@ impl Chat {
         let visible = total
             .saturating_sub(self.scroll)
             .min(self.lines_per_page(focused));
-        let lines: Vec<(usize, &Line, f32, f32)> = (0..visible)
-            .rev()
-            .map(|i| (i, &self.lines[i + self.scroll]))
-            .map(|(i, line)| {
-                let (eased, slide) = intro_of(line);
-                (i, line, alpha_of(line) * eased, slide)
-            })
-            .filter(|(_, _, alpha, _)| *alpha > 1.0e-5)
-            .collect();
-        let mut out = vec![GuiDraw::Push(vec![
+        if visible == 0 {
+            return Vec::new();
+        }
+        let mut lines = Vec::with_capacity(visible);
+        for i in (0..visible).rev() {
+            let line = &self.lines[i + self.scroll];
+            let (eased, slide) = intro_of(line);
+            let alpha = alpha_of(line) * eased;
+            if alpha > 1.0e-5 {
+                lines.push((i, line, alpha, slide));
+            }
+        }
+        if lines.is_empty() && !focused {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(lines.len() * 3 + 6);
+        out.push(GuiDraw::Push(vec![
             PoseOp::Scale(scale, scale),
             PoseOp::Translate(4.0, 0.0),
-        ])];
+        ]));
         for &(i, _, alpha, slide) in &lines {
             let bottom = chat_bottom - i as i32 * entry_height;
             if slide != 0.0 {
@@ -844,8 +857,12 @@ impl Chat {
     /// Draws [`Chat::layout`] into the HUD batch, and with the chat screen
     /// open the restricted prompt above the lines.
     pub fn draw(&self, batch: &mut HudBatch, atlas: &HudAtlas, ticks: f32, focused: bool) {
-        let draws = self.layout(batch.height as i32, ticks, focused);
-        hud_layout::paint(batch, atlas, &draws);
+        if !self.lines.is_empty() {
+            let draws = self.layout(batch.height as i32, ticks, focused);
+            if !draws.is_empty() {
+                hud_layout::paint(batch, atlas, &draws);
+            }
+        }
         let restricted = focused && self.abilities.any_restriction();
         if restricted {
             let prompt = self.restricted_prompt(&atlas.font, batch.height as i32);
@@ -897,15 +914,19 @@ impl Chat {
         let top = chat_bottom - (shown as i32 + row) * entry_height;
         let mut prompt = prompt;
         // ComponentRenderUtils.clipText.
+        let max_w = max_width as f32;
         let mut width = 0.0;
-        let fits = prompt
-            .chars()
-            .take_while(|(c, style)| {
-                width += font.advance(*c, style);
-                width <= max_width as f32
-            })
-            .count();
-        if fits < prompt.chars().count() {
+        let mut fits = 0usize;
+        let mut clipped = false;
+        for (c, style) in prompt.chars() {
+            width += font.advance(c, style);
+            if width > max_w {
+                clipped = true;
+                break;
+            }
+            fits += 1;
+        }
+        if clipped {
             prompt = prompt.slice(0, fits);
         }
         vec![
@@ -1017,6 +1038,9 @@ impl Chat {
             .len()
             .saturating_sub(self.scroll)
             .min(self.lines_per_page(true));
+        if visible == 0 {
+            return (None, Vec::new());
+        }
         let mut tooltip = None;
         let mut icons = Vec::new();
         let mut hovered_message = false;
@@ -1066,10 +1090,11 @@ impl Chat {
         if icons.is_empty() {
             return (tooltip, icons);
         }
-        let mut draws = vec![GuiDraw::Push(vec![
+        let mut draws = Vec::with_capacity(icons.len() + 2);
+        draws.push(GuiDraw::Push(vec![
             PoseOp::Scale(scale, scale),
             PoseOp::Translate(4.0, 0.0),
-        ])];
+        ]));
         draws.extend(icons);
         draws.push(GuiDraw::Pop);
         (tooltip, draws)
@@ -1246,13 +1271,30 @@ struct Awaiting {
 static SUGGESTION_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 /// `CommandSuggestions`' fill colour.
 const FILL: i32 = -805306368;
+#[inline]
 fn byte_at(s: &str, chars: usize) -> usize {
+    if chars == 0 {
+        return 0;
+    }
+    if chars >= s.len() {
+        return s.len();
+    }
+    if s.is_ascii() {
+        return chars;
+    }
     s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
 }
+#[inline]
 fn chars_to(s: &str, byte: usize) -> usize {
-    s[..byte.min(s.len())].chars().count()
+    let slice = &s[..byte.min(s.len())];
+    if slice.is_ascii() {
+        slice.len()
+    } else {
+        slice.chars().count()
+    }
 }
 /// `Mth.clamp(int)`: the minimum wins over a smaller maximum.
+#[inline]
 fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
     if v < lo { lo } else { v.min(hi) }
 }
@@ -1456,29 +1498,25 @@ impl ChatScreen {
     }
     /// Edit the existing input and refresh its command responder when it changes.
     pub fn edit_input(&mut self, m: &Measure, c: &Commands, f: impl FnOnce(&mut TextField)) {
-        let before = (
-            self.input.value.clone(),
-            self.input.cursor,
-            self.input.highlight,
-        );
+        let before_value = self.input.value.clone();
+        let before_cursor = self.input.cursor;
+        let before_highlight = self.input.highlight;
         f(&mut self.input);
-        if before
-            != (
-                self.input.value.clone(),
-                self.input.cursor,
-                self.input.highlight,
-            )
+        if before_cursor != self.input.cursor
+            || before_highlight != self.input.highlight
+            || before_value != self.input.value
         {
             self.edited(m, c);
         }
     }
     /// Typed text (`charTyped` per character).
     pub fn type_text(&mut self, m: &Measure, c: &Commands, text: &str) {
+        let mut buf = [0u8; 4];
         for ch in text.chars() {
             if ch >= ' '
                 && ch != '\u{7f}'
                 && ch != '§'
-                && self.input.insert_text(m, &ch.to_string())
+                && self.input.insert_text(m, ch.encode_utf8(&mut buf))
             {
                 self.edited(m, c);
             }
@@ -1703,10 +1741,10 @@ impl ChatScreen {
         // sortSuggestions: those starting with the word at the cursor first.
         let partial = &value[..byte_at(&value, self.input.cursor)];
         let word = partial[last_word_index(partial)..].to_lowercase();
-        let (mut first, rest): (Vec<Suggestion>, Vec<Suggestion>) =
-            list.into_iter().partition(|s| {
-                s.text.starts_with(&word) || s.text.starts_with(&format!("minecraft:{word}"))
-            });
+        let ns_word = format!("minecraft:{word}");
+        let (mut first, rest): (Vec<Suggestion>, Vec<Suggestion>) = list
+            .into_iter()
+            .partition(|s| s.text.starts_with(&word) || s.text.starts_with(&ns_word));
         first.extend(rest);
         // SuggestionsList: beside a bordered box, or over an unbordered one.
         let n = first.len().min(self.layout.line_limit) as i32;
@@ -1951,13 +1989,18 @@ impl ChatScreen {
         };
         let full = &self.input.value;
         let chars = |b: usize| chars_to(full, b) as isize;
-        let len = value.chars().count() as isize;
+        let len = if value.is_ascii() {
+            value.len()
+        } else {
+            value.chars().count()
+        } as isize;
         let piece = |from: isize, to: isize| -> String {
-            value
-                .chars()
-                .skip(from as usize)
-                .take((to - from).max(0) as usize)
-                .collect()
+            if to <= from {
+                return String::new();
+            }
+            let b0 = byte_at(value, from as usize);
+            let b1 = b0 + byte_at(&value[b0..], (to - from) as usize);
+            value[b0..b1].to_owned()
         };
         let mut out = Text::empty();
         let mut unformatted = 0isize;
@@ -1986,10 +2029,13 @@ impl ChatScreen {
         if parse.can_read() {
             let start = (chars(parse.cursor) - offset as isize).max(0);
             if start < len {
-                let remaining = (full.len() - parse.cursor.min(full.len())) as isize;
-                let end = (start + full[parse.cursor.min(full.len())..].chars().count() as isize)
-                    .min(len);
-                let _ = remaining;
+                let tail = &full[parse.cursor.min(full.len())..];
+                let tail_chars = if tail.is_ascii() {
+                    tail.len()
+                } else {
+                    tail.chars().count()
+                } as isize;
+                let end = (start + tail_chars).min(len);
                 out.push(Text::styled(piece(unformatted, start), gray.clone()));
                 out.push(Text::styled(piece(start, end), Style::color(text::RED)));
                 unformatted = end;
@@ -2067,6 +2113,7 @@ impl ChatScreen {
                 }
             }
         }
+        out.reserve(limit * 2 + 4);
         let mut hovered = false;
         for i in 0..limit {
             let y = ry + 12 * i as i32;
@@ -2108,13 +2155,25 @@ impl ChatScreen {
     }
     /// `ChatScreen.normalizeChatMessage`.
     pub fn normalized(&self) -> String {
-        let collapsed = self
-            .input
-            .value
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        collapsed.chars().take(256).collect()
+        let mut out = String::with_capacity(self.input.value.len().min(256));
+        let mut count = 0usize;
+        for word in self.input.value.split_whitespace() {
+            if count > 0 {
+                if count >= 256 {
+                    break;
+                }
+                out.push(' ');
+                count += 1;
+            }
+            for ch in word.chars() {
+                if count >= 256 {
+                    return out;
+                }
+                out.push(ch);
+                count += 1;
+            }
+        }
+        out
     }
     pub fn suggestions_visible(&self) -> bool {
         self.suggestions.is_some()

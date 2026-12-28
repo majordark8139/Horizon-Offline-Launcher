@@ -38,6 +38,7 @@ impl<T> Default for Slot<T> {
     }
 }
 impl<T> Slot<T> {
+    #[inline]
     fn tick(&mut self) {
         if self.v.is_some() && self.ttl != NEVER {
             if self.ttl <= 0 {
@@ -47,36 +48,44 @@ impl<T> Slot<T> {
             }
         }
     }
+    #[inline]
     pub fn set(&mut self, v: T) {
         self.v = Some(v);
         self.ttl = NEVER;
     }
+    #[inline]
     pub fn set_ttl(&mut self, v: T, ttl: i64) {
         self.v = Some(v);
         self.ttl = ttl;
     }
+    #[inline]
     pub fn set_opt(&mut self, v: Option<T>) {
         match v {
             Some(v) => self.set(v),
             None => self.clear(),
         }
     }
+    #[inline]
     pub fn clear(&mut self) {
         self.v = None;
         self.ttl = NEVER;
     }
+    #[inline]
     pub fn get(&self) -> Option<&T> {
         self.v.as_ref()
     }
+    #[inline]
     pub fn present(&self) -> bool {
         self.v.is_some()
     }
     /// `MemorySlot.timeToLive`: `i64::MAX` denotes a permanent memory.
+    #[inline]
     pub fn ttl(&self) -> i64 {
         self.ttl
     }
 }
 impl<T: Clone> Slot<T> {
+    #[inline]
     pub fn value(&self) -> Option<T> {
         self.v.clone()
     }
@@ -142,6 +151,7 @@ impl Tracker {
         }
     }
 }
+#[inline]
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
 }
@@ -350,26 +360,32 @@ struct Entry {
     b: B,
 }
 
+#[inline]
 fn brain(m: &Mob) -> Option<&Brain> {
     m.extra.animal_brain.as_deref()
 }
+#[inline]
 fn brain_mut(m: &mut Mob) -> &mut Brain {
     m.extra
         .animal_brain
         .as_deref_mut()
         .expect("the animal brain is built before it is used")
 }
+#[inline]
 pub(super) fn mem(m: &mut Mob) -> &mut Memories {
     &mut brain_mut(m).mem
 }
+#[inline]
 pub(super) fn mem_ref(m: &Mob) -> Option<&Memories> {
     brain(m).map(|b| &b.mem)
 }
 
 /// The brain kind a mob has, if any.
+#[inline]
 pub fn kind_of(m: &Mob) -> Option<Kind> {
     kind_for_species(m.species())
 }
+#[inline]
 fn kind_for_species(species: Species) -> Option<Kind> {
     match species {
         Species::Axolotl => Some(Kind::Axolotl),
@@ -529,11 +545,15 @@ pub fn tick(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<M
     update_activity(m);
     m.ai.panicking = is_panicking(m);
     if m.species() == Species::Axolotl {
-        m.extra.axolotl.playing_dead = mem(m)
-            .play_dead_ticks
-            .value()
-            .is_some_and(|ticks| ticks > 0);
-        m.ai.target = mem(m).attack_target.value();
+        let (playing_dead, target) = {
+            let mm = mem(m);
+            (
+                mm.play_dead_ticks.value().is_some_and(|ticks| ticks > 0),
+                mm.attack_target.value(),
+            )
+        };
+        m.extra.axolotl.playing_dead = playing_dead;
+        m.ai.target = target;
     }
 }
 
@@ -578,10 +598,12 @@ fn update_activity(m: &mut Mob) {
 }
 
 /// `PathfinderMob.isPanicking` for a mob with this brain.
+#[inline]
 pub fn is_panicking(m: &Mob) -> bool {
     mem_ref(m).is_some_and(|mm| mm.is_panicking.present())
 }
 /// `Sniffer.isTempted`.
+#[inline]
 pub fn is_tempted(m: &Mob) -> bool {
     mem_ref(m).is_some_and(|mm| mm.tempting_player.present())
 }
@@ -645,8 +667,11 @@ fn targetable(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
             // TargetingConditions.forNonCombat(): in range (scaled by the
             // player's visibility, at least 2) and in sight.
             let Some(p) = &w.player else { return false };
+            if !p.alive || p.spectator {
+                return false;
+            }
             let r = (range * p.visibility_percent(Some(m.kind.id.as_str()), w.items)).max(2.0);
-            p.alive && !p.spectator && m.distance_sqr(p.position) <= r * r && m.sees(w, who)
+            m.distance_sqr(p.position) <= r * r && m.sees(w, who)
         }
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
@@ -672,9 +697,14 @@ fn visible_test(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
 }
 /// `NearestVisibleLivingEntities.findClosest`.
 fn find_closest(m: &mut Mob, w: &MobWorld, filter: impl Fn(&Mob, Who) -> bool) -> Option<Who> {
-    let list = mem_ref(m)?.visible_mobs.get()?.list.clone();
-    list.into_iter()
-        .find(|&who| filter(m, who) && visible_test(m, w, who))
+    let len = mem_ref(m)?.visible_mobs.get()?.list.len();
+    for i in 0..len {
+        let who = mem_ref(m)?.visible_mobs.get()?.list[i];
+        if filter(m, who) && visible_test(m, w, who) {
+            return Some(who);
+        }
+    }
+    None
 }
 /// `NearestVisibleLivingEntities.contains(entity)`.
 fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
@@ -690,24 +720,26 @@ fn sense_players(m: &mut Mob, w: &MobWorld) {
         .player
         .as_ref()
         .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|_| m.can_target_player(w, range, true))
-        .collect();
+    if !near {
+        let mm = mem(m);
+        mm.nearest_players.clear();
+        mm.nearest_visible_player.clear();
+        mm.nearest_visible_targetable_players.clear();
+        mm.nearest_visible_targetable_player.clear();
+        return;
+    }
+    let vis = targetable(m, w, Who::Player);
+    let atk = vis && m.can_target_player(w, range, true);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
-    mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
-    mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+    mm.nearest_players.set(vec![Who::Player]);
+    mm.nearest_visible_player.set_opt(vis.then_some(Who::Player));
+    if atk {
+        mm.nearest_visible_targetable_players.set(vec![Who::Player]);
+        mm.nearest_visible_targetable_player.set(Who::Player);
+    } else {
+        mm.nearest_visible_targetable_players.clear();
+        mm.nearest_visible_targetable_player.clear();
+    }
 }
 /// `HurtBySensor`: the last damage (forgotten 40 ticks after) and who did it.
 fn sense_hurt(m: &mut Mob, w: &MobWorld) {
@@ -746,13 +778,13 @@ fn sense_tempting(m: &mut Mob, w: &MobWorld) {
         item.as_deref()
             .is_some_and(|i| food.iter().any(|f| f.as_str() == i))
     };
-    let tempting = w.player.as_ref().is_some_and(|p| {
-        p.alive
-            && !p.spectator
-            && m.distance_sqr(p.position) <= range * range
-            && (holds(&p.main_hand) || holds(&p.off_hand))
-            && m.rider.is_none()
-    });
+    let tempting = m.rider.is_none()
+        && w.player.as_ref().is_some_and(|p| {
+            p.alive
+                && !p.spectator
+                && m.distance_sqr(p.position) <= range * range
+                && (holds(&p.main_hand) || holds(&p.off_hand))
+        });
     mem(m)
         .tempting_player
         .set_opt(tempting.then_some(Who::Player));
@@ -772,6 +804,7 @@ fn sense_adult(m: &mut Mob, w: &MobWorld) {
     mem(m).nearest_visible_adult.set_opt(found);
 }
 /// `#followable_friendly_mobs`.
+#[inline]
 fn followable_friendly(s: Species) -> bool {
     matches!(
         s,
@@ -843,7 +876,13 @@ impl Gate {
                 let r = self.random.next_float();
                 k.2 = -horizon_core::jmath::pow(f64::from(r), f64::from(1.0_f32 / k.1 as f32));
             }
-            self.kids.sort_by(|a, b| a.2.total_cmp(&b.2));
+            if self.kids.len() == 2 {
+                if self.kids[0].2.total_cmp(&self.kids[1].2).is_gt() {
+                    self.kids.swap(0, 1);
+                }
+            } else if self.kids.len() > 2 {
+                self.kids.sort_by(|a, b| a.2.total_cmp(&b.2));
+            }
         }
         for k in &mut self.kids {
             if !k.0.running() && k.0.try_start(m, cx) && !self.try_all {
@@ -853,12 +892,16 @@ impl Gate {
         true
     }
     fn tick_or_stop(&mut self, m: &mut Mob, cx: &mut Bx) {
+        let mut any_running = false;
         for k in &mut self.kids {
             if k.0.running() {
                 k.0.tick_or_stop(m, cx);
+                if k.0.running() {
+                    any_running = true;
+                }
             }
         }
-        if !self.kids.iter().any(|k| k.0.running()) {
+        if !any_running {
             self.do_stop(m, cx);
         }
     }
@@ -1346,13 +1389,15 @@ impl B {
                 if !mem(m).path.present() {
                     return false;
                 }
-                let Some(path) = m.ai.nav.path.clone() else {
-                    return false;
+                let (from, next) = {
+                    let Some(path) = m.ai.nav.path.as_ref() else {
+                        return false;
+                    };
+                    if path.next == 0 || path.is_done() {
+                        return false;
+                    }
+                    (path.nodes[path.next - 1], path.next_node())
                 };
-                if path.next == 0 || path.is_done() {
-                    return false;
-                }
-                let next = path.next_node();
                 if *last_node == Some(next) {
                     *cooldown = 20;
                 } else {
@@ -1362,7 +1407,6 @@ impl B {
                     }
                 }
                 *last_node = Some(next);
-                let from = path.nodes[path.next - 1];
                 interact_with_doors(m, cx, from, next);
                 true
             }
@@ -1415,40 +1459,36 @@ impl B {
                 true
             }
             B::FollowAdult { player, .. } => {
+                if !m.is_baby() {
+                    return false;
+                }
                 let mm = mem(m);
+                if mm.walk_target.present() {
+                    return false;
+                }
                 let adult = if player {
                     mm.nearest_visible_player.value()
                 } else {
                     mm.nearest_visible_adult.value()
                 };
                 let Some(adult) = adult else { return false };
-                if mm.walk_target.present() || !m.is_baby() {
-                    return false;
-                }
                 let Some(at) = cx.w.target_info(adult) else {
                     return false;
                 };
+                let is_axolotl = m.species() == Species::Axolotl;
                 // closerThan(adult, 17) && !closerThan(adult, 3)
                 let d = m.distance_sqr(at.position);
-                let min = if m.species() == Species::Axolotl {
-                    5.0
-                } else {
-                    3.0
-                };
+                let min = if is_axolotl { 5.0 } else { 3.0 };
                 if !(min * min..17.0 * 17.0).contains(&d) {
                     return false;
                 }
-                let speed = if m.species() == Species::Axolotl {
+                let speed = if is_axolotl {
                     axolotl_speed(m, true)
                 } else {
                     1.1
                 };
-                let close = if m.species() == Species::Axolotl {
-                    4
-                } else {
-                    2
-                };
-                let eyes = m.species() != Species::Axolotl;
+                let close = if is_axolotl { 4 } else { 2 };
+                let eyes = !is_axolotl;
                 let mm = mem(m);
                 mm.walk_target.set(WalkTarget {
                     target: Tracker::Entity {
@@ -1511,24 +1551,29 @@ impl B {
                 speed,
                 ..
             } => {
-                let still = path.is_some()
+                let walk = if !t.timed_out(now)
+                    && path.is_some()
                     && last_target.is_some()
-                    && mem(m)
+                    && !m.ai.nav.is_done()
+                {
+                    mem(m)
                         .walk_target
                         .value()
-                        .is_some_and(|walk| !m.ai.nav.is_done() && !reached(m, cx.w, &walk));
-                if t.timed_out(now) || !still {
+                        .filter(|walk| !reached(m, cx.w, walk))
+                } else {
+                    None
+                };
+                let Some(walk) = walk else {
                     self.do_stop(m, cx);
                     return;
-                }
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                };
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if m.ai.nav.path.is_some()
                     && let Some(last) = *last_target
-                    && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
                 {
                     let d = dist_sqr(now_target, last);
@@ -1566,12 +1611,12 @@ impl B {
                     self.do_stop(m, cx);
                     return;
                 };
-                let ok = cx.w.target_info(partner).is_some_and(|t| t.alive)
-                    && can_mate_with(m, cx.w, partner)
-                    && visible_contains(m, cx.w, partner)
-                    && now <= *spawn_at
+                let ok = now <= *spawn_at
                     && !is_panicking(m)
-                    && !partner_panicking(cx.w, partner);
+                    && !partner_panicking(cx.w, partner)
+                    && cx.w.target_info(partner).is_some_and(|t| t.alive)
+                    && can_mate_with(m, cx.w, partner)
+                    && visible_contains(m, cx.w, partner);
                 if !ok {
                     self.do_stop(m, cx);
                     return;
@@ -1666,14 +1711,18 @@ impl B {
                 }
             }
             B::LookAtTargetSink(t) => {
-                let visible = match mem(m).look_target.value() {
-                    Some(look) => tracker_visible(m, cx.w, look),
-                    None => false,
-                };
-                if t.timed_out(now) || !visible {
+                if t.timed_out(now) {
                     self.do_stop(m, cx);
-                } else if let Some(at) = mem(m).look_target.value().and_then(|l| l.position(cx.w)) {
-                    m.look_at(at);
+                    return;
+                }
+                if let Some(look) = mem(m).look_target.value()
+                    && tracker_visible(m, cx.w, look)
+                {
+                    if let Some(at) = look.position(cx.w) {
+                        m.look_at(at);
+                    }
+                } else {
+                    self.do_stop(m, cx);
                 }
             }
             B::FeelingHappy(t) | B::Scenting(t) | B::DoNothing(t) => {
@@ -1746,9 +1795,9 @@ impl B {
                 t, cooldown, path, ..
             } => {
                 t.running = false;
-                if let Some(walk) = mem(m).walk_target.value()
+                if m.ai.nav.stuck
+                    && let Some(walk) = mem(m).walk_target.value()
                     && !reached(m, cx.w, &walk)
-                    && m.ai.nav.stuck
                 {
                     *cooldown = cx.lr.next_int_bound(40).unwrap_or(0);
                 }
@@ -1854,6 +1903,7 @@ impl B {
     }
 }
 
+#[inline]
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1861,14 +1911,19 @@ fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
         _ => false,
     }
 }
+#[inline]
 fn dist_sqr(a: [i32; 3], b: [i32; 3]) -> i64 {
-    let d = |i: usize| i64::from(a[i] - b[i]);
-    d(0) * d(0) + d(1) * d(1) + d(2) * d(2)
+    let dx = i64::from(a[0] - b[0]);
+    let dy = i64::from(a[1] - b[1]);
+    let dz = i64::from(a[2] - b[2]);
+    dx * dx + dy * dy + dz * dz
 }
+#[inline]
 fn manhattan(a: [i32; 3], b: [i32; 3]) -> i32 {
     (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
+#[inline]
 fn swim_condition(m: &Mob) -> bool {
     m.fluids.water > m.fluid_jump_threshold() || m.fluids.in_lava
 }
@@ -1882,6 +1937,7 @@ fn tracker_visible(m: &mut Mob, w: &MobWorld, t: Tracker) -> bool {
     }
 }
 /// `MoveToTargetSink.reachedTarget`.
+#[inline]
 fn reached(m: &Mob, w: &MobWorld, walk: &WalkTarget) -> bool {
     walk.target
         .block(w)
@@ -1979,6 +2035,7 @@ fn can_mate_with(m: &Mob, w: &MobWorld, partner: Who) -> bool {
         && (m.species() != Species::Sniffer
             || sniffer::can_mate_state(sniffer::state(m)) && sniffer::can_mate_state(s.variant))
 }
+#[inline]
 fn partner_panicking(_w: &MobWorld, _partner: Who) -> bool {
     false
 }
@@ -2299,6 +2356,7 @@ enum AxolotlAction {
     StayWater,
     StayGround,
 }
+#[inline]
 fn axolotl_speed(m: &Mob, chase: bool) -> f32 {
     if m.fluids.in_water {
         if chase { 0.6 } else { 0.5 }
@@ -2367,12 +2425,29 @@ fn sense_axolotl_attackables(m: &mut Mob, w: &MobWorld) {
     let target = find_closest(m, w, |m, who| {
         let Who::Mob(id) = who else { return false };
         let Some(s) = w.seen(id) else { return false };
-        let id = format!("minecraft:{}", super::species::def(s.species).name);
+        let name = super::species::def(s.species).name;
+        const PREFIX: &[u8] = b"minecraft:";
+        let mut buf = [0u8; 64];
+        let id_owned;
+        let id: &str = if PREFIX.len() + name.len() <= buf.len() {
+            let n = PREFIX.len() + name.len();
+            buf[..PREFIX.len()].copy_from_slice(PREFIX);
+            buf[PREFIX.len()..n].copy_from_slice(name.as_bytes());
+            if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+                s
+            } else {
+                id_owned = format!("minecraft:{name}");
+                &id_owned
+            }
+        } else {
+            id_owned = format!("minecraft:{name}");
+            &id_owned
+        };
         super::axolotl::prey_eligible(
             m.distance_sqr(s.position),
             s.in_water,
-            w.data.entity_has("minecraft:axolotl_always_hostiles", &id),
-            w.data.entity_has("minecraft:axolotl_hunt_targets", &id),
+            w.data.entity_has("minecraft:axolotl_always_hostiles", id),
+            w.data.entity_has("minecraft:axolotl_hunt_targets", id),
             cooldown,
             s.alive && !s.playing_dead,
         )
@@ -2505,44 +2580,46 @@ fn axolotl_action(m: &mut Mob, cx: &mut Bx, action: AxolotlAction, until: &mut i
                 *until = cx.now + 22;
                 return true;
             }
-            let mut positions = Vec::new();
+            let mut found = None;
             // BlockPos.withinManhattan: distance, x, y, then positive/negative z.
-            for distance in 0..=18i32 {
+            'search: for distance in 0..=18i32 {
                 for x in -6..=6i32 {
+                    let rem = distance - x.abs();
+                    if rem < 0 {
+                        continue;
+                    }
                     for y in -6..=6i32 {
-                        let z = distance - x.abs() - y.abs();
+                        let z = rem - y.abs();
                         if !(0..=6).contains(&z) {
                             continue;
                         }
-                        positions.push([p[0] + x, p[1] + y, p[2] + z]);
-                        if z != 0 {
-                            positions.push([p[0] + x, p[1] + y, p[2] - z]);
+                        let count = if z != 0 { 2 } else { 1 };
+                        let pair = [[p[0] + x, p[1] + y, p[2] + z], [p[0] + x, p[1] + y, p[2] - z]];
+                        for &q in &pair[..count] {
+                            if (q[0] == p[0] && q[2] == p[2])
+                                || cx.w.fluid(q[0], q[1], q[2]) != crate::blocks::Fluid::Water
+                            {
+                                continue;
+                            }
+                            if cx.w.block_name(q[0], q[1], q[2]) != "minecraft:water" {
+                                continue;
+                            }
+                            if cx.w.block_name(q[0], q[1] + 1, q[2]).ends_with("air") {
+                                found = Some(q);
+                                break 'search;
+                            }
+                            if found.is_none() {
+                                let v = Vec3::new(
+                                    f64::from(q[0]) + 0.5,
+                                    f64::from(q[1]) + 0.5,
+                                    f64::from(q[2]) + 0.5,
+                                );
+                                if m.distance_sqr(v) >= 2.25 {
+                                    found = Some(q);
+                                }
+                            }
                         }
                     }
-                }
-            }
-            let mut found = None;
-            for q in positions {
-                if (q[0] == p[0] && q[2] == p[2])
-                    || cx.w.fluid(q[0], q[1], q[2]) != crate::blocks::Fluid::Water
-                {
-                    continue;
-                }
-                let name = cx.w.block_name(q[0], q[1], q[2]);
-                if name != "minecraft:water" {
-                    continue;
-                }
-                if cx.w.block_name(q[0], q[1] + 1, q[2]).ends_with("air") {
-                    found = Some(q);
-                    break;
-                }
-                let v = Vec3::new(
-                    f64::from(q[0]) + 0.5,
-                    f64::from(q[1]) + 0.5,
-                    f64::from(q[2]) + 0.5,
-                );
-                if found.is_none() && m.distance_sqr(v) >= 2.25 {
-                    found = Some(q);
                 }
             }
             if let Some(q) = found {

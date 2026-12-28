@@ -28,7 +28,8 @@
 //! Written from OptiFine's `random_entities.properties` and ETF's `RANDOM_GUIDE.md`; no mod's
 //! source was read.
 
-use std::collections::{BTreeMap, HashMap};
+use horizon_core::fast_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -39,7 +40,7 @@ use crate::random::{MAX_INDEX, Rules};
 /// Every texture a pack varies, by its atlas name.
 #[derive(Debug, Default)]
 pub struct RandomTextures {
-    entries: HashMap<String, Entry>,
+    entries: FxHashMap<String, Entry>,
     rules: Vec<Rules>,
     /// Different for every scan: choices made from another scan's rules are stale.
     generation: u64,
@@ -93,12 +94,13 @@ impl RandomTextures {
     }
 
     /// This scan's number, never 0 (the empty set's).
+    #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     fn scan_files(root: &Path) -> Self {
-        let mut found: HashMap<String, [Source; FOLDERS.len()]> = HashMap::new();
+        let mut found: FxHashMap<String, [Source; FOLDERS.len()]> = FxHashMap::default();
         let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
             return Self::default();
         };
@@ -119,7 +121,7 @@ impl RandomTextures {
             }
         }
         let mut out = Self::default();
-        let mut rules_by_file: HashMap<String, usize> = HashMap::new();
+        let mut rules_by_file: FxHashMap<String, usize> = FxHashMap::default();
         for (texture, sources) in &found {
             let Some(source) = sources
                 .iter()
@@ -155,9 +157,10 @@ impl RandomTextures {
                     .flatten()
                     .map(decode)
                     .unwrap_or_default();
+                let id = out.rules.len();
                 out.rules.push(Rules::parse(&Properties::parse(&text)));
-                rules_by_file.insert(file, out.rules.len() - 1);
-                out.rules.len() - 1
+                rules_by_file.insert(file, id);
+                id
             });
             out.entries.insert(
                 texture.clone(),
@@ -170,15 +173,18 @@ impl RandomTextures {
         out
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// The variants of the texture with this atlas name.
+    #[inline]
     pub fn get(&self, texture: &str) -> Option<&Entry> {
         self.entries.get(texture)
     }
 
+    #[inline]
     pub fn rules(&self, id: usize) -> &Rules {
         &self.rules[id]
     }
@@ -198,6 +204,7 @@ impl RandomTextures {
 impl Entry {
     /// The atlas name of variant `index`, or `None` for the texture itself: variant 0, 1 without
     /// a `<name>1.png`, and a variant whose file is missing.
+    #[inline]
     pub fn texture(&self, index: u32) -> Option<&str> {
         self.variants.get(&index).map(|v| v.name.as_str())
     }
@@ -224,7 +231,7 @@ pub(crate) fn decode(bytes: Vec<u8>) -> String {
 /// (`textures/entity/zombie/zombie2.png`) and own path there `own`: a texture's rules, or one of
 /// its variants.
 fn add(
-    found: &mut HashMap<String, [Source; FOLDERS.len()]>,
+    found: &mut FxHashMap<String, [Source; FOLDERS.len()]>,
     source: usize,
     ns: &str,
     inner: &str,
@@ -270,6 +277,7 @@ fn split_variant(stem: &str) -> Option<(&str, u32)> {
 }
 
 /// A path under `assets/<ns>/` as the entity atlas names it.
+#[inline]
 pub(crate) fn atlas_name(ns: &str, inner: &str) -> String {
     match inner.strip_prefix("textures/") {
         Some(path) if ns == "minecraft" => path.to_owned(),

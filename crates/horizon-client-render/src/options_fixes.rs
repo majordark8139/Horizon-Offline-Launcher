@@ -127,7 +127,7 @@ const LWJGL3: &[(i32, &str)] = &[
 /// `Integer.parseInt(String)`.
 pub fn java_parse_int(text: &str) -> Option<i32> {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
     text.parse::<i32>().ok()
@@ -158,9 +158,9 @@ fn java_number(text: &str) -> Option<Number<'_>> {
     let body = body.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(body);
     if body.is_empty()
         || !body
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
-        || !body.chars().any(|c| c.is_ascii_digit())
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-'))
+        || !body.bytes().any(|c| c.is_ascii_digit())
     {
         return None;
     }
@@ -238,11 +238,11 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
             let old = raw[&key].clone();
             if !old.starts_with("key.mouse") && !old.starts_with("scancode.") {
                 // substring(4) on a shorter value throws.
-                let rest: String = old.chars().skip(4).collect();
-                if old.chars().count() < 4 {
-                    return Err(FixFailed);
+                let mut chars = old.chars();
+                for _ in 0..4 {
+                    chars.next().ok_or(FixFailed)?;
                 }
-                raw.insert(key, format!("key.keyboard.{rest}"));
+                raw.insert(key, format!("key.keyboard.{}", chars.as_str()));
             }
         }
     }

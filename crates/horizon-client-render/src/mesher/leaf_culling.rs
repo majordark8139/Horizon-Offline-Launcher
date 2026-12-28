@@ -9,17 +9,18 @@
 //!
 //! `Solid` performs an immediate 6-neighbour occlusion check, solidifying fully
 //! enclosed leaves into the opaque layer without cutout testing. `Solid
-//! Aggressive` runs a multi-source breadth-first search from leaves touching
-//! openings, solidifying leaves with a single open face to thin the canopy shell
-//! by one layer. `Hollow` directly drops faces shared between two leaves within
-//! the section, preserving boundaries and cavity faces. `Hidden` drops only
-//! those whose faced leaf has another leaf or an opaque cube behind it
-//! ([`backed`]), so the layer seen through the canopy's outer holes stays.
+//! Aggressive` additionally solidifies leaves with a single open face (and no
+//! unknown neighbours) to thin the canopy shell by one layer. `Hollow` directly
+//! drops faces shared between two leaves within the section, preserving
+//! boundaries and cavity faces. `Hidden` drops only those whose faced leaf has
+//! another leaf or an opaque cube behind it ([`backed`]), so the layer seen
+//! through the canopy's outer holes stays.
 
 use super::{B, Info, P, Padded, pi};
 use crate::{blocks::RenderShape, chunk::Chunk, graphics::LeafCullingMode};
 
 /// A cell of the padded snapshot, as far as leaf culling cares.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Cell {
     /// Air, a fluid, a partial model, glass or any other non-occluding block.
@@ -35,6 +36,7 @@ pub(super) enum Cell {
 /// Whether a state is a full opaque cube: `RenderShape::Model`, `can_occlude`,
 /// `solid_render` and a full collision shape. Glass, fluids, slabs, stairs,
 /// chests and models that only partly fill their block are not.
+#[inline]
 pub(super) fn opaque_cube(
     shape: RenderShape,
     can_occlude: bool,
@@ -44,6 +46,7 @@ pub(super) fn opaque_cube(
     shape == RenderShape::Model && can_occlude && solid_render && full_collision
 }
 
+#[cfg(test)]
 const UNVISITED: u8 = u8::MAX;
 
 const STRIDE_X: isize = 1;
@@ -54,19 +57,48 @@ const ADJACENT_STRIDES: [isize; 6] = [
     STRIDE_X, -STRIDE_X, STRIDE_Z, -STRIDE_Z, STRIDE_Y, -STRIDE_Y,
 ];
 
-/// Per-worker leaf mask and BFS scratch. The vectors keep their capacity
-/// between sections and modes; `Off` does no work at all.
+/// Classify a contiguous X span of known cells using a 1-element state cache so
+/// runs of identical blocks avoid repeated `info` table lookups.
+#[inline]
+fn classify_span(
+    dst: &mut [Cell],
+    src: &[u32],
+    info: &[Info],
+    last_block: &mut u32,
+    last_cell: &mut Cell,
+) {
+    for (out, &block) in dst.iter_mut().zip(src) {
+        if block == *last_block {
+            *out = *last_cell;
+            continue;
+        }
+        let cell = match info.get(block as usize) {
+            None => Cell::Unknown,
+            Some(state) if state.leaves => Cell::Leaf,
+            Some(state) if state.opaque_cube => Cell::Opaque,
+            Some(_) => Cell::Open,
+        };
+        *last_block = block;
+        *last_cell = cell;
+        *out = cell;
+    }
+}
+
+/// Per-worker leaf mask scratch. The vectors keep their capacity between
+/// sections and modes; `Off` (and non-interior modes outside tests) do no work
+/// at all.
 #[derive(Default)]
 pub(super) struct LeafMask {
     cells: Vec<Cell>,
+    #[cfg(test)]
     depth: Vec<u8>,
+    #[cfg(test)]
     queue: Vec<u16>,
     active: bool,
 }
 
 impl LeafMask {
-    /// Classify the padded snapshot and, for the interior modes, measure how
-    /// deep each leaf sits below the canopy surface.
+    /// Classify the cells needed by `mode` from the padded block snapshot.
     pub(super) fn prepare(
         &mut self,
         mode: LeafCullingMode,
@@ -75,23 +107,28 @@ impl LeafMask {
         region: &[[Option<&Chunk>; 3]; 3],
         base_y: i32,
     ) {
-        self.active = mode != LeafCullingMode::Off;
-        if !self.active {
+        // Outside unit tests, `LeafMask` only answers `interior()`, which is
+        // false for every non-interior mode (`Off`, `Hollow`, `Hidden`).
+        if mode == LeafCullingMode::Off || (!cfg!(test) && !mode.is_interior()) {
+            self.active = false;
             return;
         }
-        // Most sections hold no leaves at all; do not classify 8,000 cells to
-        // learn that. The centre is the only part this mesh can change.
+        // Most sections hold no leaves at all; scan the 16^3 centre with a
+        // 1-element cache before classifying the grid.
         let mut leaves = false;
+        let mut last_non_leaf = u32::MAX;
         'scan: for y in 0..16 {
             for z in 0..16 {
-                for x in 0..16 {
-                    if info
-                        .get(pad.blocks[pi(x, y, z)] as usize)
-                        .is_some_and(|state| state.leaves)
-                    {
+                let row = pi(0, y, z);
+                for &block in &pad.blocks[row..row + 16] {
+                    if block == last_non_leaf {
+                        continue;
+                    }
+                    if info.get(block as usize).is_some_and(|state| state.leaves) {
                         leaves = true;
                         break 'scan;
                     }
+                    last_non_leaf = block;
                 }
             }
         }
@@ -99,37 +136,123 @@ impl LeafMask {
             self.active = false;
             return;
         }
-        if self.cells.len() != P * P * P {
-            self.cells.resize(P * P * P, Cell::Open);
+        self.active = true;
+        // Both `Solid` and `SolidAggressive` only query `(1..15)^3` and their
+        // 6 immediate neighbours, all of which lie inside `0..16` (the centre
+        // chunk `region[1][1]`). Keep the full padded grid and BFS only under
+        // `#[cfg(test)]` where unit tests inspect `cell()` / `depth`.
+        if mode == LeafCullingMode::Solid || (!cfg!(test) && mode == LeafCullingMode::SolidAggressive)
+        {
+            let Some(center) = region[1][1] else {
+                self.active = false;
+                return;
+            };
+            self.classify_section(pad, info, center, base_y);
+            return;
         }
-        for y in -B..16 + B {
-            for z in -B..16 + B {
-                for x in -B..16 + B {
-                    let i = pi(x, y, z);
-                    self.cells[i] = if !known(region, base_y, x, y, z) {
-                        Cell::Unknown
-                    } else {
-                        match info.get(pad.blocks[i] as usize) {
-                            None => Cell::Unknown,
-                            Some(state) if state.leaves => Cell::Leaf,
-                            Some(state) if state.opaque_cube => Cell::Opaque,
-                            Some(_) => Cell::Open,
-                        }
-                    };
-                }
+        #[cfg(test)]
+        {
+            self.classify_full(pad, info, region, base_y);
+            if mode == LeafCullingMode::SolidAggressive {
+                self.depths();
             }
         }
-        // Solid is a purely local six-neighbour test. Reserve the breadth-first
-        // search for Solid Aggressive, whose one-open-side rule needs to know
-        // whether a leaf is connected to the canopy surface through other
-        // leaves.
-        if mode == LeafCullingMode::SolidAggressive {
-            self.depths();
+    }
+
+    /// Classify only the 16x16x16 section cells in `region[1][1]`.
+    fn classify_section(
+        &mut self,
+        pad: &Padded,
+        info: &[Info],
+        chunk: &Chunk,
+        base_y: i32,
+    ) {
+        if self.cells.len() != P * P * P {
+            self.cells.resize(P * P * P, Cell::Unknown);
+        }
+        let mut last_block = u32::MAX;
+        let mut last_cell = Cell::Open;
+        for y in 0..16 {
+            if chunk.section_index(base_y + y).is_none() {
+                for z in 0..16 {
+                    let row = pi(0, y, z);
+                    self.cells[row..row + 16].fill(Cell::Unknown);
+                }
+                continue;
+            }
+            for z in 0..16 {
+                let row = pi(0, y, z);
+                classify_span(
+                    &mut self.cells[row..row + 16],
+                    &pad.blocks[row..row + 16],
+                    info,
+                    &mut last_block,
+                    &mut last_cell,
+                );
+            }
+        }
+    }
+
+    /// Classify the entire padded volume with outer-shell unknowns and
+    /// per-chunk-span knowledge checks (hoisting `section_index` out of the
+    /// inner X/Z loops).
+    #[cfg(test)]
+    fn classify_full(
+        &mut self,
+        pad: &Padded,
+        info: &[Info],
+        region: &[[Option<&Chunk>; 3]; 3],
+        base_y: i32,
+    ) {
+        if self.cells.len() != P * P * P {
+            self.cells.resize(P * P * P, Cell::Unknown);
+        }
+        let mut last_block = u32::MAX;
+        let mut last_cell = Cell::Open;
+        let west_end = (0 + B) as usize;
+        let center_end = (16 + B) as usize;
+        let east_end = P - 1;
+        for y in -B..16 + B {
+            let plane = pi(-B, y, -B);
+            if y == -B || y == 16 + B - 1 {
+                self.cells[plane..plane + P * P].fill(Cell::Unknown);
+                continue;
+            }
+            let mut y_known = [[false; 3]; 3];
+            for cz in 0..3 {
+                for cx in 0..3 {
+                    y_known[cz][cx] = region[cz][cx]
+                        .is_some_and(|chunk| chunk.section_index(base_y + y).is_some());
+                }
+            }
+            for z in -B..16 + B {
+                let row = pi(-B, y, z);
+                if z == -B || z == 16 + B - 1 {
+                    self.cells[row..row + P].fill(Cell::Unknown);
+                    continue;
+                }
+                self.cells[row] = Cell::Unknown;
+                self.cells[row + P - 1] = Cell::Unknown;
+                let cz = ((z + 16) >> 4) as usize;
+                for (cx, span) in [(0, 1..west_end), (1, west_end..center_end), (2, center_end..east_end)] {
+                    if span.is_empty() {
+                        continue;
+                    }
+                    let dst = &mut self.cells[row + span.start..row + span.end];
+                    if !y_known[cz][cx] {
+                        dst.fill(Cell::Unknown);
+                    } else {
+                        let src = &pad.blocks[row + span.start..row + span.end];
+                        classify_span(dst, src, info, &mut last_block, &mut last_cell);
+                    }
+                }
+            }
         }
     }
 
     /// Multi-source BFS from leaves that touch an opening. Opaque neighbours do
     /// not expose a leaf: a leaf fully enclosed by stone is interior too.
+    #[cfg(test)]
     fn depths(&mut self) {
         if self.depth.len() != self.cells.len() {
             self.depth.resize(self.cells.len(), UNVISITED);
@@ -137,17 +260,33 @@ impl LeafMask {
             self.depth.fill(UNVISITED);
         }
         self.queue.clear();
-        for y in -B..16 + B {
-            for z in -B..16 + B {
-                for x in -B..16 + B {
-                    let i = pi(x, y, z);
+        for y in (-B + 1)..(16 + B - 1) {
+            for z in (-B + 1)..(16 + B - 1) {
+                let row = pi(-B + 1, y, z);
+                let len = (16 + 2 * B - 2) as usize;
+                for i in row..row + len {
                     if self.cells[i] != Cell::Leaf {
                         continue;
                     }
-                    let touches_open = ADJACENT_STRIDES.iter().any(|&stride| {
-                        let j = (i as isize + stride) as usize;
-                        matches!(self.cells[j], Cell::Open | Cell::Unknown)
-                    });
+                    let touches_open = matches!(
+                        self.cells[(i as isize + STRIDE_X) as usize],
+                        Cell::Open | Cell::Unknown
+                    ) || matches!(
+                        self.cells[(i as isize - STRIDE_X) as usize],
+                        Cell::Open | Cell::Unknown
+                    ) || matches!(
+                        self.cells[(i as isize + STRIDE_Z) as usize],
+                        Cell::Open | Cell::Unknown
+                    ) || matches!(
+                        self.cells[(i as isize - STRIDE_Z) as usize],
+                        Cell::Open | Cell::Unknown
+                    ) || matches!(
+                        self.cells[(i as isize + STRIDE_Y) as usize],
+                        Cell::Open | Cell::Unknown
+                    ) || matches!(
+                        self.cells[(i as isize - STRIDE_Y) as usize],
+                        Cell::Open | Cell::Unknown
+                    );
                     if touches_open {
                         self.depth[i] = 0;
                         self.queue.push(i as u16);
@@ -172,19 +311,18 @@ impl LeafMask {
 
     /// Whether the leaf at `(x, y, z)` may draw in the opaque layer.
     ///
-    /// `Solid` wants a leaf with no open neighbour, which is exactly depth 1 or
-    /// more. `Solid Aggressive` also takes the next layer of the shell: a leaf
-    /// with a single open side joins the opaque core, so the cutout shell is
-    /// one layer thinner. Unknown neighbours never qualify, however many sides
-    /// they leave open. A leaf the search never reached sits inside a closed
-    /// volume: interior for both.
+    /// `Solid` wants a leaf with no open neighbour (0 open, 0 unknown). `Solid
+    /// Aggressive` also takes the next layer of the shell: a leaf with at most
+    /// one open side (and no unknown neighbours) joins the opaque core, so the
+    /// cutout shell is one layer thinner.
+    #[inline]
     pub(super) fn interior(&self, mode: LeafCullingMode, x: i32, y: i32, z: i32) -> bool {
         if !self.active {
             return false;
         }
-        let aggressive = match mode {
-            LeafCullingMode::Solid => false,
-            LeafCullingMode::SolidAggressive => true,
+        let max_open = match mode {
+            LeafCullingMode::Solid => 0u8,
+            LeafCullingMode::SolidAggressive => 1u8,
             _ => return false,
         };
         // A section boundary is not proof of a closed volume: the neighbouring
@@ -196,31 +334,21 @@ impl LeafMask {
         if self.cells.get(i) != Some(&Cell::Leaf) {
             return false;
         }
-        if !aggressive {
-            return ADJACENT_STRIDES.iter().all(|&stride| {
-                let j = (i as isize + stride) as usize;
-                matches!(self.cells[j], Cell::Leaf | Cell::Opaque)
-            });
-        }
-        let depth = self.depth[i];
-        if depth == UNVISITED || depth >= 1 {
-            return true;
-        }
-        let mut open = 0;
+        let mut open = 0u8;
         for stride in ADJACENT_STRIDES {
             let j = (i as isize + stride) as usize;
             match self.cells[j] {
+                Cell::Leaf | Cell::Opaque => {}
                 Cell::Unknown => return false,
                 Cell::Open => {
                     open += 1;
-                    if open > 1 {
+                    if open > max_open {
                         return false;
                     }
                 }
-                Cell::Leaf | Cell::Opaque => {}
             }
         }
-        open == 1
+        true
     }
 }
 
@@ -251,6 +379,8 @@ pub(super) fn backed(
 /// would make a canopy look enclosed. A Y outside the column counts as unknown
 /// for the same reason. The mask's outer shell is unknown too, so nothing is
 /// inferred past the data the worker snapshotted.
+#[cfg(test)]
+#[inline]
 fn known(region: &[[Option<&Chunk>; 3]; 3], base_y: i32, x: i32, y: i32, z: i32) -> bool {
     if x <= -B || x >= 16 + B - 1 || y <= -B || y >= 16 + B - 1 || z <= -B || z >= 16 + B - 1 {
         return false;

@@ -2,11 +2,11 @@
 //! metadata), buttons, sliders, tiled menu backgrounds, separators and the
 //! EditBox text field with vanilla cursor, selection and scrolling.
 use crate::{
+    fast_hash::FxHashMap,
     hud::{HudAtlas, HudBatch, Rect, rgba},
     text::Text,
 };
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::RwLock,
     time::Instant,
@@ -23,7 +23,7 @@ struct NineSlice {
     stretch_inner: bool,
 }
 /// Nine-slice scaling from `.png.mcmeta` files.
-static NINE_SLICE: RwLock<Option<HashMap<String, NineSlice>>> = RwLock::new(None);
+static NINE_SLICE: RwLock<Option<FxHashMap<String, NineSlice>>> = RwLock::new(None);
 
 /// A `gui.scaling` section of type `nine_slice`.
 fn parse_nine_slice(v: &serde_json::Value) -> Option<NineSlice> {
@@ -60,14 +60,14 @@ pub fn load_metadata(root: &Path) {
 /// The GUI sprites' nine-slice metadata of a resource root, read off the
 /// render thread by a pack reload ([`read_metadata`]) and put in use with
 /// [`set_metadata`].
-pub struct UiMetadata(HashMap<String, NineSlice>);
+pub struct UiMetadata(FxHashMap<String, NineSlice>);
 /// Puts read metadata in use ([`load_metadata`] in two halves).
 pub fn set_metadata(metadata: UiMetadata) {
     *NINE_SLICE.write().unwrap_or_else(|e| e.into_inner()) = Some(metadata.0);
 }
 /// Reads the metadata [`load_metadata`] puts in use, without putting it in use.
 pub fn read_metadata(root: &Path) -> UiMetadata {
-    let mut map = HashMap::new();
+    let mut map = FxHashMap::default();
     let base = root.join("assets/minecraft/textures");
     let sprites = base.join("gui/sprites");
     // A prepared root's: from its data file, without listing the disk.
@@ -97,7 +97,7 @@ pub fn read_metadata(root: &Path) -> UiMetadata {
         }
     };
     for p in files {
-        let name = p.to_string_lossy().into_owned();
+        let name = p.to_string_lossy();
         let Some(stripped) = name.strip_suffix(".png.mcmeta") else {
             continue;
         };
@@ -120,6 +120,7 @@ pub fn read_metadata(root: &Path) -> UiMetadata {
     UiMetadata(map)
 }
 /// The sprite's nine-slice metadata, when its `.png.mcmeta` has any.
+#[inline]
 fn nine_slice_metadata(sprite: &str) -> Option<NineSlice> {
     NINE_SLICE
         .read()
@@ -129,15 +130,16 @@ fn nine_slice_metadata(sprite: &str) -> Option<NineSlice> {
 }
 /// The sprite's nine-slice metadata; without any (no resources loaded), its
 /// GUI size and the widgets' usual borders.
+#[inline]
 fn scaling(sprite: &str, r: &Rect) -> NineSlice {
-    nine_slice_metadata(sprite).unwrap_or(NineSlice {
+    nine_slice_metadata(sprite).unwrap_or_else(|| NineSlice {
         width: r.w,
         height: r.h,
         border: match sprite {
             "horizon/jei/button_enabled_v2"
             | "horizon/jei/button_disabled_v2"
-            | "horizon/jei/button_highlight_v2" => [6; 4],
-            "horizon/jei/search_background_v2" => [6; 4],
+            | "horizon/jei/button_highlight_v2"
+            | "horizon/jei/search_background_v2" => [6; 4],
             "gui/sprites/widget/button"
             | "gui/sprites/widget/button_highlighted"
             | "gui/sprites/widget/button_disabled" => [3; 4],
@@ -149,10 +151,9 @@ fn scaling(sprite: &str, r: &Rect) -> NineSlice {
         stretch_inner: false,
     })
 }
-/// The region `[x, y, w, h]` of a sprite `size` GUI pixels large, in its
-/// own units (`TextureAtlasSprite.getU(x / width)`).
-fn sub(r: Rect, size: [f32; 2], [x, y, w, h]: [f32; 4]) -> Rect {
-    let (du, dv) = ((r.u1 - r.u0) / size[0], (r.v1 - r.v0) / size[1]);
+/// The region `[x, y, w, h]` of a sprite with precomputed UV scale `(du, dv)`.
+#[inline]
+fn sub_uv(r: Rect, du: f32, dv: f32, [x, y, w, h]: [f32; 4]) -> Rect {
     Rect {
         u0: r.u0 + x * du,
         v0: r.v0 + y * dv,
@@ -162,30 +163,74 @@ fn sub(r: Rect, size: [f32; 2], [x, y, w, h]: [f32; 4]) -> Rect {
         h: h as u32,
     }
 }
-/// `blitTiledSprite`: `src` (a region of a sprite `size` large, in its
-/// units) repeated over `dst` from its top left, the last row and column cut.
-fn tile(batch: &mut HudBatch, r: Rect, size: [f32; 2], src: [f32; 4], dst: [f32; 4], color: u32) {
+/// `blitTiledSprite` with precomputed UV scale `(du, dv)`.
+fn tile_uv(
+    batch: &mut HudBatch,
+    r: Rect,
+    du: f32,
+    dv: f32,
+    src: [f32; 4],
+    dst: [f32; 4],
+    color: u32,
+) {
     let [sx, sy, sw, sh] = src;
     let [dx, dy, dw, dh] = dst;
     if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 {
         return;
     }
+    let u0 = r.u0 + sx * du;
+    let v0 = r.v0 + sy * dv;
+    let full_u1 = r.u0 + (sx + sw) * du;
+    let full_w_u32 = sw as u32;
     let mut y = 0.0;
     while y < dh {
         let h = sh.min(dh - y);
+        let v1 = r.v0 + (sy + h) * dv;
+        let h_u32 = h as u32;
         let mut x = 0.0;
         while x < dw {
-            let w = sw.min(dw - x);
-            batch.rect_uv(dx + x, dy + y, w, h, sub(r, size, [sx, sy, w, h]), color);
+            let rem_x = dw - x;
+            let (w, u1, w_u32) = if sw <= rem_x {
+                (sw, full_u1, full_w_u32)
+            } else {
+                (rem_x, r.u0 + (sx + rem_x) * du, rem_x as u32)
+            };
+            batch.rect_uv(
+                dx + x,
+                dy + y,
+                w,
+                h,
+                Rect {
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                    w: w_u32,
+                    h: h_u32,
+                },
+                color,
+            );
             x += sw;
         }
         y += sh;
     }
 }
+/// `blitTiledSprite`: `src` (a region of a sprite `size` large, in its
+/// units) repeated over `dst` from its top left, the last row and column cut.
+#[inline]
+fn tile(batch: &mut HudBatch, r: Rect, size: [f32; 2], src: [f32; 4], dst: [f32; 4], color: u32) {
+    if src[2] <= 0.0 || src[3] <= 0.0 || dst[2] <= 0.0 || dst[3] <= 0.0 {
+        return;
+    }
+    let du = (r.u1 - r.u0) / size[0];
+    let dv = (r.v1 - r.v0) / size[1];
+    tile_uv(batch, r, du, dv, src, dst, color);
+}
 /// `GuiGraphicsExtractor.blitNineSlicedSprite`: the corners at their size,
 /// the edges and centre tiled (or stretched with `stretch_inner`), all in
 /// the sprite's `gui.scaling` units, so a high-resolution pack's sprite draws
 /// as the default one does.
+#[inline]
 pub fn nine_slice(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -203,6 +248,7 @@ pub fn nine_slice(
 /// `GuiGraphicsExtractor.blitSprite`: a sprite over `w` × `h` as its
 /// `gui.scaling` says, nine-sliced, or stretched when it has no metadata.
 /// (`tile`, which no vanilla sprite uses, isn't read yet: it stretches.)
+#[inline]
 pub fn blit_sprite(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -217,6 +263,7 @@ pub fn blit_sprite(
         draw_sprite(batch, *r, nine_slice_metadata(sprite), [x, y, w, h], color);
     }
 }
+#[inline]
 fn draw_sprite(
     batch: &mut HudBatch,
     r: Rect,
@@ -236,8 +283,9 @@ fn draw_nine_slice(
     [x, y, w, h]: [f32; 4],
     color: u32,
 ) {
-    let size = [n.width as f32, n.height as f32];
-    let [sw, sh] = size;
+    let [sw, sh] = [n.width as f32, n.height as f32];
+    let du = (r.u1 - r.u0) / sw;
+    let dv = (r.v1 - r.v0) / sh;
     let [l, t, rr, b] = n.border.map(|v| v as f32);
     let (half_w, half_h) = ((w / 2.0).floor(), (h / 2.0).floor());
     let (l, rr, t, b) = (l.min(half_w), rr.min(half_w), t.min(half_h), b.min(half_h));
@@ -249,7 +297,7 @@ fn draw_nine_slice(
                 dst[1],
                 dst[2],
                 dst[3],
-                sub(r, size, [tx, ty, dst[2], dst[3]]),
+                sub_uv(r, du, dv, [tx, ty, dst[2], dst[3]]),
                 color,
             );
         }
@@ -260,9 +308,9 @@ fn draw_nine_slice(
             return;
         }
         if n.stretch_inner {
-            batch.rect_uv(dst[0], dst[1], dst[2], dst[3], sub(r, size, src), color);
+            batch.rect_uv(dst[0], dst[1], dst[2], dst[3], sub_uv(r, du, dv, src), color);
         } else {
-            tile(batch, r, size, src, dst, color);
+            tile_uv(batch, r, du, dv, src, dst, color);
         }
     };
     if w == sw && h == sh {
@@ -294,6 +342,7 @@ fn draw_nine_slice(
     inner(batch, [x + w - rr, y + t, rr, ch], [sw - rr, t, rr, sch]);
 }
 /// Repeat a whole texture with each copy drawn `size` GUI pixels square.
+#[inline]
 pub fn tiled(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -308,6 +357,7 @@ pub fn tiled(
     tiled_sized(batch, atlas, sprite, x, y, w, h, [size, size], color);
 }
 /// Repeat a texture using its width and height in GUI pixels.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn tiled_sized(
     batch: &mut HudBatch,
@@ -320,7 +370,7 @@ pub fn tiled_sized(
     size: [f32; 2],
     color: u32,
 ) {
-    let Some(r) = atlas.sprites.get(sprite).copied() else {
+    let Some(&r) = atlas.sprites.get(sprite) else {
         return;
     };
     tile(
@@ -348,12 +398,14 @@ pub fn text_scaled(
         v.pos = [x + v.pos[0] * scale, y + v.pos[1] * scale];
     }
 }
+#[inline]
 pub fn hovered(cursor: (f32, f32), x: f32, y: f32, w: f32, h: f32) -> bool {
     cursor.0 >= x && cursor.0 < x + w && cursor.1 >= y && cursor.1 < y + h
 }
 /// `TextAlignment.CENTER.calculateLeft` at the box's integer centre:
 /// `x + w / 2 - width / 2`. Flooring `(w - width) / 2` sits odd-width labels
 /// one pixel left of vanilla when `w` is even.
+#[inline]
 fn centered_left(x: f32, w: f32, width: f32) -> f32 {
     x + (w / 2.0).floor() - (width / 2.0).floor()
 }
@@ -377,21 +429,26 @@ pub fn centered_text(
     } else {
         // Clip by characters: vanilla clips nothing here, but a title is as
         // wide as the window.
-        let mut shown = Text::empty();
+        let limit = w - 2.0;
         let mut used = 0.0;
-        for (i, (c, s)) in text.chars().enumerate() {
+        let mut count = 0;
+        for (c, s) in text.chars() {
             used += atlas.font.advance(c, s);
-            if used > w - 2.0 {
+            if used > limit {
                 break;
             }
-            shown.push(text.slice(i, i + 1));
+            count += 1;
         }
-        batch.text_styled(atlas, &shown, x + 1.0, y, color, true);
+        if count > 0 {
+            let shown = text.slice(0, count);
+            batch.text_styled(atlas, &shown, x + 1.0, y, color, true);
+        }
     }
 }
 /// `ActiveTextCollector.defaultScrollingHelper`'s slide: a label `overflow`
 /// pixels too wide moves from its end back to its start and out again, one
 /// sine period every `max(overflow * 0.5, 3)` seconds of `Util.getMillis`.
+#[inline]
 fn scroll_offset(overflow: f32, now_ms: i64) -> f64 {
     let period = (f64::from(overflow) * 0.5).max(3.0);
     let seconds = now_ms as f64 / 1000.0;
@@ -401,6 +458,7 @@ fn scroll_offset(overflow: f32, now_ms: i64) -> f64 {
 }
 
 /// Where an overflowing label's left edge is drawn: `left - (int) pos`.
+#[inline]
 fn scrolled_left(left: f32, overflow: f32, now_ms: i64) -> f32 {
     left - scroll_offset(overflow, now_ms) as i32 as f32
 }
@@ -409,6 +467,7 @@ fn scrolled_left(left: f32, overflow: f32, now_ms: i64) -> f32 {
 /// draws it, at `now_ms`: centred between `left` and `right` when it fits,
 /// else drawn from the left and slid (`defaultScrollingHelper`) inside the
 /// widget's box. `y` is the label's top line.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn scrolling_text_at(
     batch: &mut HudBatch,
@@ -427,6 +486,43 @@ pub fn scrolling_text_at(
     scrolling_text_around_at(
         batch, atlas, text, center_x, left, right, top, bottom, y, now_ms, color,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scrolling_text_around_impl(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    text: &Text,
+    center_x: f32,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    y: f32,
+    now_ms: impl FnOnce() -> i64,
+    color: u32,
+) {
+    let text = text.resolved();
+    let width = atlas.font.width_text(&text);
+    let room = right - left;
+    if width <= room {
+        let half = (width / 2.0).floor();
+        let text_x = center_x.max(left + half).min(right - half);
+        batch.text_styled(atlas, &text, text_x - half, y, color, true);
+        return;
+    }
+    // Scissored to the widget: what does not fit is read as the label
+    // slides, never dropped.
+    let start = batch.vertices.len();
+    batch.text_styled(
+        atlas,
+        &text,
+        scrolled_left(left, width - room, now_ms()),
+        y,
+        color,
+        true,
+    );
+    batch.clip_since(start, left, top, right, bottom);
 }
 
 /// [`scrolling_text_at`] around an explicit `center_x`
@@ -450,30 +546,23 @@ pub fn scrolling_text_around_at(
     now_ms: i64,
     color: u32,
 ) {
-    let text = text.resolved();
-    let width = atlas.font.width_text(&text);
-    let room = right - left;
-    if width <= room {
-        let half = (width / 2.0).floor();
-        let text_x = center_x.max(left + half).min(right - half);
-        batch.text_styled(atlas, &text, text_x - half, y, color, true);
-        return;
-    }
-    // Scissored to the widget: what does not fit is read as the label
-    // slides, never dropped.
-    let start = batch.vertices.len();
-    batch.text_styled(
+    scrolling_text_around_impl(
+        batch,
         atlas,
-        &text,
-        scrolled_left(left, width - room, now_ms),
+        text,
+        center_x,
+        left,
+        right,
+        top,
+        bottom,
         y,
+        || now_ms,
         color,
-        true,
     );
-    batch.clip_since(start, left, top, right, bottom);
 }
 
 /// [`scrolling_text_at`] at `Util.getMillis`.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn scrolling_text(
     batch: &mut HudBatch,
@@ -486,16 +575,18 @@ pub fn scrolling_text(
     y: f32,
     color: u32,
 ) {
-    scrolling_text_at(
+    let center_x = left + ((right - left) / 2.0).floor();
+    scrolling_text_around_impl(
         batch,
         atlas,
         text,
+        center_x,
         left,
         right,
         top,
         bottom,
         y,
-        crate::hud_overlays::now_ms(),
+        crate::hud_overlays::now_ms,
         color,
     );
 }
@@ -543,9 +634,16 @@ pub fn button(
     active: bool,
     hover: bool,
 ) {
-    button_as(batch, atlas, x, y, w, h, label, active, hover, |rect| {
-        crate::widgets::Narratable::button(label.plain(), rect, active)
-    });
+    button_with_room(
+        batch,
+        atlas,
+        [x, y, w, h],
+        label,
+        active,
+        hover,
+        0.0,
+        |plain, rect| crate::widgets::Narratable::button(plain, rect, active),
+    );
 }
 /// A [`button`] with a job on its screen: its controller button and glyph come from `action`, so
 /// a new screen gets them by drawing this for its Done, Back, Cancel or Apply.
@@ -576,7 +674,7 @@ pub fn action_button(
         active,
         hover,
         room,
-        |rect| crate::widgets::Narratable::button(label.plain(), rect, active),
+        |plain, rect| crate::widgets::Narratable::button(plain, rect, active),
     );
 }
 /// A [`button`] that vanilla narrates as another widget (a `CycleButton`, a
@@ -603,7 +701,7 @@ pub fn button_as(
         active,
         hover,
         0.0,
-        narration,
+        |_, rect| narration(rect),
     );
 }
 /// A button whose label keeps `room` free at its left.
@@ -616,15 +714,16 @@ fn button_with_room(
     active: bool,
     hover: bool,
     room: f32,
-    narration: impl FnOnce([f32; 4]) -> crate::widgets::Narratable,
+    narration: impl FnOnce(String, [f32; 4]) -> crate::widgets::Narratable,
 ) {
     let plain = label.plain();
-    crate::widgets::record(&plain, [x, y, w, h], active);
+    let rect = [x, y, w, h];
+    crate::widgets::record(&plain, rect, active);
     // An icon button has no label to record, and A presses it all the same.
     if active && plain.trim().is_empty() {
-        crate::widgets::target([x, y, w, h]);
+        crate::widgets::target(rect);
     }
-    crate::widgets::narratable(|| narration([x, y, w, h]).hovered(hover));
+    crate::widgets::narratable(move || narration(plain, rect).hovered(hover));
     crate::widgets::widget_cursor(hover, active);
     let sprite = if !active {
         "gui/sprites/widget/button_disabled"
@@ -640,7 +739,7 @@ fn button_with_room(
         rgba(160, 160, 160, 255)
     };
     // Centred on the button, as the title's are, and only moved out from under a glyph.
-    scrolling_text_around_at(
+    scrolling_text_around_impl(
         batch,
         atlas,
         label,
@@ -650,7 +749,7 @@ fn button_with_room(
         y,
         y + h,
         y + ((h - 8.0) / 2.0).floor(),
-        crate::hud_overlays::now_ms(),
+        crate::hud_overlays::now_ms,
         color,
     );
 }
@@ -692,14 +791,16 @@ pub fn slider_ext(
         value,
         track: [x + 4.0, w - 8.0],
     };
+    let rect = [x, y, w, 20.0];
     // The control socket's widget tree (`ui`): its label and value.
-    crate::widgets::record_as(&label.plain(), [x, y, w, 20.0], active, kind);
-    crate::widgets::narratable(|| {
-        crate::widgets::Narratable::slider(label.plain(), [x, y, w, 20.0], active).hovered(hover)
+    let plain = label.plain();
+    crate::widgets::record_as(&plain, rect, active, kind);
+    crate::widgets::narratable(move || {
+        crate::widgets::Narratable::slider(plain, rect, active).hovered(hover)
     });
     if active {
         // A controller's D-pad can focus it (Horizon's controller support).
-        crate::widgets::target_as([x, y, w, 20.0], kind);
+        crate::widgets::target_as(rect, kind);
     }
     let (track, handle) = slider_sprites_ext(hover, active, focused, can_change_value, dragging);
     nine_slice(batch, atlas, track, x, y, w, 20.0, u32::MAX);
@@ -737,6 +838,7 @@ fn slider_sprites(hover: bool, active: bool, dragging: bool) -> (&'static str, &
 
 /// Track and handle sprites: the track outline shows while dragged or focused with
 /// keyboard navigation (!can_change_value), hovering or editing highlights the handle.
+#[inline]
 fn slider_sprites_ext(
     hover: bool,
     active: bool,
@@ -757,6 +859,7 @@ fn slider_sprites_ext(
     (track, handle)
 }
 /// Slider value for a click at `cx` (AbstractSliderButton.setValueFromMouse).
+#[inline]
 pub fn slider_value(x: f32, w: f32, cx: f32) -> f32 {
     ((cx - (x + 4.0)) / (w - 8.0)).clamp(0.0, 1.0)
 }
@@ -776,8 +879,15 @@ pub fn menu_background(
     } else {
         "gui/menu_background"
     };
-    if atlas.sprites.contains_key(sprite) {
-        tiled(batch, atlas, sprite, x, y, w, h, 32.0, u32::MAX);
+    if let Some(&r) = atlas.sprites.get(sprite) {
+        tile(
+            batch,
+            r,
+            [32.0, 32.0],
+            [0.0, 0.0, 32.0, 32.0],
+            [x, y, w, h],
+            u32::MAX,
+        );
     } else {
         batch.fill(atlas, x, y, w, h, rgba(0, 0, 0, 160));
     }
@@ -848,6 +958,7 @@ pub fn list_background(
     );
 }
 /// The visible scrollbar thumb, shared by painting and pointer input.
+#[inline]
 pub(crate) fn scrollbar_thumb(
     top: f32,
     bottom: f32,
@@ -874,10 +985,12 @@ pub struct Scroll {
     held: Option<f32>,
 }
 impl Scroll {
+    #[inline]
     fn max(top: f32, bottom: f32, content: f32) -> f32 {
         (content - (bottom - top)).max(0.0)
     }
     /// `setScrollAmount`: kept within the content.
+    #[inline]
     pub fn clamp(&mut self, top: f32, bottom: f32, content: f32) {
         self.amount = self.amount.clamp(0.0, Self::max(top, bottom, content));
     }
@@ -900,6 +1013,7 @@ impl Scroll {
         self.held = (over && Self::max(top, bottom, content) > 0.0).then_some(y);
         self.held.is_some()
     }
+    #[inline]
     pub fn held(&self) -> bool {
         self.held.is_some()
     }
@@ -921,6 +1035,7 @@ impl Scroll {
         self.held = Some(y);
     }
     /// `onRelease`.
+    #[inline]
     pub fn release(&mut self) {
         self.held = None;
     }
@@ -937,14 +1052,11 @@ pub fn scrollbar(
     content: f32,
     scroll: f32,
 ) {
-    if content > bottom - top {
-        crate::widgets::scroll_area(
-            [0.0, top, x + 6.0, bottom - top],
-            scroll,
-            content - (bottom - top),
-        );
+    let height = bottom - top;
+    if content > height {
+        crate::widgets::scroll_area([0.0, top, x + 6.0, height], scroll, content - height);
+        scrollbar_sprites(batch, atlas, x, top, bottom, content, scroll);
     }
-    scrollbar_sprites(batch, atlas, x, top, bottom, content, scroll);
 }
 
 /// The scroll bar's background and scroller sprites.
@@ -1189,7 +1301,8 @@ impl Caret {
     fn sync(&mut self, id: crate::clipboard::FieldId, value: &str, max: usize) -> &mut EditBox {
         self.edit.max_length = max;
         if self.field != Some(id) || self.edit.value != value {
-            self.edit.value = value.to_owned();
+            self.edit.value.clear();
+            self.edit.value.push_str(value);
             self.edit.move_cursor_to_end(false);
             if self.field != Some(id) {
                 self.edit.display = 0;
@@ -1208,7 +1321,9 @@ impl Caret {
     ) -> R {
         let edit = self.sync(id, value, max);
         let result = f(edit);
-        value.clone_from(&edit.value);
+        if *value != edit.value {
+            value.clone_from(&edit.value);
+        }
         result
     }
     /// A press on field `id` at GUI `x` (`EditBox.onClick`): a second press
@@ -1259,21 +1374,75 @@ impl Caret {
         focused: bool,
         focused_at: Instant,
     ) {
-        let mut idle;
-        let edit = if focused {
-            self.sync(id, value, max)
+        if focused {
+            let edit = self.sync(id, value, max);
+            [edit.x, edit.y, edit.width, edit.height] = rect;
+            edit.focused = true;
+            if edit.focused_at < focused_at {
+                edit.focused_at = focused_at;
+            }
+            edit.draw(batch, atlas, None);
         } else {
-            idle = EditBox::new(0.0, 0.0, 0.0, 0.0);
-            idle.max_length = max;
-            idle.set_value(value);
-            &mut idle
-        };
-        [edit.x, edit.y, edit.width, edit.height] = rect;
-        edit.focused = focused;
-        if edit.focused_at < focused_at {
-            edit.focused_at = focused_at;
+            draw_unfocused_field(batch, atlas, value, max, rect);
         }
-        edit.draw(batch, atlas, None);
+    }
+}
+
+/// Zero-allocation fast path for drawing an unfocused `Caret` field (default
+/// bordered `EditBox` with cursor/highlight at the end of `value` truncated to
+/// `max_length` characters).
+fn draw_unfocused_field(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    value: &str,
+    max_length: usize,
+    rect: [f32; 4],
+) {
+    let [x, y, width, height] = rect;
+    let text = &value[..byte_index(value, max_length)];
+    let len = char_len(text);
+    let inner = width - 8.0;
+    let mut display = 0usize;
+    let mut display_byte = 0usize;
+    let mut shown = None;
+    while display < len {
+        let vis = atlas.font.fit(&text[display_byte..], inner);
+        if len <= display + vis {
+            shown = Some(vis);
+            break;
+        }
+        if let Some(c) = text[display_byte..].chars().next() {
+            display_byte += c.len_utf8();
+        }
+        display += 1;
+    }
+    let shown_len = shown.unwrap_or(0);
+    crate::widgets::target_as(rect, crate::widgets::Kind::Field);
+    crate::widgets::narratable(|| {
+        crate::widgets::Narratable::edit_box(String::new(), text.to_owned(), rect).focused(false)
+    });
+    nine_slice(
+        batch,
+        atlas,
+        "gui/sprites/widget/text_field",
+        x,
+        y,
+        width,
+        height,
+        u32::MAX,
+    );
+    let rest = &text[display_byte..];
+    let displayed = &rest[..byte_index(rest, shown_len)];
+    if !displayed.is_empty() {
+        let tx = x + 4.0;
+        let ty = y + ((height - 8.0) / 2.0).floor();
+        let color = rgba(224, 224, 224, 255);
+        if !displayed.contains('§') {
+            batch.text(atlas, displayed, tx, ty, color, true);
+        } else {
+            let t = Text::literal(displayed.to_owned());
+            batch.text_styled(atlas, &t, tx, ty, color, true);
+        }
     }
 }
 
@@ -1317,30 +1486,48 @@ pub fn append_field(
         }
     }
 }
+#[inline]
 fn byte_index(s: &str, chars: usize) -> usize {
+    if chars == 0 {
+        return 0;
+    }
+    if chars >= s.len() {
+        return s.len();
+    }
+    if s.is_ascii() {
+        return chars;
+    }
     s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
 }
+#[inline]
 pub fn char_len(s: &str) -> usize {
-    s.chars().count()
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
 }
 /// `EditBox.getWordPosition(dir, from)`: the character index `dir` words away
 /// from `from`. Forward, past the rest of the word and its spaces; backward,
 /// over any spaces to the start of the word.
 pub fn word_position(value: &str, dir: isize, from: usize) -> usize {
-    let chars: Vec<char> = value.chars().collect();
-    let mut pos = from.min(chars.len());
+    let total = char_len(value);
+    let mut pos = from.min(total);
+    let split = byte_index(value, pos);
     if dir < 0 {
-        while pos > 0 && chars[pos - 1] == ' ' {
+        let mut it = value[..split].chars().rev().peekable();
+        while it.next_if(|&c| c == ' ').is_some() {
             pos -= 1;
         }
-        while pos > 0 && chars[pos - 1] != ' ' {
+        while it.next_if(|&c| c != ' ').is_some() {
             pos -= 1;
         }
     } else {
-        while pos < chars.len() && chars[pos] != ' ' {
+        let mut it = value[split..].chars().peekable();
+        while it.next_if(|&c| c != ' ').is_some() {
             pos += 1;
         }
-        while pos < chars.len() && chars[pos] == ' ' {
+        while it.next_if(|&c| c == ' ').is_some() {
             pos += 1;
         }
     }
@@ -1350,23 +1537,26 @@ pub fn word_position(value: &str, dir: isize, from: usize) -> usize {
 /// whitespace, line breaks included, separates words, and the search starts from the cursor
 /// clamped to the last character, as vanilla's does.
 pub fn multiline_word_position(value: &str, dir: isize, from: usize) -> usize {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.is_empty() {
+    if value.is_empty() {
         return 0;
     }
-    let mut pos = from.min(chars.len() - 1);
+    let total = char_len(value);
+    let mut pos = from.min(total - 1);
+    let split = byte_index(value, pos);
     if dir < 0 {
-        while pos > 0 && java_whitespace(chars[pos - 1]) {
+        let mut it = value[..split].chars().rev().peekable();
+        while it.next_if(|&c| java_whitespace(c)).is_some() {
             pos -= 1;
         }
-        while pos > 0 && !java_whitespace(chars[pos - 1]) {
+        while it.next_if(|&c| !java_whitespace(c)).is_some() {
             pos -= 1;
         }
     } else {
-        while pos < chars.len() && !java_whitespace(chars[pos]) {
+        let mut it = value[split..].chars().peekable();
+        while it.next_if(|&c| !java_whitespace(c)).is_some() {
             pos += 1;
         }
-        while pos < chars.len() && java_whitespace(chars[pos]) {
+        while it.next_if(|&c| java_whitespace(c)).is_some() {
             pos += 1;
         }
     }
@@ -1374,6 +1564,7 @@ pub fn multiline_word_position(value: &str, dir: isize, from: usize) -> usize {
 }
 /// `Character.isWhitespace`: Unicode spaces and line breaks but not the no-break spaces, plus
 /// the ASCII separators U+001C to U+001F.
+#[inline]
 pub(crate) fn java_whitespace(c: char) -> bool {
     (c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}'))
         || ('\u{1c}'..='\u{1f}').contains(&c)
@@ -1425,6 +1616,7 @@ impl EditBox {
             frame: None,
         }
     }
+    #[inline]
     pub fn inner_width(&self) -> f32 {
         if self.bordered {
             self.width - 8.0
@@ -1432,9 +1624,11 @@ impl EditBox {
             self.width
         }
     }
+    #[inline]
     pub fn text_x(&self) -> f32 {
         if self.bordered { self.x + 4.0 } else { self.x }
     }
+    #[inline]
     pub fn text_y(&self) -> f32 {
         if self.bordered {
             self.y + ((self.height - 8.0) / 2.0).floor()
@@ -1450,9 +1644,12 @@ impl EditBox {
         self.focused && (self.focused_at.elapsed().as_millis() / 300).is_multiple_of(2)
     }
     pub fn set_value(&mut self, value: &str) {
-        self.value = value.chars().take(self.max_length).collect();
+        let end = byte_index(value, self.max_length);
+        self.value.clear();
+        self.value.push_str(&value[..end]);
         self.move_cursor_to_end(false);
     }
+    #[inline]
     fn selected(&self) -> (usize, usize) {
         (
             self.cursor.min(self.highlight),
@@ -1461,7 +1658,12 @@ impl EditBox {
     }
     pub fn selected_text(&self) -> String {
         let (a, b) = self.selected();
-        self.value.chars().skip(a).take(b - a).collect()
+        if a == b {
+            return String::new();
+        }
+        let ba = byte_index(&self.value, a);
+        let bb = ba + byte_index(&self.value[ba..], b - a);
+        self.value[ba..bb].to_owned()
     }
     /// EditBox.insertText: replace the selection, respecting the maximum length.
     pub fn insert_text(&mut self, text: &str) {
@@ -1470,22 +1672,31 @@ impl EditBox {
         let room = self
             .max_length
             .saturating_sub(char_len(&self.value) - (b - a));
-        let insert: String = filtered.chars().take(room).collect();
-        let (ba, bb) = (byte_index(&self.value, a), byte_index(&self.value, b));
-        self.value.replace_range(ba..bb, &insert);
-        let pos = a + char_len(&insert);
-        self.set_cursor(pos, false);
+        let insert = &filtered[..byte_index(&filtered, room)];
+        let insert_chars = char_len(insert);
+        let ba = byte_index(&self.value, a);
+        let bb = ba + byte_index(&self.value[ba..], b - a);
+        self.value.replace_range(ba..bb, insert);
+        self.set_cursor(a + insert_chars, false);
     }
     /// Delete `n` characters (negative: backwards) or the selection.
     pub fn delete_chars(&mut self, n: isize) {
         if self.cursor != self.highlight {
-            self.insert_text("");
+            let (a, b) = self.selected();
+            let ba = byte_index(&self.value, a);
+            let bb = ba + byte_index(&self.value[ba..], b - a);
+            self.value.replace_range(ba..bb, "");
+            self.set_cursor(a, false);
             return;
         }
-        let target = (self.cursor as isize + n).clamp(0, char_len(&self.value) as isize) as usize;
+        let len = char_len(&self.value);
+        let target = (self.cursor as isize + n).clamp(0, len as isize) as usize;
         let (a, b) = (self.cursor.min(target), self.cursor.max(target));
-        let (ba, bb) = (byte_index(&self.value, a), byte_index(&self.value, b));
-        self.value.replace_range(ba..bb, "");
+        if a != b {
+            let ba = byte_index(&self.value, a);
+            let bb = ba + byte_index(&self.value[ba..], b - a);
+            self.value.replace_range(ba..bb, "");
+        }
         self.set_cursor(a, false);
     }
     /// EditBox.getWordPosition from the cursor.
@@ -1513,10 +1724,9 @@ impl EditBox {
     }
     /// EditBox.findClickedPositionInText: the character boundary under GUI `x`.
     pub fn position_at(&mut self, atlas: &HudAtlas, x: f32) -> usize {
-        self.layout(atlas);
+        let (_, display_byte, _) = self.layout_pos(atlas);
         let room = (x.floor() - self.text_x()).min(self.inner_width());
-        let rest: String = self.value.chars().skip(self.display).collect();
-        self.display + atlas.font.fit(&rest, room)
+        self.display + atlas.font.fit(&self.value[display_byte..], room)
     }
     /// EditBox.onClick: the cursor to the pointer, extending the selection
     /// with Shift; a double click selects the word under it (`selectWord`).
@@ -1538,11 +1748,10 @@ impl EditBox {
     /// (`getWordEndPosition`).
     pub fn select_word_at_cursor(&mut self) {
         let begin = multiline_word_position(&self.value, -1, self.cursor);
+        let start = byte_index(&self.value, begin);
         let end = begin
-            + self
-                .value
+            + self.value[start..]
                 .chars()
-                .skip(begin)
                 .take_while(|c| !java_whitespace(*c))
                 .count();
         self.set_cursor(begin, false);
@@ -1561,19 +1770,33 @@ impl EditBox {
         }
     }
     fn layout(&mut self, atlas: &HudAtlas) {
+        let _ = self.layout_pos(atlas);
+    }
+    /// Updates `self.display` to keep `self.cursor` in view without allocating,
+    /// returning `(total_char_len, display_byte_offset, cached_shown_len)`.
+    fn layout_pos(&mut self, atlas: &HudAtlas) -> (usize, usize, Option<usize>) {
         let len = char_len(&self.value);
         self.display = self.display.min(len);
-        let (value, inner) = (self.value.clone(), self.inner_width());
-        let visible = |d: usize| -> usize {
-            let rest: String = value.chars().skip(d).collect();
-            atlas.font.fit(&rest, inner)
-        };
-        while self.cursor > self.display + visible(self.display) && self.display < len {
+        let inner = self.inner_width();
+        let mut byte_pos = byte_index(&self.value, self.display);
+        let mut shown = None;
+        while self.display < self.cursor && self.display < len {
+            let vis = atlas.font.fit(&self.value[byte_pos..], inner);
+            if self.cursor <= self.display + vis {
+                shown = Some(vis);
+                break;
+            }
+            if let Some(c) = self.value[byte_pos..].chars().next() {
+                byte_pos += c.len_utf8();
+            }
             self.display += 1;
         }
         if self.cursor < self.display {
             self.display = self.cursor;
+            byte_pos = byte_index(&self.value, self.display);
+            shown = None;
         }
+        (len, byte_pos, shown)
     }
     /// Keyboard editing shared by every text field. Returns true if handled.
     pub fn key(&mut self, key: winit::keyboard::KeyCode, ctrl: bool, shift: bool) -> bool {
@@ -1650,7 +1873,7 @@ impl EditBox {
         format: Option<&Text>,
         skin: Option<&str>,
     ) {
-        self.layout(atlas);
+        let (total_len, display_byte, maybe_shown) = self.layout_pos(atlas);
         crate::widgets::target_as(
             [self.x, self.y, self.width, self.height],
             crate::widgets::Kind::Field,
@@ -1681,40 +1904,55 @@ impl EditBox {
             );
         }
         let color = self.text_color;
-        let rest: String = self.value.chars().skip(self.display).collect();
-        let shown_len = atlas.font.fit(&rest, self.inner_width());
-        let displayed: String = rest.chars().take(shown_len).collect();
+        let rest = &self.value[display_byte..];
+        let shown_len = maybe_shown.unwrap_or_else(|| {
+            if rest.is_empty() {
+                0
+            } else {
+                atlas.font.fit(rest, self.inner_width())
+            }
+        });
+        let displayed = &rest[..byte_index(rest, shown_len)];
         let rel_cursor = self.cursor as isize - self.display as isize;
         let on_screen = rel_cursor >= 0 && rel_cursor as usize <= shown_len;
         let show_cursor = self.focused
-            && (self.focused_at.elapsed().as_millis() / 300).is_multiple_of(2)
-            && on_screen;
-        let styled = |from: usize, to: usize| -> Text {
-            match format {
-                Some(t) => t.slice(self.display + from, self.display + to),
-                None => Text::literal(
-                    displayed
-                        .chars()
-                        .skip(from)
-                        .take(to - from)
-                        .collect::<String>(),
-                ),
-            }
-        };
+            && on_screen
+            && (self.focused_at.elapsed().as_millis() / 300).is_multiple_of(2);
         let (tx, ty) = (self.text_x(), self.text_y());
         let mut draw_x = tx;
+        let half = if on_screen {
+            rel_cursor as usize
+        } else {
+            shown_len
+        };
+        let half_byte = if displayed.is_empty() || half == 0 {
+            0
+        } else if half == shown_len {
+            displayed.len()
+        } else {
+            byte_index(displayed, half)
+        };
         if !displayed.is_empty() {
-            let half = if on_screen {
-                rel_cursor as usize
+            let w = if half == 0 {
+                0.0
+            } else if let Some(fmt) = format {
+                let t = fmt.slice(self.display, self.display + half);
+                batch.text_styled(atlas, &t, draw_x, ty, color, true);
+                atlas.font.width_text(&t)
             } else {
-                shown_len
+                let head = &displayed[..half_byte];
+                if !head.contains('§') {
+                    batch.text(atlas, head, draw_x, ty, color, true);
+                    atlas.font.width(head)
+                } else {
+                    let t = Text::literal(head.to_owned());
+                    batch.text_styled(atlas, &t, draw_x, ty, color, true);
+                    atlas.font.width_text(&t)
+                }
             };
-            let t = styled(0, half);
-            batch.text_styled(atlas, &t, draw_x, ty, color, true);
-            draw_x += atlas.font.width_text(&t) + 1.0;
+            draw_x += w + 1.0;
         }
-        let insert =
-            self.cursor < char_len(&self.value) || char_len(&self.value) >= self.max_length;
+        let insert = self.cursor < total_len || total_len >= self.max_length;
         let mut cursor_x = draw_x;
         if !on_screen {
             cursor_x = if rel_cursor > 0 { tx + self.width } else { tx };
@@ -1723,14 +1961,18 @@ impl EditBox {
             draw_x -= 1.0;
         }
         if !displayed.is_empty() && on_screen && (rel_cursor as usize) < shown_len {
-            batch.text_styled(
-                atlas,
-                &styled(rel_cursor as usize, shown_len),
-                draw_x,
-                ty,
-                color,
-                true,
-            );
+            if let Some(fmt) = format {
+                let t = fmt.slice(self.display + rel_cursor as usize, self.display + shown_len);
+                batch.text_styled(atlas, &t, draw_x, ty, color, true);
+            } else {
+                let tail = &displayed[half_byte..];
+                if !tail.contains('§') {
+                    batch.text(atlas, tail, draw_x, ty, color, true);
+                } else {
+                    let t = Text::literal(tail.to_owned());
+                    batch.text_styled(atlas, &t, draw_x, ty, color, true);
+                }
+            }
         }
         if !insert && let Some(s) = &self.suggestion {
             batch.text(atlas, s, cursor_x - 1.0, ty, rgba(128, 128, 128, 255), true);
@@ -1739,9 +1981,15 @@ impl EditBox {
             (self.highlight as isize - self.display as isize).clamp(0, shown_len as isize) as usize;
         if rel_highlight as isize != rel_cursor {
             let hx = tx
-                + atlas
-                    .font
-                    .width(&displayed.chars().take(rel_highlight).collect::<String>());
+                + if rel_highlight == 0 {
+                    0.0
+                } else if rel_highlight == shown_len {
+                    atlas.font.width(displayed)
+                } else {
+                    atlas
+                        .font
+                        .width(&displayed[..byte_index(displayed, rel_highlight)])
+                };
             // textHighlight between the cursor and the anchor, clipped at the right edge.
             let right = self.x + self.width;
             let (x0, x1) = (cursor_x.min(right), (hx - 1.0).min(right));
@@ -1761,21 +2009,18 @@ impl EditBox {
     }
     /// Character index under GUI x (mouse click).
     pub fn index_at(&self, atlas: &HudAtlas, x: f32) -> usize {
-        let rest: String = self.value.chars().skip(self.display).collect();
-        self.display + atlas.font.fit(&rest, (x - self.text_x()).max(0.0))
+        let rest = &self.value[byte_index(&self.value, self.display)..];
+        self.display + atlas.font.fit(rest, (x - self.text_x()).max(0.0))
     }
     /// GUI x of a character index (EditBox.getScreenX).
     pub fn screen_x(&self, atlas: &HudAtlas, index: usize) -> f32 {
         if index > char_len(&self.value) {
             return self.x;
         }
-        let shown: String = self
-            .value
-            .chars()
-            .skip(self.display)
-            .take(index.saturating_sub(self.display))
-            .collect();
-        self.text_x() + atlas.font.width(&shown)
+        let start = byte_index(&self.value, self.display);
+        let rest = &self.value[start..];
+        let end = byte_index(rest, index.saturating_sub(self.display));
+        self.text_x() + atlas.font.width(&rest[..end])
     }
 }
 

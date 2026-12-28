@@ -30,6 +30,10 @@ const UP: isize = super::step_index([0, 1, 0]);
 /// (vertical faces: 1 when the whole square is covered, else 0). This is what
 /// `Shapes.blockOccludes` decides for a fluid box of a given height.
 pub(super) fn coverage(shape: &VoxelShape, direction: Direction) -> f32 {
+    let boxes = shape.boxes();
+    if boxes.is_empty() {
+        return 0.0;
+    }
     let (axis, u, v) = match direction {
         Direction::Down | Direction::Up => (Axis::Y, Axis::X, Axis::Z),
         Direction::North | Direction::South => (Axis::Z, Axis::X, Axis::Y),
@@ -39,8 +43,31 @@ pub(super) fn coverage(shape: &VoxelShape, direction: Direction) -> f32 {
         direction,
         Direction::Up | Direction::South | Direction::East
     );
-    let rects: Vec<[f64; 4]> = shape
-        .boxes()
+    if boxes.len() == 1 {
+        let b = &boxes[0];
+        let flush = if positive {
+            b.max(axis) >= 1.0 - 1e-7
+        } else {
+            b.min(axis) <= 1e-7
+        };
+        if !flush {
+            return 0.0;
+        }
+        let covered = if b.min(u) <= 1e-7
+            && b.max(u) >= 1.0 - 1e-7
+            && b.min(v) <= 0.0
+            && b.max(v) > 0.0
+        {
+            b.max(v).min(1.0)
+        } else {
+            0.0
+        };
+        if matches!(direction, Direction::Down | Direction::Up) && covered < 1.0 {
+            return 0.0;
+        }
+        return covered as f32;
+    }
+    let rects: Vec<[f64; 4]> = boxes
         .iter()
         .filter(|b| {
             if positive {
@@ -51,25 +78,35 @@ pub(super) fn coverage(shape: &VoxelShape, direction: Direction) -> f32 {
         })
         .map(|b| [b.min(u), b.max(u), b.min(v), b.max(v)])
         .collect();
-    let mut cuts: Vec<f64> = rects
-        .iter()
-        .flat_map(|r| [r[2], r[3]])
-        .filter(|c| (0.0..=1.0).contains(c))
-        .chain([0.0, 1.0])
-        .collect();
-    cuts.sort_by(f64::total_cmp);
+    if rects.is_empty() {
+        return 0.0;
+    }
+    let mut cuts: Vec<f64> = Vec::with_capacity(rects.len() * 2 + 2);
+    cuts.push(0.0);
+    cuts.push(1.0);
+    for r in &rects {
+        if (0.0..=1.0).contains(&r[2]) {
+            cuts.push(r[2]);
+        }
+        if (0.0..=1.0).contains(&r[3]) {
+            cuts.push(r[3]);
+        }
+    }
+    cuts.sort_unstable_by(f64::total_cmp);
     cuts.dedup();
+    let mut spans: Vec<(f64, f64)> = Vec::with_capacity(rects.len());
     let mut covered = 0.0;
     for w in cuts.windows(2) {
-        let middle = (w[0] + w[1]) / 2.0;
-        let mut spans: Vec<(f64, f64)> = rects
-            .iter()
-            .filter(|r| r[2] <= middle && middle <= r[3])
-            .map(|r| (r[0], r[1]))
-            .collect();
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let middle = (w[0] + w[1]) * 0.5;
+        spans.clear();
+        for r in &rects {
+            if r[2] <= middle && middle <= r[3] {
+                spans.push((r[0], r[1]));
+            }
+        }
+        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut reach = 0.0f64;
-        for (lo, hi) in spans {
+        for &(lo, hi) in &spans {
             if lo > reach + 1e-7 {
                 break;
             }
@@ -87,6 +124,7 @@ pub(super) fn coverage(shape: &VoxelShape, direction: Direction) -> f32 {
 }
 /// `isFaceOccludedByState` for a fluid box `height` tall against `state`'s
 /// face opposite `direction`.
+#[inline]
 fn occluded_by(direction: Direction, height: f32, state: &Info) -> bool {
     let opposite = direction.opposite() as usize;
     match state.face[opposite] {
@@ -102,6 +140,7 @@ fn occluded_by(direction: Direction, height: f32, state: &Info) -> bool {
     }
 }
 /// `isFaceOccludedBySelf`: the cell's own occlusion face toward `direction`.
+#[inline]
 fn occluded_by_self(state: &Info, direction: Direction) -> bool {
     match state.face[direction as usize] {
         0 => false,
@@ -111,14 +150,16 @@ fn occluded_by_self(state: &Info, direction: Direction) -> bool {
 }
 /// `Mth.atan2`: the client's table-driven arctangent.
 fn atan2(mut y: f64, mut x: f64) -> f64 {
-    static TABLES: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
+    static TABLES: OnceLock<([f64; 257], [f64; 257])> = OnceLock::new();
     let (asin, cos) = TABLES.get_or_init(|| {
-        (0..257)
-            .map(|i| {
-                let a = (f64::from(i) / 256.0).asin();
-                (a, a.cos())
-            })
-            .unzip()
+        let mut asin = [0.0f64; 257];
+        let mut cos = [0.0f64; 257];
+        for i in 0..257 {
+            let a = (f64::from(i as u32) / 256.0).asin();
+            asin[i] = a;
+            cos[i] = a.cos();
+        }
+        (asin, cos)
     });
     let frac_bias = f64::from_bits(4_805_340_802_404_319_232);
     let d2 = x * x + y * y;
@@ -165,6 +206,7 @@ struct FlowView<'a> {
     info: &'a [Info],
 }
 impl FlowView<'_> {
+    #[inline(always)]
     fn id(&self, p: BlockPos) -> u32 {
         self.pad.blocks[pi(p.x, p.y, p.z)]
     }
@@ -172,18 +214,23 @@ impl FlowView<'_> {
 impl FluidFlowWorld for FlowView<'_> {
     type Error = Infallible;
     type Block = u32;
+    #[inline(always)]
     fn fluid(&mut self, p: BlockPos) -> Result<FluidState, Infallible> {
         Ok(self.info[self.id(p) as usize].fluid)
     }
+    #[inline(always)]
     fn block(&mut self, p: BlockPos) -> Result<u32, Infallible> {
         Ok(self.id(p))
     }
+    #[inline(always)]
     fn blocks_fluid_flow(&self, state: u32) -> bool {
         self.info[state as usize].blocks_flow
     }
+    #[inline(always)]
     fn is_ice_class(&self, state: u32) -> bool {
         self.info[state as usize].ice
     }
+    #[inline(always)]
     fn is_face_sturdy(
         &mut self,
         state: u32,
@@ -203,6 +250,7 @@ impl FluidFlowWorld for FlowView<'_> {
 /// (a still, flat top among them) along north-east to south-west. It is a fit, not Iris's code:
 /// it covers every lava top we read and every still top but one, and misses 26 of the 343 water
 /// tops we read (undiagnosed).
+#[inline]
 pub(super) fn splits_north_east(nw: f32, ne: f32, sw: f32, se: f32) -> bool {
     let (along_nw, along_ne) = ((nw - se).abs(), (ne - sw).abs());
     along_nw < along_ne || along_nw == 0.0
@@ -221,13 +269,6 @@ pub(super) fn tesselate(
     [x, y, z]: [i32; 3],
 ) {
     use horizon_assets::model::Direction as D;
-    let cardinal = |d: D| {
-        if shader_pack_lighting {
-            lighting::pack_flat(nether)
-        } else {
-            lighting::cardinal(nether, d)
-        }
-    };
     let info = &tables.info;
     // The cell's own padded index: every other cell sampled here is a constant
     // step from it (`super::step_index`), so no `pi` per sample.
@@ -236,100 +277,149 @@ pub(super) fn tesselate(
     let me = at(0);
     let kind = me.fluid.kind();
     let same = |s: &Info| s.fluid.kind().same_family(kind);
-    let neighbor = |d: Direction| at(super::OFFSETS[d as usize]);
-    let (down, up) = (neighbor(Direction::Down), neighbor(Direction::Up));
-    let should_render = |d: Direction| !same(neighbor(d)) && !occluded_by_self(me, d);
+    let down = at(super::OFFSETS[Direction::Down as usize]);
+    let up = at(super::OFFSETS[Direction::Up as usize]);
+    let north = at(super::OFFSETS[Direction::North as usize]);
+    let south = at(super::OFFSETS[Direction::South as usize]);
+    let west = at(super::OFFSETS[Direction::West as usize]);
+    let east = at(super::OFFSETS[Direction::East as usize]);
     let render_up = !same(up);
-    let render_down =
-        should_render(Direction::Down) && !occluded_by(Direction::Down, MAX_HEIGHT, down);
+    let render_down = !same(down)
+        && !occluded_by_self(me, Direction::Down)
+        && !occluded_by(Direction::Down, MAX_HEIGHT, down);
     let sides = [
-        should_render(Direction::North),
-        should_render(Direction::South),
-        should_render(Direction::West),
-        should_render(Direction::East),
+        !same(north) && !occluded_by_self(me, Direction::North),
+        !same(south) && !occluded_by_self(me, Direction::South),
+        !same(west) && !occluded_by_self(me, Direction::West),
+        !same(east) && !occluded_by_self(me, Direction::East),
     ];
-    if !render_up && !render_down && !sides.iter().any(|&s| s) {
+    let any_side = sides[0] | sides[1] | sides[2] | sides[3];
+    if !render_up && !render_down && !any_side {
         return;
     }
+    let (mut ne, mut nw, mut se, mut sw) = (1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    if render_up || any_side {
+        let height_of = |s: &Info, above_step: isize| -> f32 {
+            if same(s) {
+                if same(at(above_step)) {
+                    1.0
+                } else {
+                    s.fluid.own_height()
+                }
+            } else if !s.legacy_solid {
+                0.0
+            } else {
+                -1.0
+            }
+        };
+        let own = if same(me) {
+            if !render_up {
+                1.0
+            } else {
+                me.fluid.own_height()
+            }
+        } else if !me.legacy_solid {
+            0.0
+        } else {
+            -1.0
+        };
+        if own < 1.0 {
+            let n = height_of(north, -P_STEP + UP);
+            let s = height_of(south, P_STEP + UP);
+            let e = height_of(east, X_STEP + UP);
+            let w = height_of(west, -X_STEP + UP);
+            let (own_num, own_den) = if own >= 0.8 {
+                (own * 10.0, 10.0)
+            } else if own >= 0.0 {
+                (own, 1.0)
+            } else {
+                (0.0, 0.0)
+            };
+            // calculateAverageHeight(self, height2, height1, corner)
+            let average = |h2: f32, h1: f32, corner: isize| -> f32 {
+                if h1 >= 1.0 || h2 >= 1.0 {
+                    return 1.0;
+                }
+                let mut sum0 = 0.0f32;
+                let mut sum1 = 0.0f32;
+                let mut add = |h: f32| {
+                    if h >= 0.8 {
+                        sum0 += h * 10.0;
+                        sum1 += 10.0;
+                    } else if h >= 0.0 {
+                        sum0 += h;
+                        sum1 += 1.0;
+                    }
+                };
+                if h1 > 0.0 || h2 > 0.0 {
+                    let hc = height_of(at(corner), corner + UP);
+                    if hc >= 1.0 {
+                        return 1.0;
+                    }
+                    add(hc);
+                }
+                if own_den != 0.0 {
+                    sum0 += own_num;
+                    sum1 += own_den;
+                }
+                add(h1);
+                add(h2);
+                sum0 / sum1
+            };
+            ne = average(n, e, X_STEP - P_STEP);
+            nw = average(n, w, -X_STEP - P_STEP);
+            se = average(s, e, X_STEP + P_STEP);
+            sw = average(s, w, -X_STEP + P_STEP);
+        }
+    }
+    let render_up_visible =
+        render_up && !occluded_by(Direction::Up, nw.min(sw).min(se.min(ne)), up);
+    if !render_up_visible && !render_down && !any_side {
+        return;
+    }
+    let cardinal = |d: D| {
+        if shader_pack_lighting {
+            lighting::pack_flat(nether)
+        } else {
+            lighting::cardinal(nether, d)
+        }
+    };
     let water = matches!(kind, FluidKind::Water | FluidKind::FlowingWater);
     let tint = if water {
         water_color & 0xFF_FFFF
     } else {
         0xFF_FFFF
     };
+    let (tr, tg, tb) = (
+        ((tint >> 16) & 255) as i32,
+        ((tint >> 8) & 255) as i32,
+        (tint & 255) as i32,
+    );
     let emission = if water {
         0
     } else {
         crate::mesher::hdr_tier("lava", 15)
     };
     let color = |by: f32| {
-        let rgb = [16, 8, 0].map(|shift| lighting::scale((tint >> shift & 255) as i32, by) as u32);
+        let rgb = [
+            lighting::scale(tr, by) as u32,
+            lighting::scale(tg, by) as u32,
+            lighting::scale(tb, by) as u32,
+        ];
         if separate_ao {
             pack_rgb(rgb)
         } else {
             crate::mesher::emitting(pack_rgb(rgb), emission)
         }
     };
-    let height = |step: isize| -> f32 {
-        let s = at(step);
-        if same(s) {
-            if same(at(step + UP)) {
-                1.0
-            } else {
-                s.fluid.own_height()
-            }
-        } else if !s.legacy_solid {
-            0.0
-        } else {
-            -1.0
-        }
-    };
-    let own = height(0);
-    let (mut ne, mut nw, mut se, mut sw) = (1.0f32, 1.0f32, 1.0f32, 1.0f32);
-    if own < 1.0 {
-        let n = height(-P_STEP);
-        let s = height(P_STEP);
-        let e = height(X_STEP);
-        let w = height(-X_STEP);
-        // calculateAverageHeight(self, height2, height1, corner)
-        let average = |h2: f32, h1: f32, corner: isize| -> f32 {
-            if h1 >= 1.0 || h2 >= 1.0 {
-                return 1.0;
-            }
-            let mut sum = [0f32; 2];
-            let mut add = |h: f32| {
-                if h >= 0.8 {
-                    sum[0] += h * 10.0;
-                    sum[1] += 10.0;
-                } else if h >= 0.0 {
-                    sum[0] += h;
-                    sum[1] += 1.0;
-                }
-            };
-            if h1 > 0.0 || h2 > 0.0 {
-                let hc = height(corner);
-                if hc >= 1.0 {
-                    return 1.0;
-                }
-                add(hc);
-            }
-            add(own);
-            add(h1);
-            add(h2);
-            sum[0] / sum[1]
-        };
-        ne = average(n, e, X_STEP - P_STEP);
-        nw = average(n, w, -X_STEP - P_STEP);
-        se = average(s, e, X_STEP + P_STEP);
-        sw = average(s, w, -X_STEP + P_STEP);
-    }
-    let light = |step: isize| {
-        let i = (cell + step) as usize;
-        let above = (cell + step + UP) as usize;
+    let self_coords = lighting::coords_at(pad, me, cell as usize);
+    let self_light = if render_up_visible || any_side {
         pack_coords(lighting::max_coords(
-            lighting::coords_at(pad, lighting::state_at(pad, info, i), i),
-            lighting::coords_at(pad, lighting::state_at(pad, info, above), above),
+            self_coords,
+            lighting::coords_at(pad, up, (cell + UP) as usize),
         ))
+    } else {
+        0
     };
     let (still, flow, overlay) = if water {
         (
@@ -345,30 +435,36 @@ pub(super) fn tesselate(
     } else {
         &mut out.solid
     };
-    let mut sprite_layers = Vec::new();
+    let mut sprite_layers = [0u16; 3];
+    let mut sprite_count = 0usize;
     let mut quad = |v: [([f32; 3], [f32; 2]); 4],
                     layer: u16,
                     color: u32,
                     light: u16,
                     back: bool,
                     face: usize| {
-        if tables.is_animated(layer) && !sprite_layers.contains(&layer) {
-            sprite_layers.push(layer);
+        if tables.is_animated(layer) && !sprite_layers[..sprite_count].contains(&layer) {
+            sprite_layers[sprite_count] = layer;
+            sprite_count += 1;
         }
         let color = if separate_ao {
             color
         } else {
             fluid_face(color, face)
         };
-        let vertex = |(pos, uv)| TerrainVertex::new(pos, uv, layer, color, light);
-        target.extend([vertex(v[0]), vertex(v[1]), vertex(v[2]), vertex(v[3])]);
+        let v0 = TerrainVertex::new(v[0].0, v[0].1, layer, color, light);
+        let v1 = TerrainVertex::new(v[1].0, v[1].1, layer, color, light);
+        let v2 = TerrainVertex::new(v[2].0, v[2].1, layer, color, light);
+        let v3 = TerrainVertex::new(v[3].0, v[3].1, layer, color, light);
         if back {
-            target.extend([vertex(v[0]), vertex(v[3]), vertex(v[2]), vertex(v[1])]);
+            target.extend_from_slice(&[v0, v1, v2, v3, v0, v3, v2, v1]);
+        } else {
+            target.extend_from_slice(&[v0, v1, v2, v3]);
         }
     };
     let (fx, fy, fz) = (x as f32, y as f32, z as f32);
     let bottom = if render_down { EPSILON } else { 0.0 };
-    if render_up && !occluded_by(Direction::Up, nw.min(sw).min(se.min(ne)), up) {
+    if render_up_visible {
         nw -= EPSILON;
         sw -= EPSILON;
         se -= EPSILON;
@@ -397,12 +493,23 @@ pub(super) fn tesselate(
             )
         };
         // FluidState.shouldRenderBackwardUpFace over the 3x3 cells above.
-        let backward = (-1..=1).any(|ox| {
-            (-1..=1).any(|oz| {
-                let s = at(UP + ox as isize * X_STEP + oz as isize * P_STEP);
+        // Since `render_up` already proved `!same(up)`, check the centre cell first.
+        let backward = !up.solid
+            || [
+                UP - X_STEP - P_STEP,
+                UP - X_STEP,
+                UP - X_STEP + P_STEP,
+                UP - P_STEP,
+                UP + P_STEP,
+                UP + X_STEP - P_STEP,
+                UP + X_STEP,
+                UP + X_STEP + P_STEP,
+            ]
+            .into_iter()
+            .any(|step| {
+                let s = at(step);
                 !same(s) && !s.solid
-            })
-        });
+            });
         let mut corners = [
             ([fx, fy + nw, fz], uv[0]),
             ([fx, fy + sw, fz + 1.0], uv[1]),
@@ -418,13 +525,17 @@ pub(super) fn tesselate(
             corners,
             layer,
             color(cardinal(D::Up)),
-            light(0),
+            self_light,
             backward,
             Direction::Up as usize,
         );
     }
     if render_down {
         let y0 = fy + bottom;
+        let down_light = pack_coords(lighting::max_coords(
+            lighting::coords_at(pad, down, (cell - UP) as usize),
+            self_coords,
+        ));
         quad(
             [
                 ([fx, y0, fz], [0.0, 0.0]),
@@ -434,70 +545,74 @@ pub(super) fn tesselate(
             ],
             still,
             color(cardinal(D::Down)),
-            light(-UP),
+            down_light,
             false,
             Direction::Down as usize,
         );
     }
-    let side_light = light(0);
-    let up_shade = cardinal(D::Up);
-    for (i, d) in [
-        Direction::North,
-        Direction::South,
-        Direction::West,
-        Direction::East,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (h0, h1, [x0, z0], [x1, z1]) = match d {
-            Direction::North => (nw, ne, [fx, fz + EPSILON], [fx + 1.0, fz + EPSILON]),
-            Direction::South => (
-                se,
-                sw,
-                [fx + 1.0, fz + 1.0 - EPSILON],
-                [fx, fz + 1.0 - EPSILON],
-            ),
-            Direction::West => (sw, nw, [fx + EPSILON, fz + 1.0], [fx + EPSILON, fz]),
-            _ => (
-                ne,
-                se,
-                [fx + 1.0 - EPSILON, fz],
-                [fx + 1.0 - EPSILON, fz + 1.0],
-            ),
-        };
-        let face_state = neighbor(d);
-        if !sides[i] || occluded_by(d, h0.max(h1), face_state) {
-            continue;
+    if any_side {
+        let up_shade = cardinal(D::Up);
+        let side_neighbors = [
+            (Direction::North, north),
+            (Direction::South, south),
+            (Direction::West, west),
+            (Direction::East, east),
+        ];
+        for (i, &(d, face_state)) in side_neighbors.iter().enumerate() {
+            if !sides[i] {
+                continue;
+            }
+            let (h0, h1, [x0, z0], [x1, z1]) = match d {
+                Direction::North => (nw, ne, [fx, fz + EPSILON], [fx + 1.0, fz + EPSILON]),
+                Direction::South => (
+                    se,
+                    sw,
+                    [fx + 1.0, fz + 1.0 - EPSILON],
+                    [fx, fz + 1.0 - EPSILON],
+                ),
+                Direction::West => (sw, nw, [fx + EPSILON, fz + 1.0], [fx + EPSILON, fz]),
+                _ => (
+                    ne,
+                    se,
+                    [fx + 1.0 - EPSILON, fz],
+                    [fx + 1.0 - EPSILON, fz + 1.0],
+                ),
+            };
+            if occluded_by(d, h0.max(h1), face_state) {
+                continue;
+            }
+            let (layer, is_overlay) = match overlay {
+                Some(layer) if face_state.overlay => (layer, true),
+                _ => (flow, false),
+            };
+            // Vanilla's side is the up value times the side's; a shader pack's has no side factor.
+            let side = if shader_pack_lighting {
+                1.0
+            } else if matches!(d, Direction::North | Direction::South) {
+                cardinal(D::North)
+            } else {
+                cardinal(D::West)
+            };
+            let (v0, v1) = ((1.0 - h0) * 0.5, (1.0 - h1) * 0.5);
+            quad(
+                [
+                    ([x0, fy + h0, z0], [0.0, v0]),
+                    ([x1, fy + h1, z1], [0.5, v1]),
+                    ([x1, fy + bottom, z1], [0.5, 0.5]),
+                    ([x0, fy + bottom, z0], [0.0, 0.5]),
+                ],
+                layer,
+                color(up_shade * side),
+                self_light,
+                !is_overlay,
+                d as usize,
+            );
         }
-        let (layer, is_overlay) = match overlay {
-            Some(layer) if face_state.overlay => (layer, true),
-            _ => (flow, false),
-        };
-        // Vanilla's side is the up value times the side's; a shader pack's has no side factor.
-        let side = if shader_pack_lighting {
-            1.0
-        } else if matches!(d, Direction::North | Direction::South) {
-            cardinal(D::North)
-        } else {
-            cardinal(D::West)
-        };
-        let (v0, v1) = ((1.0 - h0) * 0.5, (1.0 - h1) * 0.5);
-        quad(
-            [
-                ([x0, fy + h0, z0], [0.0, v0]),
-                ([x1, fy + h1, z1], [0.5, v1]),
-                ([x1, fy + bottom, z1], [0.5, 0.5]),
-                ([x0, fy + bottom, z0], [0.0, 0.5]),
-            ],
-            layer,
-            color(up_shade * side),
-            side_light,
-            !is_overlay,
-            d as usize,
-        );
     }
-    out.sprite_layers.extend(sprite_layers);
+    if sprite_count > 0 {
+        out.sprite_layers
+            .extend_from_slice(&sprite_layers[..sprite_count]);
+    }
 }
 
 #[cfg(test)]

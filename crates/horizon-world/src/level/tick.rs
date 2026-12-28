@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+    #[inline]
     fn rand_int(&mut self, bound: i32) -> i32 {
         self.random().next_int_bound(bound).unwrap_or(0)
     }
@@ -306,18 +307,20 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         for class in chain.iter().copied() {
             match class {
                 Class::BambooSapling => {
+                    let up = above(pos);
                     if self.rand_int(3) == 0
-                        && self.is_empty_block(above(pos))
-                        && self.raw_brightness(above(pos), 0) >= 9
+                        && self.is_empty_block(up)
+                        && self.raw_brightness(up, 0) >= 9
                     {
                         self.bamboo_sapling_grow(pos);
                     }
                 }
                 Class::BambooStalk => {
+                    let up = above(pos);
                     if b.table.int(state, p.stage) == 0
                         && self.rand_int(3) == 0
-                        && self.is_empty_block(above(pos))
-                        && self.raw_brightness(above(pos), 0) >= 9
+                        && self.is_empty_block(up)
+                        && self.raw_brightness(up, 0) >= 9
                     {
                         let height = self.bamboo_height_below(pos) + 1;
                         if height < 16 {
@@ -507,13 +510,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.game_event(pos, "minecraft:block_change");
     }
     /// `FallingBlock.isFree`.
+    #[inline]
     pub(crate) fn is_free(&self, state: BlockStateId) -> bool {
         let b = self.b;
         b.is_air(state)
-            || b.tag("minecraft:fire")
-                .is_some_and(|tag| b.in_set(state, tag))
             || b.liquid(state)
             || b.is_replaceable(state)
+            || b.tag("minecraft:fire")
+                .is_some_and(|tag| b.in_set(state, tag))
     }
     fn leaves_update_distance(&self, state: BlockStateId, pos: BlockPos) -> BlockStateId {
         let mut distance = 7;
@@ -607,6 +611,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
     /// `ScaffoldingBlock.isBottom`.
+    #[inline]
     pub(crate) fn scaffolding_is_bottom(&self, pos: BlockPos, distance: i32) -> bool {
         let b = self.b;
         distance > 0 && !b.is_block(self.below_state(pos), b.named.scaffolding)
@@ -671,26 +676,24 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         ] {
             self.fire_check_burn_out(pos, rel(pos, direction), chance + extra, age);
         }
+        let difficulty_bonus = 40 + self.level.difficulty() * 7;
         for xx in -1..=1 {
             for zz in -1..=1 {
                 for yy in -1..=4 {
                     if xx == 0 && yy == 0 && zz == 0 {
                         continue;
                     }
-                    let mut rate = 100;
-                    if yy > 1 {
-                        rate += (yy - 1) * 100;
-                    }
+                    let rate = if yy > 1 { 100 + (yy - 1) * 100 } else { 100 };
                     let test = pos.offset(xx, yy, zz);
                     let ignite = self.fire_ignite_odds_at(test);
                     if ignite > 0 {
-                        let mut odds = (ignite + 40 + self.level.difficulty() * 7) / (age + 30);
+                        let mut odds = (ignite + difficulty_bonus) / (age + 30);
                         if burnout {
                             odds /= 2;
                         }
                         if odds > 0
                             && self.rand_int(rate) <= odds
-                            && (!self.level.is_raining() || !self.fire_near_rain(test))
+                            && (!raining || !self.fire_near_rain(test))
                         {
                             let spread_age = 15.min(age + self.rand_int(5) / 4);
                             if self.level.allow_spread(Spread::Fire, pos, test)
@@ -710,11 +713,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !self.is_empty_block(pos) {
             return 0;
         }
-        Direction::ALL
-            .into_iter()
-            .map(|d| self.ignite_odds(self.rel_state(pos, d)))
-            .max()
-            .unwrap_or(0)
+        let mut max = 0;
+        for d in Direction::ALL {
+            let o = self.ignite_odds(self.rel_state(pos, d));
+            if o > max {
+                max = o;
+            }
+        }
+        max
     }
     fn fire_near_rain(&self, pos: BlockPos) -> bool {
         self.level.is_raining_at(pos)
@@ -726,9 +732,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `FireBlock.checkBurnOut` of the block at `pos` by the fire at `fire`.
     fn fire_check_burn_out(&mut self, fire: BlockPos, pos: BlockPos, chance: i32, age: i32) {
         let b = self.b;
-        let odds = self.burn_odds(self.state(pos));
+        let old = self.state(pos);
+        let odds = self.burn_odds(old);
         if self.rand_int(chance) < odds {
-            let old = self.state(pos);
             let allowed = self.level.allow_spread(Spread::Fire, fire, pos);
             let mut burned = false;
             if self.rand_int(age + 10) < 5 && !self.level.is_raining_at(pos) {
@@ -937,6 +943,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.set_block(upper_pos, upper, 3);
         }
     }
+    #[inline]
     pub(crate) fn growing_plant_can_grow_into(
         &self,
         plant: BlockStateId,
@@ -1072,16 +1079,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             b.has_flag(s, state_flags::CAN_OCCLUDE)
                 && b.has_flag(s, super::data::state_flags::SHAPE_OCCLUSION)
         };
+        let occ_from = occluding(state);
+        let occ_to = occluding(above_state);
         let dampening = i32::from(b.facts(above_state).dampening);
-        let from_full = occluding(state) && b.collision_face_full(state, Direction::Up);
-        let to_full = occluding(above_state) && b.collision_face_full(above_state, Direction::Down);
-        let into = if !occluding(state) && !occluding(above_state) {
-            dampening
-        } else if from_full || to_full {
-            16
-        } else {
-            dampening
-        };
+        if !occ_from && !occ_to {
+            return dampening < 15;
+        }
+        let from_full = occ_from && b.collision_face_full(state, Direction::Up);
+        let to_full = occ_to && b.collision_face_full(above_state, Direction::Down);
+        let into = if from_full || to_full { 16 } else { dampening };
         into < 15
     }
     fn can_be_nylium(&self, state: BlockStateId, pos: BlockPos) -> bool {
@@ -1131,28 +1137,21 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let direction = Direction::ALL[self.rand_int(6) as usize];
         let grow = rel(pos, direction);
         let relative = self.state(grow);
-        let name = |n: &str| b.table.block_by_name(n);
-        let stages = [
-            "minecraft:small_amethyst_bud",
-            "minecraft:medium_amethyst_bud",
-            "minecraft:large_amethyst_bud",
-            "minecraft:amethyst_cluster",
-        ];
         let fluid = b.fluid(relative);
         let can_cluster_grow =
             b.is_air(relative) || (b.is_block(relative, b.named.water) && fluid.amount() == 8);
         let next = if can_cluster_grow {
-            name(stages[0])
+            b.table.block_by_name("minecraft:small_amethyst_bud")
         } else {
-            let mut found = None;
-            for i in 0..3 {
-                if name(stages[i]).is_some_and(|s| b.is_block(relative, s))
-                    && b.facing(relative) == direction
-                {
-                    found = name(stages[i + 1]);
-                }
-            }
-            found
+            let next_name = match &*b.table.info(b.block(relative)).name {
+                "minecraft:small_amethyst_bud" => Some("minecraft:medium_amethyst_bud"),
+                "minecraft:medium_amethyst_bud" => Some("minecraft:large_amethyst_bud"),
+                "minecraft:large_amethyst_bud" => Some("minecraft:amethyst_cluster"),
+                _ => None,
+            };
+            next_name
+                .filter(|_| b.facing(relative) == direction)
+                .and_then(|n| b.table.block_by_name(n))
         };
         if let Some(next) = next {
             let state = b
@@ -1204,16 +1203,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let below_two = pos.offset(0, -2, 0);
         let below_two_state = self.state(below_two);
         let mut leaves = "none";
+        let below_two_bamboo = b.is_block(below_two_state, b.named.bamboo);
         if height >= 1 {
             if !b.is_block(below_state, b.named.bamboo)
                 || b.table.text(below_state, p.leaves) == "none"
             {
                 leaves = "small";
-            } else if b.is_block(below_state, b.named.bamboo)
-                && b.table.text(below_state, p.leaves) != "none"
-            {
+            } else {
                 leaves = "large";
-                if b.is_block(below_two_state, b.named.bamboo) {
+                if below_two_bamboo {
                     self.set_block(
                         below(pos),
                         b.table.set_text(below_state, p.leaves, "small"),
@@ -1227,7 +1225,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
             }
         }
-        let age = if b.table.int(state, p.age) != 1 && !b.is_block(below_two_state, b.named.bamboo)
+        let age = if b.table.int(state, p.age) != 1 && !below_two_bamboo
         {
             0
         } else {
@@ -1357,12 +1355,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if pos.y > self.level.min_y() {
             let below_pos = below(pos);
             let below_state = self.state(below_pos);
-            if b.is_air(below_state) || b.is_block(below_state, block) {
-                let before = if b.is_air(below_state) {
-                    default
-                } else {
-                    below_state
-                };
+            let below_air = b.is_air(below_state);
+            if below_air || b.is_block(below_state, block) {
+                let before = if below_air { default } else { below_state };
                 let mut after = before;
                 for d in HORIZONTAL {
                     if self.random().next_boolean() && b.table.bool(state, self.direction_prop(d)) {
@@ -1560,8 +1555,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     && b.is_block(below_state, b.named.water_cauldron))
                     || (info.kind == PrecipitationKind::Snow
                         && b.is_block(below_state, b.named.powder_snow_cauldron));
-                if b.table.int(below_state, p.level) != 3 && matches {
-                    let level = b.table.int(below_state, p.level);
+                let level = b.table.int(below_state, p.level);
+                if level != 3 && matches {
                     let reason = if info.kind == PrecipitationKind::Rain {
                         "rain"
                     } else {
@@ -1588,9 +1583,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let own = b.data(state).weather;
         let (mut same, mut older) = (0, 0);
         for x in -4i32..=4 {
-            for y in -4i32..=4 {
-                for z in -4i32..=4 {
-                    if x.abs() + y.abs() + z.abs() > 4 || (x == 0 && y == 0 && z == 0) {
+            let ry = 4 - x.abs();
+            for y in -ry..=ry {
+                let rz = ry - y.abs();
+                for z in -rz..=rz {
+                    if x == 0 && y == 0 && z == 0 {
                         continue;
                     }
                     let other = self.state(pos.offset(x, y, z));
@@ -1615,37 +1612,56 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
     }
     /// `WeatheringCopper.getNext` by registry naming.
+    fn copper_lookup(
+        b: &super::Behaviours,
+        prefix: &str,
+        rest: &str,
+    ) -> Option<super::states::BlockId> {
+        const NS: &[u8] = b"minecraft:";
+        let total = NS.len() + prefix.len() + rest.len();
+        let mut buf = [0u8; 96];
+        if total <= buf.len() {
+            let p_end = NS.len() + prefix.len();
+            buf[..NS.len()].copy_from_slice(NS);
+            buf[NS.len()..p_end].copy_from_slice(prefix.as_bytes());
+            buf[p_end..total].copy_from_slice(rest.as_bytes());
+            if let Ok(full) = std::str::from_utf8(&buf[..total]) {
+                return b.table.block_by_name(full);
+            }
+        }
+        b.table.block_by_name(&format!("minecraft:{prefix}{rest}"))
+    }
     pub(crate) fn copper_next(&self, state: BlockStateId) -> Option<BlockStateId> {
         let b = self.b;
         let name = &*b.table.info(b.block(state)).name;
         let path = name.strip_prefix("minecraft:")?;
-        let next = if path == "copper_block" {
-            "exposed_copper".to_owned()
+        let (prefix, rest) = if path == "copper_block" {
+            ("exposed_", "copper")
         } else if let Some(rest) = path.strip_prefix("exposed_") {
-            format!("weathered_{rest}")
+            ("weathered_", rest)
         } else if let Some(rest) = path.strip_prefix("weathered_") {
-            format!("oxidized_{rest}")
+            ("oxidized_", rest)
         } else if path.starts_with("oxidized_") || path.starts_with("waxed_") {
             return None;
         } else {
-            format!("exposed_{path}")
+            ("exposed_", path)
         };
-        let block = b.table.block_by_name(&format!("minecraft:{next}"))?;
+        let block = Self::copper_lookup(b, prefix, rest)?;
         Some(b.table.with_properties_of(block, state))
     }
     /// `WeatheringCopper.getPrevious` (and `getFirst` by repeating it) by
-    /// registry naming: the block one oxidation step back.
-    fn copper_previous_name(path: &str) -> Option<String> {
+    /// registry naming: the block one oxidation step back as `(prefix, rest)`.
+    fn copper_previous_parts(path: &str) -> Option<(&'static str, &str)> {
         if let Some(rest) = path.strip_prefix("oxidized_") {
-            Some(format!("weathered_{rest}"))
+            Some(("weathered_", rest))
         } else if let Some(rest) = path.strip_prefix("weathered_") {
-            Some(format!("exposed_{rest}"))
+            Some(("exposed_", rest))
         } else {
             path.strip_prefix("exposed_").map(|rest| {
                 if rest == "copper" {
-                    "copper_block".to_owned()
+                    ("", "copper_block")
                 } else {
-                    rest.to_owned()
+                    ("", rest)
                 }
             })
         }
@@ -1653,11 +1669,25 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn copper_stepped(&self, state: BlockStateId, all_the_way: bool) -> Option<BlockStateId> {
         let b = self.b;
         let name = &*b.table.info(b.block(state)).name;
-        let mut path = Self::copper_previous_name(name.strip_prefix("minecraft:")?)?;
-        while all_the_way && let Some(earlier) = Self::copper_previous_name(&path) {
-            path = earlier;
+        let (mut prefix, mut rest) = Self::copper_previous_parts(name.strip_prefix("minecraft:")?)?;
+        if all_the_way {
+            while !prefix.is_empty() {
+                if let Some(r) = rest.strip_prefix("exposed_") {
+                    rest = r;
+                }
+                prefix = match prefix {
+                    "weathered_" => "exposed_",
+                    "exposed_" => {
+                        if rest == "copper" {
+                            rest = "copper_block";
+                        }
+                        ""
+                    }
+                    _ => break,
+                };
+            }
         }
-        let block = b.table.block_by_name(&format!("minecraft:{path}"))?;
+        let block = Self::copper_lookup(b, prefix, rest)?;
         Some(b.table.with_properties_of(block, state))
     }
     /// `LightningBolt.clearCopperOnLightningStrike`: the struck copper goes
@@ -1909,6 +1939,7 @@ impl Behaviours {
     /// Whether a random tick at a block of `state` can do anything: what
     /// [`Self::tick_chunk_random_masked`]'s masks hold. `random_tick_at`
     /// ticks a randomly ticking block, then lava's fluid.
+    #[inline]
     pub fn random_tick_candidate(&self, state: BlockStateId) -> bool {
         self.is_randomly_ticking(state)
             || matches!(

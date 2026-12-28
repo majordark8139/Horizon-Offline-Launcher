@@ -57,11 +57,13 @@ pub enum Texels {
 }
 
 impl Texture {
+    #[inline]
     pub fn components(&self) -> usize {
         components(self.format.channels)
     }
 }
 
+#[inline]
 fn components(channels: u8) -> usize {
     match channels {
         1 => 1,
@@ -134,7 +136,7 @@ pub fn resolve_resources(
                 && s.bytes().all(|b| {
                     b.is_ascii_lowercase()
                         || b.is_ascii_digit()
-                        || b"_-.".contains(&b)
+                        || matches!(b, b'_' | b'-' | b'.')
                         || (slash && b == b'/')
                 })
                 && s.split('/').all(|part| part != ".." && part != ".")
@@ -161,6 +163,7 @@ pub fn resolve_resources(
     notes
 }
 
+#[inline]
 fn strip_suffix(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((base, n)) if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => base,
@@ -194,12 +197,12 @@ fn source(pack: &Pack, value: &str) -> Result<TextureSource, String> {
 
 /// `{"texture": {"blur": true, "clamp": false}}`: each flag, or `None` when it is missing.
 fn mcmeta(text: Option<&str>) -> (Option<bool>, Option<bool>) {
-    let flag = |key: &str| {
-        text.and_then(|t| t.split_once(&format!("\"{key}\"")))
+    let flag = |quoted: &str| {
+        text.and_then(|t| t.split_once(quoted))
             .map(|(_, after)| after.trim_start().trim_start_matches(':').trim_start())
             .map(|v| v.starts_with("true"))
     };
-    (flag("blur"), flag("clamp"))
+    (flag("\"blur\""), flag("\"clamp\""))
 }
 
 /// A PNG as 8-bit RGBA, rows top first.
@@ -215,25 +218,36 @@ pub fn decode_png(bytes: &[u8]) -> Option<Texture> {
     let pixels = &buf[..info.buffer_size()];
     let rgba: Vec<f32> = match info.color_type {
         png::ColorType::Rgba => pixels.iter().map(|&b| b as f32 / 255.0).collect(),
-        png::ColorType::Rgb => pixels
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .map(|b| b as f32 / 255.0)
-            .collect(),
-        png::ColorType::GrayscaleAlpha => pixels
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[0], p[0], p[1]])
-            .map(|b| b as f32 / 255.0)
-            .collect(),
-        png::ColorType::Grayscale => pixels
-            .iter()
-            .flat_map(|&g| [g, g, g, 255])
-            .map(|b| b as f32 / 255.0)
-            .collect(),
+        png::ColorType::Rgb => {
+            let chunks = pixels.as_chunks::<3>().0;
+            let mut out = Vec::with_capacity(chunks.len() * 4);
+            for p in chunks {
+                out.extend_from_slice(&[
+                    p[0] as f32 / 255.0,
+                    p[1] as f32 / 255.0,
+                    p[2] as f32 / 255.0,
+                    1.0,
+                ]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let chunks = pixels.as_chunks::<2>().0;
+            let mut out = Vec::with_capacity(chunks.len() * 4);
+            for p in chunks {
+                let g = p[0] as f32 / 255.0;
+                out.extend_from_slice(&[g, g, g, p[1] as f32 / 255.0]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(pixels.len() * 4);
+            for &g in pixels {
+                let gf = g as f32 / 255.0;
+                out.extend_from_slice(&[gf, gf, gf, 1.0]);
+            }
+            out
+        }
         png::ColorType::Indexed => return None,
     };
     Some(Texture {
@@ -372,6 +386,7 @@ enum Value {
 }
 
 impl Value {
+    #[inline]
     fn float(self, normalize: bool) -> f32 {
         match self {
             Value::U(v, max) if normalize => v as f32 / max,
@@ -382,6 +397,7 @@ impl Value {
         }
     }
 
+    #[inline]
     fn int(self) -> i32 {
         match self {
             Value::U(v, _) => v as i32,

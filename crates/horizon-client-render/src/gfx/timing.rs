@@ -243,7 +243,12 @@ impl GpuTimer {
     }
     /// GPU milliseconds of frames whose timestamps have arrived, oldest first.
     pub fn collect(&mut self, device: &wgpu::Device, out: &mut Vec<f32>) {
-        if device.poll(wgpu::PollType::Poll).is_err() {
+        if self
+            .slots
+            .iter()
+            .any(|slot| matches!(slot.state.load(Ordering::Acquire), RUNNING | PENDING))
+            && device.poll(wgpu::PollType::Poll).is_err()
+        {
             return;
         }
         for i in 0..SLOTS {

@@ -77,15 +77,18 @@ impl Anticheat {
 
 /// A UUID as `banned-players.json` writes it.
 fn uuid_text(uuid: u128) -> String {
-    let h = format!("{uuid:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    )
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [b'-'; 36];
+    let mut pos = 0;
+    for (i, byte) in uuid.to_be_bytes().into_iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            pos += 1;
+        }
+        out[pos] = HEX[(byte >> 4) as usize];
+        out[pos + 1] = HEX[(byte & 0x0f) as usize];
+        pos += 2;
+    }
+    String::from_utf8(out.to_vec()).expect("ascii hex uuid")
 }
 
 /// Server ticks a claim of the ground keeps its height after the ground last held the player.
@@ -94,15 +97,18 @@ const GROUND_GRACE: u64 = 10;
 /// Whether an entity of `kind` at `at` may carry a player standing at `player`: the entities players
 /// stand on (boats, rafts, minecarts, shulkers, happy ghasts, 4 blocks tall), within 4 blocks sideways and
 /// from a block above the player to a little more than a happy ghast's height below.
+#[inline]
 fn carries_player(kind: &str, at: [f64; 3], player: [f64; 3]) -> bool {
     let carrier = kind.ends_with("boat")
         || kind.ends_with("raft")
         || kind.contains("minecart")
         || kind == "minecraft:shulker"
         || kind == "minecraft:happy_ghast";
+    if !carrier {
+        return false;
+    }
     let up = player[1] - at[1];
-    carrier
-        && (at[0] - player[0]).abs() < 4.0
+    (at[0] - player[0]).abs() < 4.0
         && (at[2] - player[2]).abs() < 4.0
         && (-1.0..=4.5).contains(&up)
 }
@@ -209,6 +215,7 @@ impl Hub {
     }
 
     /// ServerboundPunchPacket: the arm swung, for `combat`.
+    #[inline]
     pub(super) fn anticheat_swing(&mut self, i: usize) {
         if self.anticheat.is_some() {
             self.guests[i].anticheat.attacks.swing();
@@ -234,6 +241,7 @@ impl Hub {
     }
 
     /// Whether the prediction records the players' client ticks.
+    #[inline]
     pub fn recording(&self) -> bool {
         self.anticheat
             .as_deref()
@@ -372,9 +380,17 @@ impl Hub {
             return None;
         }
         let half = f64::from(g.dimensions().width) / 2.0;
-        let lo =
-            [to[0] - half - 0.0625, to[1] - 0.6, to[2] - half - 0.0625].map(|v| v.floor() as i32);
-        let hi = [to[0] + half + 0.0625, to[1], to[2] + half + 0.0625].map(|v| v.floor() as i32);
+        let pad = half + 0.0625;
+        let lo = [
+            (to[0] - pad).floor() as i32,
+            (to[1] - 0.6).floor() as i32,
+            (to[2] - pad).floor() as i32,
+        ];
+        let hi = [
+            (to[0] + pad).floor() as i32,
+            to[1].floor() as i32,
+            (to[2] + pad).floor() as i32,
+        ];
         for x in lo[0]..=hi[0] {
             for z in lo[2]..=hi[2] {
                 for y in lo[1]..=hi[1] {
@@ -436,13 +452,18 @@ impl Hub {
         if let Some(i) = self.guests.iter().position(|g| g.conn == conn) {
             let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
             // The worst tick as played, so the log tells a lag, a glide or a ladder from a cheat.
-            let worst = over
-                .at_worst
-                .map_or(String::new(), |p| format!("; {}", p.describe()));
-            let detail = format!(
-                "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
-                over.worst, over.ticks
-            );
+            let detail = match over.at_worst {
+                Some(p) => format!(
+                    "moved up to {:.3} blocks off what its keys allow ({} {ticks}; {})",
+                    over.worst,
+                    over.ticks,
+                    p.describe()
+                ),
+                None => format!(
+                    "moved up to {:.3} blocks off what its keys allow ({} {ticks})",
+                    over.worst, over.ticks
+                ),
+            };
             let weight = over.weight;
             self.flag_to(
                 i,

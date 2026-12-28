@@ -1,6 +1,7 @@
 //! The first pass over a stage's tokens: what it declares at global scope, which of its
 //! functions take samplers, which outputs and built-ins it uses.
 
+use horizon_core::fast_hash::FxHashMap;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
@@ -59,7 +60,7 @@ pub(super) struct Stage<'p> {
     pub(super) out_copies: Vec<String>,
     /// Locations whose `hz_outN` is ours, filled from the pack's outputs: its vector type and
     /// the components written so far (a bit each).
-    pub(super) wide_outs: HashMap<u32, (&'static str, u8)>,
+    pub(super) wide_outs: FxHashMap<u32, (&'static str, u8)>,
     /// The stage calls `inverse`, which ours replaces, and doesn't define its own.
     pub(super) inverse: bool,
     /// The stage calls `textureGatherOffsets`, which naga lacks: ours is in the prelude.
@@ -74,19 +75,19 @@ pub(super) struct Stage<'p> {
     /// doesn't define itself: naga lacks them, so ours are in the prelude.
     pub(super) trinary: Vec<&'p str>,
     /// The pack's functions that take samplers: which parameters are samplers.
-    pub(super) sampler_functions: HashMap<String, Vec<bool>>,
+    pub(super) sampler_functions: FxHashMap<String, Vec<bool>>,
     /// The pack's structs: each member's type and name with its array suffix.
     pub(super) structs: HashMap<String, Vec<(String, String)>>,
     pub(super) outputs: BTreeSet<u32>,
     pub(super) frag_coord: bool,
     /// Tokens written differently, by index.
-    pub(super) replaced: HashMap<usize, String>,
+    pub(super) replaced: FxHashMap<usize, String>,
     /// Globals whose initializer runs in our `main` (`g = hz_init_g();`), in order.
     pub(super) inits: Vec<String>,
     /// Authored global names; automatic core matrix inputs must not hide them.
     pub(super) globals: BTreeSet<String>,
     /// Their captured array size constants and declarator ends: `.length()` stays type-only.
-    pub(super) runtime_array_lengths: HashMap<String, (String, usize)>,
+    pub(super) runtime_array_lengths: FxHashMap<String, (String, usize)>,
     pub(super) errors: Vec<Error>,
 }
 
@@ -215,18 +216,23 @@ pub(super) const LATER_KEYWORDS: [&str; 17] = [
 ];
 
 /// Vulkan GLSL's texture and sampler types, which naga's frontend reads as types, renamed.
-const VULKAN_TYPES: [(&str, &str); 9] = [
-    ("sampler", "hz_kw_sampler"),
-    ("samplerShadow", "hz_kw_samplerShadow"),
-    ("texture1D", "hz_kw_texture1D"),
-    ("texture2D", "hz_kw_texture2D"),
-    ("texture3D", "hz_kw_texture3D"),
-    ("textureCube", "hz_kw_textureCube"),
-    ("texture2DArray", "hz_kw_texture2DArray"),
-    ("texture2DMS", "hz_kw_texture2DMS"),
-    ("textureCubeArray", "hz_kw_textureCubeArray"),
-];
+#[inline]
+fn vulkan_type_rename(t: &str) -> Option<&'static str> {
+    Some(match t {
+        "sampler" => "hz_kw_sampler",
+        "samplerShadow" => "hz_kw_samplerShadow",
+        "texture1D" => "hz_kw_texture1D",
+        "texture2D" => "hz_kw_texture2D",
+        "texture3D" => "hz_kw_texture3D",
+        "textureCube" => "hz_kw_textureCube",
+        "texture2DArray" => "hz_kw_texture2DArray",
+        "texture2DMS" => "hz_kw_texture2DMS",
+        "textureCubeArray" => "hz_kw_textureCubeArray",
+        _ => return None,
+    })
+}
 
+#[inline]
 pub(super) fn significant(t: &str) -> bool {
     !t.trim().is_empty()
 }
@@ -266,10 +272,12 @@ fn output_kind(ty: &str) -> Option<(&'static str, usize, &'static str)> {
 }
 
 /// `sampler2D`, `isampler3D`, `usampler2D`, `sampler2DShadow`...
+#[inline]
 pub(super) fn is_sampler_type(t: &str) -> bool {
     t.trim_start_matches(['i', 'u']).starts_with("sampler")
 }
 
+#[inline]
 pub(super) fn is_ident(t: &str) -> bool {
     t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
@@ -331,22 +339,22 @@ impl<'p> Stage<'p> {
             attributes: Vec::new(),
             frag_outs: Vec::new(),
             out_copies: Vec::new(),
-            wide_outs: HashMap::new(),
+            wide_outs: FxHashMap::default(),
             inverse: false,
             gather_offsets: false,
             query_lod: false,
             scalar_dot: false,
             scalar_normalize: false,
             trinary: Vec::new(),
-            sampler_functions: HashMap::new(),
+            sampler_functions: FxHashMap::default(),
             structs: HashMap::new(),
             outputs: BTreeSet::new(),
             frag_coord: false,
             gbuffers: false,
-            replaced: HashMap::new(),
+            replaced: FxHashMap::default(),
             inits: Vec::new(),
             globals: BTreeSet::new(),
-            runtime_array_lengths: HashMap::new(),
+            runtime_array_lengths: FxHashMap::default(),
             errors: Vec::new(),
         };
         s.rename_vulkan_types();
@@ -468,8 +476,7 @@ impl<'p> Stage<'p> {
     /// sampler types (`sampler2D sampler`): renamed, unless called (`texture2D(...)`).
     fn rename_vulkan_types(&mut self) {
         for i in 0..self.tokens.len() {
-            let Some(&(_, renamed)) = VULKAN_TYPES.iter().find(|(t, _)| *t == self.tokens[i])
-            else {
+            let Some(renamed) = vulkan_type_rename(self.tokens[i]) else {
                 continue;
             };
             let called = self.tokens[i + 1..]

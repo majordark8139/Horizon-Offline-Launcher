@@ -195,8 +195,19 @@ fn envelope(value: &dyn Value) -> Option<Compound> {
         envelope
     })
 }
+#[inline]
+fn js_eq_ascii(k: &JavaString, s: &str) -> bool {
+    k.0.len() == s.len() && k.0.iter().zip(s.bytes()).all(|(&u, b)| u == u16::from(b))
+}
+#[inline]
+fn get_ascii<'a>(raw: &'a Compound, key: &str) -> Option<&'a Tag> {
+    raw.iter()
+        .find(|(k, _)| js_eq_ascii(k, key))
+        .map(|(_, v)| v)
+}
+#[inline]
 fn raw_value(raw: &Compound) -> Option<&Compound> {
-    match raw.get(&"value".into()) {
+    match get_ascii(raw, "value") {
         Some(Tag::Compound(value)) => Some(value),
         _ => None,
     }
@@ -216,7 +227,7 @@ impl Entry {
     }
     fn is_synced(&self) -> bool {
         match self {
-            Self::Raw(raw) => matches!(raw.get(&"sync".into()), Some(Tag::Byte(1))),
+            Self::Raw(raw) => matches!(get_ascii(raw, "sync"), Some(Tag::Byte(1))),
             Self::Decoded(value) => value.sync(),
         }
     }
@@ -294,7 +305,7 @@ impl Attachments {
         for (key, entry) in &self.entries {
             let encoded = match entry {
                 Entry::Raw(raw)
-                    if matches!(raw.get(&"copy_on_death".into()), Some(Tag::Byte(1))) =>
+                    if matches!(get_ascii(raw, "copy_on_death"), Some(Tag::Byte(1))) =>
                 {
                     Some(raw.clone())
                 }
@@ -320,10 +331,11 @@ impl Attachments {
         ty: &AttachmentType<T>,
     ) -> Result<Option<T>, AttachmentError> {
         ty.validate_policy()?;
-        if self
-            .raw
-            .get(&ty.namespace.into())
-            .is_some_and(|tag| !matches!(tag, Tag::Compound(_)))
+        if !self.raw.is_empty()
+            && self
+                .raw
+                .get(&ty.namespace.into())
+                .is_some_and(|tag| !matches!(tag, Tag::Compound(_)))
         {
             return Err(AttachmentError::InvalidNamespace);
         }
@@ -367,10 +379,11 @@ impl Attachments {
         value: T,
     ) -> Result<(), AttachmentError> {
         ty.validate_policy()?;
-        if self
-            .raw
-            .get(&ty.namespace.into())
-            .is_some_and(|tag| !matches!(tag, Tag::Compound(_)))
+        if !self.raw.is_empty()
+            && self
+                .raw
+                .get(&ty.namespace.into())
+                .is_some_and(|tag| !matches!(tag, Tag::Compound(_)))
         {
             return Err(AttachmentError::InvalidNamespace);
         }
@@ -383,7 +396,9 @@ impl Attachments {
         if ty.sync {
             self.pending.insert((ty.namespace.into(), ty.name.into()));
         }
-        if let Some(Tag::Compound(names)) = self.raw.get_mut(&ty.namespace.into()) {
+        if !self.raw.is_empty()
+            && let Some(Tag::Compound(names)) = self.raw.get_mut(&ty.namespace.into())
+        {
             names.remove(&ty.name.into());
         }
         Ok(())
@@ -402,7 +417,9 @@ impl Attachments {
         }
         let value = self.get_existing(ty);
         self.entries.remove(&(ty.namespace.into(), ty.name.into()));
-        if let Some(Tag::Compound(names)) = self.raw.get_mut(&ty.namespace.into()) {
+        if !self.raw.is_empty()
+            && let Some(Tag::Compound(names)) = self.raw.get_mut(&ty.namespace.into())
+        {
             names.remove(&ty.name.into());
         }
         value
@@ -439,6 +456,9 @@ impl Attachments {
     /// The changes to send to clients since the last call: the current value
     /// of each queued key, or `None` for one that is gone.
     pub fn take_sync_changes(&mut self) -> Vec<AttachmentSync> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
         std::mem::take(&mut self.pending)
             .into_iter()
             .map(|(namespace, name)| {
@@ -457,6 +477,9 @@ impl Attachments {
     }
     /// Every synced value, for a client that starts seeing the holder.
     pub fn synced(&self) -> Vec<AttachmentSync> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
         self.entries
             .iter()
             .filter(|(_, entry)| entry.is_synced())

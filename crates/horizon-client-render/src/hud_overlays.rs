@@ -136,10 +136,15 @@ pub(crate) fn compare_effects(a: &EffectIcon, o: &EffectIcon) -> Ordering {
 /// `Hud.extractEffects`: `effects` in `getActiveEffects` order; `demo` moves
 /// the icons below the demo timer.
 pub fn effects(w: i32, demo: bool, effects: &[EffectIcon]) -> Vec<GuiDraw> {
-    let mut out = Vec::new();
-    let mut sorted: Vec<&EffectIcon> = effects.iter().collect();
+    if effects.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: smallvec::SmallVec<[&EffectIcon; 16]> =
+        smallvec::SmallVec::with_capacity(effects.len());
+    sorted.extend(effects.iter());
     // Ordering.natural().reverse().sortedCopy.
     java_sort(&mut sorted, |a, b| compare_effects(b, a));
+    let mut out = Vec::with_capacity(sorted.len() * 2);
     let (mut beneficial, mut harmful) = (0, 0);
     for e in sorted.into_iter().filter(|e| e.show_icon) {
         let mut x = w;
@@ -516,7 +521,9 @@ pub struct BossBar {
     /// `BossBarOverlay` ordinal: progress, notched_6, _10, _12, _20.
     pub overlay: usize,
 }
+#[allow(dead_code)]
 const BOSS_COLORS: [&str; 7] = ["pink", "blue", "red", "green", "yellow", "purple", "white"];
+#[allow(dead_code)]
 const BOSS_OVERLAYS: [&str; 5] = [
     "progress",
     "notched_6",
@@ -524,17 +531,59 @@ const BOSS_OVERLAYS: [&str; 5] = [
     "notched_12",
     "notched_20",
 ];
+const BOSS_COLOR_BG: [&str; 7] = [
+    "boss_bar/pink_background",
+    "boss_bar/blue_background",
+    "boss_bar/red_background",
+    "boss_bar/green_background",
+    "boss_bar/yellow_background",
+    "boss_bar/purple_background",
+    "boss_bar/white_background",
+];
+const BOSS_COLOR_PROGRESS: [&str; 7] = [
+    "boss_bar/pink_progress",
+    "boss_bar/blue_progress",
+    "boss_bar/red_progress",
+    "boss_bar/green_progress",
+    "boss_bar/yellow_progress",
+    "boss_bar/purple_progress",
+    "boss_bar/white_progress",
+];
+const BOSS_OVERLAY_BG: [&str; 5] = [
+    "boss_bar/progress_background",
+    "boss_bar/notched_6_background",
+    "boss_bar/notched_10_background",
+    "boss_bar/notched_12_background",
+    "boss_bar/notched_20_background",
+];
+const BOSS_OVERLAY_PROGRESS: [&str; 5] = [
+    "boss_bar/progress_progress",
+    "boss_bar/notched_6_progress",
+    "boss_bar/notched_10_progress",
+    "boss_bar/notched_12_progress",
+    "boss_bar/notched_20_progress",
+];
 
 /// `BossHealthOverlay.extractRenderState`: the bars in event order, 19 pixels
 /// apart from y = 12 until a third of the screen height.
 pub fn boss_overlay(w: i32, h: i32, bars: &[BossBar], font: &Font) -> Vec<GuiDraw> {
-    let mut out = Vec::new();
+    if bars.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(bars.len() * 5);
     let mut y_offset = 12;
+    let x_left = w / 2 - 91;
+    let half_w = w / 2;
+    let max_y = h / 3;
     for bar in bars {
-        let x_left = w / 2 - 91;
-        let part = |out: &mut Vec<GuiDraw>, width: i32, kind: &str| {
-            let sprite = |name: String| GuiDraw::Sprite {
-                sprite: Cow::Owned(format!("boss_bar/{name}_{kind}")),
+        let part = |out: &mut Vec<GuiDraw>, width: i32, progress: bool| {
+            let (colors, overlays) = if progress {
+                (&BOSS_COLOR_PROGRESS, &BOSS_OVERLAY_PROGRESS)
+            } else {
+                (&BOSS_COLOR_BG, &BOSS_OVERLAY_BG)
+            };
+            let sprite = |name: &'static str| GuiDraw::Sprite {
+                sprite: Cow::Borrowed(name),
                 x: x_left,
                 y: y_offset,
                 w: width,
@@ -543,28 +592,28 @@ pub fn boss_overlay(w: i32, h: i32, bars: &[BossBar], font: &Font) -> Vec<GuiDra
                 color: crate::hud_layout::WHITE,
                 blend: crate::hud_layout::Blend::Textured,
             };
-            out.push(sprite(BOSS_COLORS[bar.color].to_owned()));
+            out.push(sprite(colors[bar.color]));
             if bar.overlay != 0 {
-                out.push(sprite(BOSS_OVERLAYS[bar.overlay].to_owned()));
+                out.push(sprite(overlays[bar.overlay]));
             }
         };
-        part(&mut out, 182, "background");
+        part(&mut out, 182, false);
         let progress = crate::hud_layout::lerp_discrete(bar.progress, 0, 182);
         if progress > 0 {
-            part(&mut out, progress, "progress");
+            part(&mut out, progress, true);
         }
         let name = bar.name.resolve_legacy();
         let width = width(font, &name);
         text(
             &mut out,
             name,
-            w / 2 - width / 2,
+            half_w - width / 2,
             y_offset - 9,
             crate::hud_layout::WHITE,
             true,
         );
         y_offset += 10 + 9;
-        if y_offset >= h / 3 {
+        if y_offset >= max_y {
             break;
         }
     }
@@ -603,6 +652,18 @@ pub fn jump_bar(w: i32, h: i32, cooldown: i32, scale: f32) -> Vec<GuiDraw> {
 
 /// `String.CASE_INSENSITIVE_ORDER` over UTF-16 code units.
 pub fn compare_ignore_case(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&p, &q) in a.as_bytes().iter().zip(b.as_bytes()) {
+            if p == q {
+                continue;
+            }
+            let cmp = p.to_ascii_lowercase().cmp(&q.to_ascii_lowercase());
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
     fn single(mut it: impl Iterator<Item = char>, c: char) -> char {
         match (it.next(), it.next()) {
             (Some(m), None) => m,
@@ -610,23 +671,29 @@ pub fn compare_ignore_case(a: &str, b: &str) -> Ordering {
         }
     }
     let unit = |u: u16| char::from_u32(u32::from(u));
-    let (x, y): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
-    for (&p, &q) in x.iter().zip(&y) {
-        if p == q {
-            continue;
-        }
-        let (Some(c1), Some(c2)) = (unit(p), unit(q)) else {
-            return p.cmp(&q);
-        };
-        let (u1, u2) = (single(c1.to_uppercase(), c1), single(c2.to_uppercase(), c2));
-        if u1 != u2 {
-            let (l1, l2) = (single(u1.to_lowercase(), u1), single(u2.to_lowercase(), u2));
-            if l1 != l2 {
-                return (l1 as u32).cmp(&(l2 as u32));
+    let (mut x, mut y) = (a.encode_utf16(), b.encode_utf16());
+    loop {
+        match (x.next(), y.next()) {
+            (Some(p), Some(q)) => {
+                if p == q {
+                    continue;
+                }
+                let (Some(c1), Some(c2)) = (unit(p), unit(q)) else {
+                    return p.cmp(&q);
+                };
+                let (u1, u2) = (single(c1.to_uppercase(), c1), single(c2.to_uppercase(), c2));
+                if u1 != u2 {
+                    let (l1, l2) = (single(u1.to_lowercase(), u1), single(u2.to_lowercase(), u2));
+                    if l1 != l2 {
+                        return (l1 as u32).cmp(&(l2 as u32));
+                    }
+                }
             }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
         }
     }
-    x.len().cmp(&y.len())
 }
 
 /// `Hud.displayScoreboardSidebar` for `objective`; `background` and
@@ -687,10 +754,9 @@ pub fn sidebar(
     let left = w - biggest - 3;
     let right = w - 3 + 2;
     let header_y = bottom - count * 9;
-    let mut out = vec![
-        fill(left - 2, header_y - 9 - 1, right, header_y - 1, header),
-        fill(left - 2, header_y - 1, right, bottom, background),
-    ];
+    let mut out = Vec::with_capacity(3 + rows.len() * 2);
+    out.push(fill(left - 2, header_y - 9 - 1, right, header_y - 1, header));
+    out.push(fill(left - 2, header_y - 1, right, bottom, background));
     let white = crate::hud_layout::WHITE;
     text(
         &mut out,
@@ -735,7 +801,12 @@ pub fn damage_bar(damage: i32, max_damage: i32) -> Option<(i32, u32)> {
 /// `GuiGraphicsExtractor.itemDecorations` for a non-empty stack at (x, y):
 /// the durability bar, the cooldown shade and the count.
 pub fn item_decorations(x: i32, y: i32, d: &ItemDecorations, font: &Font) -> Vec<GuiDraw> {
-    let mut out = vec![GuiDraw::Push(Vec::new())];
+    let cap = 2
+        + usize::from(d.bar.is_some()) * 2
+        + usize::from(d.cooldown > 0.0)
+        + usize::from(d.count != 1 || d.count_text.is_some());
+    let mut out = Vec::with_capacity(cap);
+    out.push(GuiDraw::Push(Vec::new()));
     if let Some((width, color)) = d.bar {
         let (left, top) = (x + 2, y + 13);
         out.push(fill(left, top, left + 13, top + 2, 0xFF00_0000));
@@ -1140,12 +1211,11 @@ impl SubtitleOverlay {
     /// `extractRenderState`: starts or stops listening as the option says,
     /// forgets old plays and lays out the boxes at the bottom right.
     pub fn extract(&mut self, frame: &SubtitleFrame, font: &Font, now: i64) -> Vec<GuiDraw> {
-        let mut out = Vec::new();
         if self.listening != frame.show {
             self.listening = frame.show;
         }
-        if !self.listening {
-            return out;
+        if !self.listening || self.subtitles.is_empty() {
+            return Vec::new();
         }
         let position = frame.position;
         let (f, u) = (frame.forward, frame.up);
@@ -1155,31 +1225,41 @@ impl SubtitleOverlay {
             f[2] * u[0] - f[0] * u[2],
             f[0] * u[1] - f[1] * u[0],
         ];
-        let width_of = |t: &Text| width(font, t);
-        let mut audible = Vec::new();
+        let max_age = 3000.0 * frame.multiplier;
+        let mut audible: Vec<(usize, Text, i32, PlayedAt)> = Vec::new();
         let mut width = 0;
         for (i, s) in self.subtitles.iter_mut().enumerate() {
             if !s.played.is_empty() {
-                s.purge_old_instances(3000.0 * frame.multiplier, now);
+                s.purge_old_instances(max_age, now);
             }
-            if s.audible_from(position) && !s.played.is_empty() {
-                let text_width = width_of(&Text::translate(&s.key, &[]));
+            if s.played.is_empty() {
+                continue;
+            }
+            let closest = s.best_candidate(position);
+            let is_audible = s.range.is_infinite()
+                || closest.is_some_and(|p| closer_than(position, p.location, s.range));
+            if is_audible {
+                let text_value = Text::translate(&s.key, &[]);
+                let text_width = crate::hud_layout::width(font, &text_value);
                 width = width.max(text_width);
-                audible.push((i, text_width));
+                if let Some(closest) = closest {
+                    audible.push((i, text_value, text_width, closest));
+                }
             }
         }
         if audible.is_empty() {
-            return out;
+            return Vec::new();
         }
-        let w = |s: &str| font.width(s) as i32;
-        width += w("<") + w(" ") + w(">") + w(" ");
-        let mut row = 0;
-        for (i, text_width) in audible {
+        let w_lt = font.width("<") as i32;
+        let w_gt = font.width(">") as i32;
+        let w_sp = font.width(" ") as i32;
+        width += w_lt + w_sp + w_gt + w_sp;
+        let half_width = width / 2;
+        let height = 9;
+        let half_height = height / 2;
+        let mut out = Vec::with_capacity(audible.len() * 5);
+        for (row, (i, text_value, text_width, closest)) in audible.into_iter().enumerate() {
             let s = &self.subtitles[i];
-            let text_value = Text::translate(&s.key, &[]);
-            let Some(closest) = s.best_candidate(position) else {
-                continue;
-            };
             let mut delta = [
                 closest.location[0] - position[0],
                 closest.location[1] - position[1],
@@ -1195,14 +1275,11 @@ impl SubtitleOverlay {
             let dot = |a: [f64; 3]| a[0] * delta[0] + a[1] * delta[1] + a[2] * delta[2];
             let (rightness, forwardness) = (dot(right), dot(f));
             let in_view = forwardness > 0.5;
-            let half_width = width / 2;
-            let height = 9;
-            let half_height = height / 2;
             let brightness = s.brightness(closest, frame.multiplier, now);
             out.push(GuiDraw::Push(vec![
                 PoseOp::Translate(
                     frame.width as f32 - half_width as f32 * 1.0 - 2.0,
-                    (frame.height - 35) as f32 - (row * (height + 1)) as f32 * 1.0,
+                    (frame.height - 35) as f32 - (row as i32 * (height + 1)) as f32 * 1.0,
                 ),
                 PoseOp::Scale(1.0, 1.0),
             ]));
@@ -1220,7 +1297,7 @@ impl SubtitleOverlay {
                     text(
                         &mut out,
                         Text::literal(">"),
-                        half_width - w(">"),
+                        half_width - w_gt,
                         -half_height,
                         color,
                         true,
@@ -1245,7 +1322,6 @@ impl SubtitleOverlay {
                 true,
             );
             out.push(GuiDraw::Pop);
-            row += 1;
         }
         out
     }

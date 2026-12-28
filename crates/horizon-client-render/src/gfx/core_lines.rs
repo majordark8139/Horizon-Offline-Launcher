@@ -58,18 +58,17 @@ impl CoreLines {
         // Vanilla's LINES pipeline has no samplers: a pack that reads one is not used. The
         // blocks' sizes are checked here too, not at the draw: a pack's own larger block fails
         // in this scope.
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..4)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
+        let entries: [wgpu::BindGroupLayoutEntry; 4] =
+            std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+                binding: i as u32,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(BLOCK_SIZES[binding as usize]),
+                    min_binding_size: wgpu::BufferSize::new(BLOCK_SIZES[i]),
                 },
                 count: None,
-            })
-            .collect();
+            });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Resource pack lines"),
             entries: &entries,
@@ -80,16 +79,15 @@ impl CoreLines {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let resources: Vec<wgpu::BindGroupEntry> = (0..4)
-            .map(|i| wgpu::BindGroupEntry {
+        let resources: [wgpu::BindGroupEntry<'_>; 4] =
+            std::array::from_fn(|i| wgpu::BindGroupEntry {
                 binding: i as u32,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &uniform,
                     offset: BLOCK_OFFSETS[i],
                     size: wgpu::BufferSize::new(BLOCK_SIZES[i]),
                 }),
-            })
-            .collect();
+            });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Resource pack lines"),
             layout: &layout,
@@ -152,12 +150,14 @@ impl CoreLines {
         })
     }
 
+    #[inline]
     pub(super) fn uniform(&self) -> &wgpu::Buffer {
         &self.uniform
     }
 
     /// Draw `edges` (instances of the outline buffer bound at slot 0) with the pack's shader:
     /// the secondary stroke without depth writes. The caller sets its own group 0 again after.
+    #[inline]
     pub(super) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -190,7 +190,7 @@ pub(super) fn uniforms(
 ) -> Vec<u8> {
     let projection = jitter * view.projection * pose;
     let model_view = view.view * Mat4::from_scale(glam::Vec3::splat(layering));
-    let mut data = vec![0f32; 256];
+    let mut data = [0f32; 256];
     data[64..80].copy_from_slice(&projection.to_cols_array());
     let transforms = 128;
     data[transforms..transforms + 16].copy_from_slice(&model_view.to_cols_array());
@@ -198,7 +198,7 @@ pub(super) fn uniforms(
     data[transforms + 32..transforms + 36].fill(1.0);
     data[192..196].copy_from_slice(&fog_color);
     data[196..202].copy_from_slice(&fog);
-    let mut bytes: Vec<u8> = bytemuck::cast_slice(&data).to_vec();
+    let mut bytes = bytemuck::cast_slice(&data).to_vec();
     bytes[..48].copy_from_slice(&globals);
     bytes
 }

@@ -1027,12 +1027,14 @@ impl Items {
             enchantments: Arc::new(crate::enchant::Enchantments::load_with(root, overlay)),
         })
     }
+    #[inline]
     pub fn get(&self, id: &str) -> Option<&ItemInfo> {
         self.items.get(id)
     }
     /// `ItemStack.get(DataComponents.MOB_VISIBILITY).visibility()` when the
     /// prototype's equippable slot is `slot` and `targeting` is in
     /// `targetingEntityTypes`. None otherwise (`getVisibilityPercent` skips it).
+    #[inline]
     pub fn worn_visibility(&self, item: &str, slot: &str, targeting: &str) -> Option<f32> {
         let (equip, vis) = self.mob_visibility.get(item)?;
         if equip == slot && vis.targeting.contains(targeting) {
@@ -1098,10 +1100,12 @@ impl Items {
         }
     }
     /// Whether `block` is in the block tag `tag` (`minecraft:fire`, no `#`).
+    #[inline]
     pub fn block_in_tag(&self, tag: &str, block: &str) -> bool {
         self.block_tags.get(tag).is_some_and(|s| s.contains(block))
     }
     /// Whether an item belongs to a loaded item tag.
+    #[inline]
     pub fn item_in_tag(&self, tag: &str, item: &str) -> bool {
         self.item_tags.get(tag).is_some_and(|s| s.contains(item))
     }

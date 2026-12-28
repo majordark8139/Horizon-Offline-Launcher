@@ -14,9 +14,15 @@
 //! survive and only what the game changed is replaced.
 use horizon_world::nbt::{Compound, Tag};
 
+#[inline]
+fn js_eq_ascii(k: &horizon_world::nbt::JavaString, s: &str) -> bool {
+    k.0.len() == s.len() && k.0.iter().zip(s.bytes()).all(|(&u, b)| u == u16::from(b))
+}
+#[inline]
 fn string(s: &str) -> Tag {
     Tag::String(s.into())
 }
+#[inline]
 fn text(tag: Option<&Tag>) -> Option<String> {
     match tag {
         Some(Tag::String(s)) => Some(s.to_string_lossy()),
@@ -24,6 +30,7 @@ fn text(tag: Option<&Tag>) -> Option<String> {
     }
 }
 /// `CompoundTag.getIntOr`: any numeric tag (floats floor).
+#[inline]
 fn int(tag: Option<&Tag>) -> Option<i32> {
     Some(match tag? {
         Tag::Byte(v) => i32::from(*v),
@@ -35,6 +42,7 @@ fn int(tag: Option<&Tag>) -> Option<i32> {
         _ => return None,
     })
 }
+#[inline]
 fn long(tag: Option<&Tag>) -> Option<i64> {
     Some(match tag? {
         Tag::Long(v) => *v,
@@ -43,6 +51,7 @@ fn long(tag: Option<&Tag>) -> Option<i64> {
         other => i64::from(int(Some(other))?),
     })
 }
+#[inline]
 fn float(tag: Option<&Tag>) -> Option<f32> {
     Some(match tag? {
         Tag::Float(b) => f32::from_bits(*b),
@@ -51,12 +60,15 @@ fn float(tag: Option<&Tag>) -> Option<f32> {
         other => int(Some(other))? as f32,
     })
 }
+#[inline]
 fn flag(tag: Option<&Tag>) -> Option<bool> {
     Some(int(tag)? != 0)
 }
+#[inline]
 fn boolean(v: bool) -> Tag {
     Tag::Byte(i8::from(v))
 }
+#[inline]
 fn f32_tag(v: f32) -> Tag {
     Tag::Float(v.to_bits())
 }
@@ -77,6 +89,7 @@ struct Fields<'a> {
     out: Compound,
 }
 impl<'a> Fields<'a> {
+    #[inline]
     fn put(&mut self, key: &str, value: Tag) {
         self.out.insert(key.into(), value);
     }
@@ -105,8 +118,10 @@ impl<'a> Fields<'a> {
         self.put(key, boolean(v));
     }
     fn string(&mut self, key: &str, default: &str) {
-        let v = text(self.input.get(key)).unwrap_or_else(|| default.to_owned());
-        self.put(key, string(&v));
+        match self.input.get(key) {
+            Some(Tag::String(s)) => self.put(key, Tag::String(s.clone())),
+            _ => self.put(key, string(default)),
+        }
     }
     /// An optional value written as loaded, when it has the expected shape.
     fn keep(&mut self, key: &str, valid: impl Fn(&Tag) -> bool) {
@@ -200,15 +215,17 @@ pub fn component(tag: &Tag) -> Option<Tag> {
 /// `ItemStack.CODEC`: `id`, `count` (1..=99, default 1) and a non-empty `components`
 /// patch kept as loaded. None for the empty stack and for invalid stacks.
 pub fn stack(tag: &Tag) -> Option<Tag> {
-    let id = text(tag.get("id"))?;
-    if id.is_empty() || id == "minecraft:air" {
+    let Some(Tag::String(id)) = tag.get("id") else {
+        return None;
+    };
+    if id.0.is_empty() || js_eq_ascii(id, "minecraft:air") {
         return None;
     }
     let count = int(tag.get("count")).unwrap_or(1);
     if !(1..=99).contains(&count) {
         return None;
     }
-    let mut out = vec![("id", string(&id)), ("count", Tag::Int(count))];
+    let mut out = vec![("id", Tag::String(id.clone())), ("count", Tag::Int(count))];
     if let Some(c @ Tag::Compound(map)) = tag.get("components")
         && !map.is_empty()
     {
@@ -221,7 +238,10 @@ fn template(tag: &Tag) -> Option<Tag> {
     match tag {
         Tag::String(_) => Some(tag.clone()),
         Tag::Compound(_) => {
-            let mut out = vec![("id", string(&text(tag.get("id"))?))];
+            let Some(Tag::String(id)) = tag.get("id") else {
+                return None;
+            };
+            let mut out = vec![("id", Tag::String(id.clone()))];
             if let Some(count) = int(tag.get("count")).filter(|c| *c != 1) {
                 out.push(("count", Tag::Int(count)));
             }
@@ -237,15 +257,19 @@ fn template(tag: &Tag) -> Option<Tag> {
 }
 /// `ItemStackWithSlot` entries of a container of `size` slots, by ascending slot.
 fn items(tag: Option<&Tag>, size: usize) -> Vec<Tag> {
+    let Some(Tag::List(list)) = tag else {
+        return Vec::new();
+    };
+    if list.is_empty() {
+        return Vec::new();
+    }
     let mut slots: Vec<Option<Tag>> = vec![None; size];
-    if let Some(Tag::List(list)) = tag {
-        for entry in list {
-            let (Some(slot), Some(item)) = (int(entry.get("Slot")), stack(entry)) else {
-                continue;
-            };
-            if (0..size as i32).contains(&slot) {
-                slots[slot as usize] = Some(item);
-            }
+    for entry in list {
+        let (Some(slot), Some(item)) = (int(entry.get("Slot")), stack(entry)) else {
+            continue;
+        };
+        if (0..size as i32).contains(&slot) {
+            slots[slot as usize] = Some(item);
         }
     }
     slots

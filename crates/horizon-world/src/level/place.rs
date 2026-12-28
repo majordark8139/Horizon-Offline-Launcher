@@ -130,16 +130,19 @@ pub(crate) fn ordered_by_nearest(yaw: f32, pitch: f32) -> [Direction; 6] {
 }
 
 /// `Direction.fromYRot`.
+#[inline]
 pub(crate) fn from_y_rot(yaw: f64) -> Direction {
     let value = ((yaw / 90.0 + 0.5).floor() as i64 & 3) as i32;
     super::query::from_2d(value)
 }
 
 /// `RotationSegment.convertToSegment(float)`.
+#[inline]
 pub(crate) fn rotation_segment(degrees: f32) -> i32 {
     ((degrees * (16.0 / 360.0) + 0.5).floor() as i32) & 15
 }
 /// `RotationSegment.convertToSegment(Direction)`.
+#[inline]
 fn rotation_segment_of(direction: Direction) -> i32 {
     if !is_horizontal(direction) {
         0
@@ -149,6 +152,7 @@ fn rotation_segment_of(direction: Direction) -> i32 {
 }
 
 impl PlacementContext {
+    #[inline]
     fn horizontal_direction(&self) -> Direction {
         from_y_rot(f64::from(self.yaw))
     }
@@ -166,9 +170,11 @@ impl PlacementContext {
         }
         directions
     }
+    #[inline]
     fn nearest_looking_direction(&self) -> Direction {
         ordered_by_nearest(self.yaw, self.pitch)[0]
     }
+    #[inline]
     fn nearest_looking_vertical(&self) -> Direction {
         if self.pitch < 0.0 {
             Direction::Up
@@ -176,10 +182,12 @@ impl PlacementContext {
             Direction::Down
         }
     }
+    #[inline]
     fn click_y(&self) -> f64 {
         self.hit.y - f64::from(self.pos.y)
     }
     /// `UseOnContext.getClickedPos` vs `BlockPlaceContext.getClickedPos`.
+    #[inline]
     fn half_from_click(&self) -> bool {
         // true = bottom
         self.face != Direction::Down && (self.face == Direction::Up || self.click_y() <= 0.5)
@@ -187,6 +195,7 @@ impl PlacementContext {
 }
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+    #[inline]
     fn item_is(&self, ctx: &PlacementContext, block: BlockId) -> bool {
         !ctx.item.is_empty() && *self.b.block_data(block).item == *ctx.item
     }
@@ -276,11 +285,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         default(self)
     }
 
+    #[inline]
     fn fluid_is_water_source(&self, pos: BlockPos) -> bool {
-        self.fluid_at(pos) == FluidState::WATER || {
-            let f = self.fluid_at(pos);
-            f.kind() == crate::fluid::FluidKind::Water
-        }
+        let f = self.fluid_at(pos);
+        f == FluidState::WATER || f.kind() == crate::fluid::FluidKind::Water
     }
 
     /// `Block.getStateForPlacement(context)` for `block`, after the level's
@@ -344,8 +352,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let table = &b.table;
         let default = b.default_of(block);
         let pos = ctx.pos;
-        let water_source = self.fluid_is_water_source(pos);
-        let wl = |state: BlockStateId| table.set_bool(state, p.waterlogged, water_source);
+        let mut water_source: Option<bool> = None;
+        macro_rules! wl {
+            ($state:expr) => {{
+                let ws = *water_source.get_or_insert_with(|| self.fluid_is_water_source(pos));
+                table.set_bool($state, p.waterlogged, ws)
+            }};
+        }
         macro_rules! sup {
             () => {
                 self.placement_at(block, depth + 1, ctx)
@@ -405,7 +418,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 None
             }
-            Class::AmethystCluster => Some(table.set_dir(wl(default), p.facing, ctx.face)),
+            Class::AmethystCluster => Some(table.set_dir(wl!(default), p.facing, ctx.face)),
             Class::Anvil => Some(table.set_dir(default, p.facing, clockwise(horizontal))),
             Class::BambooStalk => {
                 if self.fluid_at(pos).kind() != crate::fluid::FluidKind::Empty {
@@ -435,7 +448,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::Banner => {
                 Some(table.set_int(default, p.rotation, rotation_segment(ctx.yaw + 180.0)))
             }
-            Class::StandingSign => Some(wl(table.set_int(
+            Class::StandingSign => Some(wl!(table.set_int(
                 default,
                 p.rotation,
                 rotation_segment(ctx.yaw + 180.0),
@@ -472,7 +485,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 } else {
                     default
                 };
-                Some(wl(state))
+                Some(wl!(state))
             }
             Class::CalibratedSculkSensor => {
                 let state = sup!()?;
@@ -517,7 +530,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         state = table.set_dir(state, p.facing, facing);
                         if self.can_survive(state, pos) {
                             return Some(Some(match class {
-                                Class::WallSign | Class::Ladder => wl(state),
+                                Class::WallSign | Class::Ladder => wl!(state),
                                 _ => state,
                             }));
                         }
@@ -547,7 +560,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         if self.can_survive(state, pos)
                             && self.wall_hanging_sign_can_place(state, pos)
                         {
-                            return Some(Some(wl(state)));
+                            return Some(Some(wl!(state)));
                         }
                     }
                 }
@@ -586,7 +599,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 } else {
                     rotation_segment(ctx.yaw + 180.0)
                 };
-                Some(wl(table.set_int(
+                Some(wl!(table.set_int(
                     table.set_bool(default, p.attached, attached_to_middle),
                     p.rotation,
                     segment,
@@ -600,7 +613,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 } else {
                     "north_south"
                 };
-                Some(wl(table.set_text(default, p.shape, shape)))
+                Some(wl!(table.set_text(default, p.shape, shape)))
             }
             Class::Bell => {
                 let face = ctx.face;
@@ -682,7 +695,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     Some(table.cycle(current, p.candles))
                 } else {
                     let state = sup!()?;
-                    Some(wl(state))
+                    Some(wl!(state))
                 }
             }
             Class::SeaPickle => {
@@ -695,7 +708,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     ))
                 } else {
                     let state = sup!()?;
-                    Some(wl(state))
+                    Some(wl!(state))
                 }
             }
             Class::TurtleEgg => {
@@ -763,7 +776,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     }
                 }
                 let state =
-                    wl(table.set_text(table.set_dir(default, p.facing, facing), p.kind, kind));
+                    wl!(table.set_text(table.set_dir(default, p.facing, facing), p.kind, kind));
                 Some(self.copper_chest_least_oxidized(state, pos))
             }
             Class::ChorusPlant => Some(self.chorus_plant_with_connections(pos, default)),
@@ -779,7 +792,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
             }
             Class::CopperGolemStatue | Class::EnderChest | Class::Shelf => {
-                let mut state = wl(table.set_dir(default, p.facing, horizontal.opposite()));
+                let mut state = wl!(table.set_dir(default, p.facing, horizontal.opposite()));
                 if class == Class::Shelf {
                     let signal = self.has_neighbor_signal(pos);
                     state = table.set_bool(state, p.powered, signal);
@@ -836,7 +849,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::DecoratedPot => {
                 let state = table.set_dir(default, p.facing, horizontal);
-                Some(table.set_bool(wl(state), p.cracked, false))
+                Some(table.set_bool(wl!(state), p.cracked, false))
             }
             Class::Door => {
                 if pos.y < self.level.max_y() - 1
@@ -885,7 +898,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::DriedGhast => {
                 let state = sup!()?;
-                Some(table.set_dir(wl(state), p.facing, horizontal.opposite()))
+                Some(table.set_dir(wl!(state), p.facing, horizontal.opposite()))
             }
             Class::EndRod => {
                 let behind = self.state(rel(pos, ctx.face.opposite()));
@@ -895,7 +908,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     Some(table.set_dir(default, p.facing, ctx.face))
                 }
             }
-            Class::LightningRod => Some(wl(table.set_dir(default, p.facing, ctx.face))),
+            Class::LightningRod => Some(wl!(table.set_dir(default, p.facing, ctx.face))),
             Class::ShulkerBox => Some(table.set_dir(default, p.facing, ctx.face)),
             Class::FaceAttachedHorizontalDirectional => {
                 for direction in ctx.nearest_looking_directions() {
@@ -942,7 +955,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         self.fence_connects_to(default, neighbour, sturdy, direction.opposite());
                     state = table.set_bool(state, self.direction_prop(direction), connect);
                 }
-                Some(wl(state))
+                Some(wl!(state))
             }
             Class::IronBars => {
                 let mut state = default;
@@ -960,7 +973,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         self.bars_attach_to(neighbour, sturdy),
                     );
                 }
-                Some(wl(state))
+                Some(wl!(state))
             }
             Class::Wall => {
                 let sides = [
@@ -979,7 +992,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 });
                 let top_pos = above(pos);
                 let top = self.state(top_pos);
-                Some(self.wall_shape(wl(default), top_pos, top, sides))
+                Some(self.wall_shape(wl!(default), top_pos, top, sides))
             }
             Class::FenceGate => {
                 let open = self.has_neighbor_signal(pos);
@@ -1025,7 +1038,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::HangingRoots => {
                 let state = sup!()?;
-                Some(wl(state))
+                Some(wl!(state))
             }
             Class::Hopper => {
                 let direction = ctx.face.opposite();
@@ -1049,14 +1062,14 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     if axis_of(direction) == Axis::Y {
                         let state = table.set_bool(default, p.hanging, direction == Direction::Up);
                         if self.can_survive(state, pos) {
-                            return Some(Some(wl(state)));
+                            return Some(Some(wl!(state)));
                         }
                     }
                 }
                 None
             }
             Class::Leaves => {
-                let state = wl(table.set_bool(default, p.persistent, true));
+                let state = wl!(table.set_bool(default, p.persistent, true));
                 let mut distance = 7;
                 for direction in Direction::ALL {
                     distance =
@@ -1069,7 +1082,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::MangrovePropagule => {
                 let state = sup!()?;
-                Some(table.set_int(wl(state), p.age, 4))
+                Some(table.set_int(wl!(state), p.age, 4))
             }
             Class::MossyCarpet => Some(self.mossy_carpet_updated_state(default, pos, true)),
             Class::Multiface => {
@@ -1106,7 +1119,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         false,
                     )));
                 }
-                let result = wl(table.set_text(default, p.kind, "bottom"));
+                let result = wl!(table.set_text(default, p.kind, "bottom"));
                 if ctx.half_from_click() {
                     Some(result)
                 } else {
@@ -1120,7 +1133,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     "top"
                 };
                 let state =
-                    wl(table.set_text(table.set_dir(default, p.facing, horizontal), p.half, half));
+                    wl!(table.set_text(table.set_dir(default, p.facing, horizontal), p.half, half));
                 let shape = self.stairs_shape(state, pos);
                 Some(table.set_text(state, p.shape, shape))
             }
@@ -1147,7 +1160,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 if self.has_neighbor_signal(pos) {
                     state = table.set_bool(table.set_bool(state, p.open, true), p.powered, true);
                 }
-                Some(wl(state))
+                Some(wl!(state))
             }
             Class::Snowy => {
                 let snowy = b.in_set(self.above_state(pos), &t.snow);
@@ -1164,7 +1177,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 };
                 let thickness = self.speleothem_thickness_for(block, pos, tip, !ctx.sneaking);
                 let state = table.set_dir(default, p.vertical_direction, tip);
-                Some(wl(table.set_text(state, p.thickness, thickness)))
+                Some(wl!(table.set_text(state, p.thickness, thickness)))
             }
             Class::TripWire => {
                 let mut state = default;
@@ -1214,26 +1227,52 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if !b.instance_of(connected, Class::CopperChest) {
             return state;
         }
-        let name = |s: BlockStateId| b.table.name(s).trim_start_matches("minecraft:").to_owned();
+        let name = |s: BlockStateId| {
+            let raw = b.table.name(s);
+            raw.strip_prefix("minecraft:").unwrap_or(raw)
+        };
         let weather = |n: &str| {
-            let n = n.trim_start_matches("waxed_");
-            ["exposed_", "weathered_", "oxidized_"]
-                .iter()
-                .position(|p| n.starts_with(p))
-                .map_or(0, |i| i + 1)
+            let n = n.strip_prefix("waxed_").unwrap_or(n);
+            if n.starts_with("exposed_") {
+                1
+            } else if n.starts_with("weathered_") {
+                2
+            } else if n.starts_with("oxidized_") {
+                3
+            } else {
+                0
+            }
         };
         let (own, other) = (name(state), name(connected));
-        let (mut own_block, mut other_block) = (own.clone(), other.clone());
-        if own.starts_with("waxed_") != other.starts_with("waxed_") {
-            own_block = own.trim_start_matches("waxed_").to_owned();
-            other_block = other.trim_start_matches("waxed_").to_owned();
-        }
-        let least = if weather(&own) <= weather(&other) {
+        let (own_waxed, other_waxed) = (own.starts_with("waxed_"), other.starts_with("waxed_"));
+        let (own_block, other_block) = if own_waxed != other_waxed {
+            (
+                own.strip_prefix("waxed_").unwrap_or(own),
+                other.strip_prefix("waxed_").unwrap_or(other),
+            )
+        } else {
+            (own, other)
+        };
+        let least = if weather(own) <= weather(other) {
             own_block
         } else {
             other_block
         };
-        match b.table.block_by_name(&format!("minecraft:{least}")) {
+        const NS: &[u8] = b"minecraft:";
+        let total = NS.len() + least.len();
+        let mut buf = [0u8; 64];
+        let found = if total <= buf.len() {
+            buf[..NS.len()].copy_from_slice(NS);
+            buf[NS.len()..total].copy_from_slice(least.as_bytes());
+            if let Ok(full) = std::str::from_utf8(&buf[..total]) {
+                b.table.block_by_name(full)
+            } else {
+                b.table.block_by_name(&format!("minecraft:{least}"))
+            }
+        } else {
+            b.table.block_by_name(&format!("minecraft:{least}"))
+        };
+        match found {
             Some(block) => b.table.with_properties_of(block, state),
             None => state,
         }
@@ -1247,14 +1286,32 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         pos: BlockPos,
     ) -> Option<BlockStateId> {
         let b = self.b;
-        let block = b.table.name(copper).trim_start_matches("minecraft:");
-        let chest = match block {
-            "copper_block" => "copper_chest".to_owned(),
-            "waxed_copper_block" => "waxed_copper_chest".to_owned(),
-            n if n.ends_with("_copper") => format!("{n}_chest"),
-            _ => "copper_chest".to_owned(),
+        let raw = b.table.name(copper);
+        let block = raw.strip_prefix("minecraft:").unwrap_or(raw);
+        let block = match block {
+            "copper_block" => b.table.block_by_name("minecraft:copper_chest")?,
+            "waxed_copper_block" => b.table.block_by_name("minecraft:waxed_copper_chest")?,
+            n if n.ends_with("_copper") => {
+                const NS: &[u8] = b"minecraft:";
+                const SUF: &[u8] = b"_chest";
+                let total = NS.len() + n.len() + SUF.len();
+                let mut buf = [0u8; 64];
+                if total <= buf.len() {
+                    let mid = NS.len() + n.len();
+                    buf[..NS.len()].copy_from_slice(NS);
+                    buf[NS.len()..mid].copy_from_slice(n.as_bytes());
+                    buf[mid..total].copy_from_slice(SUF);
+                    if let Ok(full) = std::str::from_utf8(&buf[..total]) {
+                        b.table.block_by_name(full)?
+                    } else {
+                        b.table.block_by_name(&format!("minecraft:{n}_chest"))?
+                    }
+                } else {
+                    b.table.block_by_name(&format!("minecraft:{n}_chest"))?
+                }
+            }
+            _ => b.table.block_by_name("minecraft:copper_chest")?,
         };
-        let block = b.table.block_by_name(&format!("minecraft:{chest}"))?;
         let default = b.default_of(block);
         let kind = if self.chest_candidate_partner_facing(default, pos, clockwise(facing))
             == Some(facing)
@@ -1338,10 +1395,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     fn wall_hanging_sign_can_place(&self, state: BlockStateId, pos: BlockPos) -> bool {
         let b = self.b;
         let facing = b.facing(state);
+        let hanging_tag = b.tag("minecraft:wall_hanging_signs");
         let attach = |side: Direction, face: Direction| {
             let attach_state = self.rel_state(pos, side);
-            if b.tag("minecraft:wall_hanging_signs")
-                .is_some_and(|tag| b.in_set(attach_state, tag))
+            if hanging_tag.is_some_and(|tag| b.in_set(attach_state, tag))
             {
                 axis_of(b.facing(attach_state)) == axis_of(facing)
             } else {
@@ -1403,9 +1460,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let p = b.props;
         let base = tip.opposite();
+        let speleothems = b.tag("minecraft:speleothems");
         let is_with = |state: BlockStateId, direction: Direction| {
-            b.tag("minecraft:speleothems")
-                .is_some_and(|tag| b.in_set(state, tag))
+            speleothems.is_some_and(|tag| b.in_set(state, tag))
                 && b.table.dir(state, p.vertical_direction) == Some(direction)
         };
         let front = self.rel_state(pos, tip);
@@ -1596,9 +1653,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         let state = match binding.kind {
             ItemKind::StandingAndWall | ItemKind::HangingSign => {
-                let wall = binding
-                    .wall_block
-                    .and_then(|wall| self.state_for_placement(wall, &ctx));
+                let mut wall_cache: Option<Option<BlockStateId>> = None;
                 let attachment = binding.attachment.unwrap_or(Direction::Down);
                 let mut chosen = None;
                 for direction in ctx.nearest_looking_directions() {
@@ -1608,7 +1663,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     let candidate = if direction == attachment {
                         self.state_for_placement(binding.block, &ctx)
                     } else {
-                        wall
+                        *wall_cache.get_or_insert_with(|| {
+                            binding
+                                .wall_block
+                                .and_then(|wall| self.state_for_placement(wall, &ctx))
+                        })
                     };
                     if let Some(candidate) = candidate {
                         let hanging_ok = binding.kind != ItemKind::HangingSign

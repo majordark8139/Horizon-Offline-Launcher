@@ -20,17 +20,59 @@ pub const TRIANGLES: usize = 16;
 /// weight the shader used to compute per pixel.
 pub const VERTICES: usize = TRIANGLES * 3;
 
+struct FanTrig {
+    horizon: [(f32, f32); 2],
+    rim: [(f32, f32); TRIANGLES],
+}
+
+fn fan_trig() -> &'static FanTrig {
+    static TRIG: std::sync::OnceLock<FanTrig> = std::sync::OnceLock::new();
+    TRIG.get_or_init(|| FanTrig {
+        horizon: [
+            90.0f32.to_radians().sin_cos(),
+            270.0f32.to_radians().sin_cos(),
+        ],
+        rim: std::array::from_fn(|i| {
+            let a = i as f32 * std::f32::consts::TAU / TRIANGLES as f32;
+            (a.sin(), a.cos())
+        }),
+    })
+}
+
 /// Per triangle: xyz `r0 × r1` (its dot with a ray is the apex's weight
 /// times S), w `[A, r0, r1]` (its sign is S's where the hit lies ahead).
 /// Then per rim vertex: xyz `r × A`.
 pub fn normals(alpha: f32, sun: Vec3) -> [[f32; 4]; 2 * TRIANGLES] {
+    let key = (alpha.to_bits(), -sun.z < 0.0);
+    thread_local! {
+        static LAST_NORMALS: std::cell::RefCell<
+            Option<((u32, bool), [[f32; 4]; 2 * TRIANGLES])>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(cached) = LAST_NORMALS
+        .try_with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|s| s.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| *v))
+        })
+        .ok()
+        .flatten()
+    {
+        return cached;
+    }
     let (apex, rim) = vertices(alpha, sun);
     let mut out = [[0.0; 4]; 2 * TRIANGLES];
     for i in 0..TRIANGLES {
         let (r0, r1) = (rim[i], rim[(i + 1) % TRIANGLES]);
-        out[i] = r0.cross(r1).extend(apex.dot(r0.cross(r1))).to_array();
+        let cross = r0.cross(r1);
+        out[i] = cross.extend(apex.dot(cross)).to_array();
         out[TRIANGLES + i] = r0.cross(apex).extend(0.0).to_array();
     }
+    let _ = LAST_NORMALS.try_with(|slot| {
+        if let Ok(mut s) = slot.try_borrow_mut() {
+            *s = Some((key, out));
+        }
+    });
     out
 }
 
@@ -38,11 +80,13 @@ pub fn normals(alpha: f32, sun: Vec3) -> [[f32; 4]; 2 * TRIANGLES] {
 /// weight 1 and each rim vertex at 0 (`VERTICES`).
 pub fn mesh(alpha: f32, sun: Vec3) -> [[f32; 4]; VERTICES] {
     let (apex, rim) = vertices(alpha, sun);
+    let apex4 = apex.extend(1.0).to_array();
+    let rim4: [[f32; 4]; TRIANGLES] = std::array::from_fn(|i| rim[i].extend(0.0).to_array());
     let mut out = [[0.0; 4]; VERTICES];
     for i in 0..TRIANGLES {
-        out[i * 3] = apex.extend(1.0).to_array();
-        out[i * 3 + 1] = rim[i].extend(0.0).to_array();
-        out[i * 3 + 2] = rim[(i + 1) % TRIANGLES].extend(0.0).to_array();
+        out[i * 3] = apex4;
+        out[i * 3 + 1] = rim4[i];
+        out[i * 3 + 2] = rim4[(i + 1) % TRIANGLES];
     }
     out
 }
@@ -52,13 +96,14 @@ pub fn mesh(alpha: f32, sun: Vec3) -> [[f32; 4]; VERTICES] {
 /// tilted by the alpha.
 fn vertices(alpha: f32, sun: Vec3) -> (Vec3, [Vec3; TRIANGLES]) {
     // sin(sunAngle) < 0 flips the fan to the other horizon; sun.z = -sin(sunAngle).
-    let flip = if -sun.z < 0.0 { 180f32 } else { 0.0 };
-    let (s, c) = (flip + 90.0).to_radians().sin_cos();
+    let trig = fan_trig();
+    let (s, c) = trig.horizon[usize::from(-sun.z < 0.0)];
     let rotate_x90 = |v: Vec3| Vec3::new(v.x, -v.z, v.y);
     let apex = rotate_x90(Vec3::new(-100.0 * s, 100.0 * c, 0.0));
+    let alpha_scale = -40.0 * alpha;
     let rim = std::array::from_fn(|i| {
-        let a = i as f32 * std::f32::consts::TAU / TRIANGLES as f32;
-        let l = Vec3::new(a.sin() * 120.0, a.cos() * 120.0, -a.cos() * 40.0 * alpha);
+        let (sa, ca) = trig.rim[i];
+        let l = Vec3::new(sa * 120.0, ca * 120.0, ca * alpha_scale);
         rotate_x90(Vec3::new(l.x * c - l.y * s, l.x * s + l.y * c, l.z))
     });
     (apex, rim)

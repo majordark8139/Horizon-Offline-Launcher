@@ -30,6 +30,7 @@ pub struct Cursor<K> {
     entry: Option<Entry>,
 }
 impl<K> Cursor<K> {
+    #[inline]
     pub fn has_next(&self) -> bool {
         self.remaining != 0
     }
@@ -63,25 +64,30 @@ impl<K, V> Default for ObjectOpenMap<K, V> {
         }
     }
 }
+#[inline]
 fn mixed(hash: i32) -> usize {
     let h = (hash as u32).wrapping_mul(0x9e3779b9);
     (h ^ (h >> 16)) as usize
 }
 impl<K: ObjectKey + Clone, V: Clone> ObjectOpenMap<K, V> {
+    #[inline]
     pub fn len(&self) -> i32 {
         self.size
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.size == 0
     }
+    #[inline]
     fn n(&self) -> usize {
         self.table.borrow().keys.len() - 1
     }
+    #[inline]
     fn max_fill(&self) -> i32 {
         (self.n() * 3 / 4) as i32
     }
-    fn find(&self, key: &K) -> usize {
-        let table = self.table.borrow();
+    #[inline]
+    fn find_in(table: &Table<K, V>, key: &K) -> usize {
         let mask = table.keys.len() - 2;
         let mut p = mixed(key.object_hash()) & mask;
         while table.keys[p].as_ref().is_some_and(|k| k != key) {
@@ -89,18 +95,27 @@ impl<K: ObjectKey + Clone, V: Clone> ObjectOpenMap<K, V> {
         }
         p
     }
+    fn find(&self, key: &K) -> usize {
+        Self::find_in(&self.table.borrow(), key)
+    }
     pub fn contains_key(&self, key: Option<&K>) -> bool {
         key.map_or(self.null, |k| {
-            self.table.borrow().keys[self.find(k)].is_some()
+            let table = self.table.borrow();
+            table.keys[Self::find_in(&table, k)].is_some()
         })
     }
     pub fn get(&self, key: Option<&K>) -> Option<V> {
-        let p = key.map_or(self.n(), |k| self.find(k));
         let table = self.table.borrow();
-        if key.map_or(self.null, |_| table.keys[p].is_some()) {
-            table.values[p].clone()
-        } else {
-            None
+        match key {
+            None => self.null.then(|| table.values[table.keys.len() - 1].clone()).flatten(),
+            Some(k) => {
+                let p = Self::find_in(&table, k);
+                if table.keys[p].is_some() {
+                    table.values[p].clone()
+                } else {
+                    None
+                }
+            }
         }
     }
     pub fn entries(&self) -> Vec<(Option<K>, Option<V>)> {
@@ -118,23 +133,29 @@ impl<K: ObjectKey + Clone, V: Clone> ObjectOpenMap<K, V> {
         entries
     }
     pub fn put(&mut self, key: Option<K>, value: Option<V>) -> Option<V> {
-        let p = key.as_ref().map_or(self.n(), |k| self.find(k));
-        let existing = if key.is_some() {
-            self.table.borrow().keys[p].is_some()
-        } else {
-            self.null
-        };
-        let previous = std::mem::replace(&mut self.table.borrow_mut().values[p], value);
-        if existing {
-            return previous;
+        let should_rehash;
+        {
+            let mut table = self.table.borrow_mut();
+            let n = table.keys.len() - 1;
+            let p = key.as_ref().map_or(n, |k| Self::find_in(&table, k));
+            let existing = if key.is_some() {
+                table.keys[p].is_some()
+            } else {
+                self.null
+            };
+            let previous = std::mem::replace(&mut table.values[p], value);
+            if existing {
+                return previous;
+            }
+            if key.is_none() {
+                self.null = true;
+            }
+            table.keys[p] = key;
+            let old = self.size;
+            self.size = self.size.wrapping_add(1);
+            should_rehash = old >= (n * 3 / 4) as i32;
         }
-        if key.is_none() {
-            self.null = true;
-        }
-        self.table.borrow_mut().keys[p] = key;
-        let old = self.size;
-        self.size = self.size.wrapping_add(1);
-        if old >= self.max_fill() {
+        if should_rehash {
             self.rehash(
                 (((self.size + 1) as f64 / 0.75).ceil() as usize)
                     .max(2)
@@ -196,33 +217,44 @@ impl<K: ObjectKey + Clone, V: Clone> ObjectOpenMap<K, V> {
                     .get_or_insert_with(Vec::new)
                     .push(table.keys[p].clone());
             }
-            let key = table.keys[p].clone();
-            let value = table.values[p].clone();
-            *table
-                .keys
-                .get_mut(hole)
-                .ok_or(CursorError::IndexOutOfBounds)? = key;
+            if hole >= table.keys.len() {
+                return Err(CursorError::IndexOutOfBounds);
+            }
+            let key = table.keys[p].take();
+            let value = table.values[p].take();
+            table.keys[hole] = key;
             table.values[hole] = value;
             hole = p;
         }
     }
     pub fn remove(&mut self, key: Option<&K>) -> Option<V> {
-        if !self.contains_key(key) {
-            return None;
-        }
-        let p = key.map_or(self.n(), |k| self.find(k));
-        let old = self.table.borrow().values[p].clone();
-        self.size = self.size.wrapping_sub(1);
-        if key.is_none() {
-            self.null = false;
+        let (p, n, old) = {
             let mut table = self.table.borrow_mut();
-            table.keys[p] = None;
-            table.values[p] = None;
-        } else {
+            let n = table.keys.len() - 1;
+            match key {
+                None => {
+                    if !self.null {
+                        return None;
+                    }
+                    self.null = false;
+                    table.keys[n] = None;
+                    (n, n, table.values[n].take())
+                }
+                Some(k) => {
+                    let p = Self::find_in(&table, k);
+                    if table.keys[p].is_none() {
+                        return None;
+                    }
+                    (p, n, table.values[p].take())
+                }
+            }
+        };
+        self.size = self.size.wrapping_sub(1);
+        if key.is_some() {
             self.shift(p, None).unwrap();
         }
-        if self.n() > 32 && self.size < self.max_fill() / 4 {
-            self.rehash(self.n() / 2);
+        if n > 32 && self.size < (n * 3 / 4) as i32 / 4 {
+            self.rehash(n / 2);
         }
         old
     }

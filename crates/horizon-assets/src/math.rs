@@ -16,6 +16,7 @@ fn fma(a: f32, b: f32, c: f32) -> f32 {
     a * b + c
 }
 /// JOML `Math.absEqualsOne`.
+#[inline]
 fn abs_equals_one(r: f32) -> bool {
     r.to_bits() & 0x7FFF_FFFF == 0x3F80_0000
 }
@@ -36,6 +37,7 @@ impl Mat4 {
         IDENTITY | AFFINE | TRANSLATION | ORTHONORMAL,
     );
     /// `Matrix4f.translation(x, y, z)`.
+    #[inline]
     pub fn translation(t: [f32; 3]) -> Self {
         let mut m = Self::IDENTITY;
         m.0[3][..3].copy_from_slice(&t);
@@ -45,10 +47,15 @@ impl Mat4 {
     /// `ExtraCodecs.MATRIX4F`: sixteen values in row-major order, then
     /// `determineProperties`.
     pub fn from_row_major(values: [f32; 16]) -> Self {
-        let mut m = Self([[0.0; 4]; 4], 0);
-        for (i, v) in values.into_iter().enumerate() {
-            m.0[i & 3][i >> 2] = v;
-        }
+        let mut m = Self(
+            [
+                [values[0], values[4], values[8], values[12]],
+                [values[1], values[5], values[9], values[13]],
+                [values[2], values[6], values[10], values[14]],
+                [values[3], values[7], values[11], values[15]],
+            ],
+            0,
+        );
         m.1 = m.determine_properties();
         m
     }
@@ -83,12 +90,20 @@ impl Mat4 {
         }
         properties
     }
+    #[inline]
     fn has(&self, property: u8) -> bool {
         self.1 & property != 0
     }
     /// The matrix as `[row][column]` entries, the order `getRowColumn` reads.
+    #[inline]
     pub fn rows(&self) -> [[f32; 4]; 4] {
-        std::array::from_fn(|r| std::array::from_fn(|c| self.0[c][r]))
+        let m = &self.0;
+        [
+            [m[0][0], m[1][0], m[2][0], m[3][0]],
+            [m[0][1], m[1][1], m[2][1], m[3][1]],
+            [m[0][2], m[1][2], m[2][2], m[3][2]],
+            [m[0][3], m[1][3], m[2][3], m[3][3]],
+        ]
     }
     /// `this * right` (`Matrix4f.mul`).
     pub fn mul(&self, right: &Self) -> Self {
@@ -208,7 +223,7 @@ impl Mat4 {
     }
     /// `Matrix4f.scale(x, y, z)`.
     pub fn scale(&self, s: [f32; 3]) -> Self {
-        let one = s.iter().all(|&v| abs_equals_one(v));
+        let one = abs_equals_one(s[0]) && abs_equals_one(s[1]) && abs_equals_one(s[2]);
         if self.has(IDENTITY) {
             // scaling
             let mut out = Self::IDENTITY;
@@ -284,17 +299,20 @@ impl Mat4 {
 }
 
 /// `Quaternionf.normalize` as the codec applies it to four components.
+#[inline]
 pub fn normalize_quaternion(q: [f32; 4]) -> [f32; 4] {
     let [x, y, z, w] = q;
     let inv = 1.0 / (x * x + (y * y + (z * z + w * w))).sqrt();
     [x * inv, y * inv, z * inv, w * inv]
 }
 /// JOML `Math.sin(float)` without fast math.
+#[inline]
 fn joml_sin(rad: f32) -> f32 {
     f64::from(rad).sin() as f32
 }
 /// JOML `Math.cosFromSin(float, float)` without fast math: the magnitude from
 /// the sine, the sign from the angle's quadrant (exact zeros at right angles).
+#[inline]
 fn cos_from_sin(sin: f32, angle: f32) -> f32 {
     let cos = (1.0 - sin * sin).sqrt();
     let tau = (std::f64::consts::PI * 2.0) as f32;
@@ -339,16 +357,28 @@ pub fn quaternion_from_axis_angle(angle: f32, axis: [f32; 3]) -> [f32; 4] {
 type Mat3 = [[f32; 3]; 3];
 
 /// `Matrix3f.mul`: `a * b`.
+#[inline]
 fn mul3(a: &Mat3, b: &Mat3) -> Mat3 {
-    std::array::from_fn(|c| {
-        std::array::from_fn(|r| fma(a[0][r], b[c][0], fma(a[1][r], b[c][1], a[2][r] * b[c][2])))
-    })
+    let col = |bc: [f32; 3]| {
+        [
+            fma(a[0][0], bc[0], fma(a[1][0], bc[1], a[2][0] * bc[2])),
+            fma(a[0][1], bc[0], fma(a[1][1], bc[1], a[2][1] * bc[2])),
+            fma(a[0][2], bc[0], fma(a[1][2], bc[1], a[2][2] * bc[2])),
+        ]
+    };
+    [col(b[0]), col(b[1]), col(b[2])]
 }
 /// `Matrix3f.transpose`.
+#[inline]
 fn transpose3(m: &Mat3) -> Mat3 {
-    std::array::from_fn(|c| std::array::from_fn(|r| m[r][c]))
+    [
+        [m[0][0], m[1][0], m[2][0]],
+        [m[0][1], m[1][1], m[2][1]],
+        [m[0][2], m[1][2], m[2][2]],
+    ]
 }
 /// `Matrix3f.rotate(Quaternionfc)`: `m * R(q)`, without fma.
+#[inline]
 fn rotate3(m: &Mat3, q: [f32; 4]) -> Mat3 {
     let [x, y, z, w] = q;
     let (w2, x2, y2, z2) = (w * w, x * x, y * y, z * z);
@@ -359,12 +389,17 @@ fn rotate3(m: &Mat3, q: [f32; 4]) -> Mat3 {
         [xy - zw, y2 - z2 + w2 - x2, yz + xw],
         [yw + xz, yz - xw, z2 - y2 - x2 + w2],
     ];
-    std::array::from_fn(|c| {
-        let rc = rotation[c];
-        std::array::from_fn(|r| m[0][r] * rc[0] + m[1][r] * rc[1] + m[2][r] * rc[2])
-    })
+    let col = |rc: [f32; 3]| {
+        [
+            m[0][0] * rc[0] + m[1][0] * rc[1] + m[2][0] * rc[2],
+            m[0][1] * rc[0] + m[1][1] * rc[1] + m[2][1] * rc[2],
+            m[0][2] * rc[0] + m[1][2] * rc[1] + m[2][2] * rc[2],
+        ]
+    };
+    [col(rotation[0]), col(rotation[1]), col(rotation[2])]
 }
 /// `Quaternionf.mul`: `a * b`.
+#[inline]
 fn quaternion_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     let ([x, y, z, w], [qx, qy, qz, qw]) = (a, b);
     [
@@ -381,32 +416,39 @@ struct Givens(f32, f32);
 
 impl Givens {
     /// `GivensParameters.fromUnnormalized`.
+    #[inline]
     fn unnormalized(sin_half: f32, cos_half: f32) -> Self {
         let inv = 1.0 / (sin_half * sin_half + cos_half * cos_half).sqrt();
         Self(inv * sin_half, inv * cos_half)
     }
     /// `MatrixUtil.PI_4`: `fromPositiveAngle(π / 4)`.
+    #[inline]
     fn quarter_pi() -> Self {
         let half = std::f32::consts::FRAC_PI_4 / 2.0;
         let sin = joml_sin(half);
         Self(sin, cos_from_sin(sin, half))
     }
+    #[inline]
     fn inverse(self) -> Self {
         Self(-self.0, self.1)
     }
+    #[inline]
     fn cos(self) -> f32 {
         self.1 * self.1 - self.0 * self.0
     }
+    #[inline]
     fn sin(self) -> f32 {
         2.0 * self.0 * self.1
     }
     /// `aroundX/Y/Z(Quaternionf)` (axis 0, 1, 2).
+    #[inline]
     fn quaternion(self, axis: usize) -> [f32; 4] {
         let mut q = [0.0, 0.0, 0.0, self.1];
         q[axis] = self.0;
         q
     }
     /// `aroundX/Y/Z(Matrix3f)` (axis 0, 1, 2).
+    #[inline]
     fn matrix(self, axis: usize) -> Mat3 {
         let (cos, sin) = (self.cos(), self.sin());
         let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
@@ -468,7 +510,11 @@ fn step_jacobi(m: &mut Mat3, q: &mut [f32; 4]) {
 /// QR Givens rotations about z, y and x bring `a * R(right)` to the scale.
 pub fn svd_decompose(m: &Mat4) -> ([f32; 3], [f32; 4], [f32; 3], [f32; 4]) {
     let inv = 1.0 / m.0[3][3];
-    let a: Mat3 = std::array::from_fn(|c| std::array::from_fn(|r| m.0[c][r] * inv));
+    let a: Mat3 = [
+        [m.0[0][0] * inv, m.0[0][1] * inv, m.0[0][2] * inv],
+        [m.0[1][0] * inv, m.0[1][1] * inv, m.0[1][2] * inv],
+        [m.0[2][0] * inv, m.0[2][1] * inv, m.0[2][2] * inv],
+    ];
     let mut b = mul3(&transpose3(&a), &a);
     let mut right = [0.0, 0.0, 0.0, 1.0];
     for _ in 0..5 {
@@ -501,7 +547,7 @@ pub fn svd_decompose(m: &Mat4) -> ([f32; 3], [f32; 4], [f32; 3], [f32; 4]) {
     };
     qr(&mut r, g, 0);
     let scale = [r[0][0], r[1][1], r[2][2]];
-    let translation = std::array::from_fn(|i| m.0[3][i] * inv);
+    let translation = [m.0[3][0] * inv, m.0[3][1] * inv, m.0[3][2] * inv];
     let [x, y, z, w] = right;
     (translation, left, scale, [-x, -y, -z, w])
 }

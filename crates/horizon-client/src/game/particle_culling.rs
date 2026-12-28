@@ -20,6 +20,7 @@ use std::{
 type ChunkKey = (i32, i32);
 type SectionKey = (i32, i32, i32);
 const MAX_SNAPSHOT_CHUNKS: i64 = 4_096;
+const SECTION_CACHE_SIZE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CullKey {
@@ -113,6 +114,7 @@ struct OcclusionProof {
 
 struct CullResults {
     stamp: SnapshotKey,
+    camera: [u64; 3],
     answers: Vec<(CullKey, Option<Arc<OcclusionProof>>)>,
     scratch_queries: Vec<CullKey>,
 }
@@ -139,6 +141,8 @@ struct ParticleAsyncCuller {
     results: Option<CullResults>,
     queries: RefCell<Vec<CullKey>>,
     camera: [f64; 3],
+    camera_bits: [u64; 3],
+    camera_finite: bool,
     stamp: SnapshotKey,
     pending: bool,
 }
@@ -150,6 +154,8 @@ impl ParticleAsyncCuller {
         let thread = std::thread::Builder::new()
             .name("particle-culling".into())
             .spawn(move || {
+                // Keep background particle raycasting behind the render and server threads.
+                horizon_threads::behind_server();
                 while let Ok(job) = job_rx.recv() {
                     if result_tx.send(cull_job(job)).is_err() {
                         break;
@@ -165,6 +171,8 @@ impl ParticleAsyncCuller {
             results: None,
             queries: RefCell::new(Vec::new()),
             camera: [0.0; 3],
+            camera_bits: [0; 3],
+            camera_finite: true,
             stamp: SnapshotKey {
                 world_revision: 0,
                 chunks_revision: 0,
@@ -184,6 +192,8 @@ impl ParticleAsyncCuller {
             self.results = Some(results);
         }
         self.camera = camera.to_array();
+        self.camera_bits = self.camera.map(f64::to_bits);
+        self.camera_finite = self.camera.iter().all(|value| value.is_finite());
         self.stamp = SnapshotKey {
             world_revision: world.revision,
             chunks_revision: world.chunks.membership_revision(),
@@ -200,7 +210,7 @@ impl ParticleAsyncCuller {
     }
 
     fn query(&self, min: [f64; 3], max: [f64; 3]) -> Option<CullKey> {
-        if !self.camera.iter().all(|value| value.is_finite())
+        if !self.camera_finite
             || (0..3).any(|axis| {
                 !min[axis].is_finite() || !max[axis].is_finite() || min[axis] > max[axis]
             })
@@ -208,26 +218,28 @@ impl ParticleAsyncCuller {
             return None;
         }
         Some(CullKey {
-            camera: self.camera.map(f64::to_bits),
+            camera: self.camera_bits,
             min: min.map(f64::to_bits),
             max: max.map(f64::to_bits),
         })
     }
 
-    fn cached(&self, key: &CullKey) -> Option<Option<&Arc<OcclusionProof>>> {
+    fn cached(&self, key: &CullKey) -> Option<Option<&OcclusionProof>> {
         let results = self
             .results
             .as_ref()
-            .filter(|results| results.stamp == self.stamp)?;
+            .filter(|results| results.stamp == self.stamp && results.camera == key.camera)?;
         let index = results
             .answers
             .binary_search_by_key(key, |(key, _)| *key)
             .ok()?;
-        Some(results.answers[index].1.as_ref())
+        Some(results.answers[index].1.as_deref())
     }
 
     fn queue(&self, key: CullKey) {
-        self.queries.borrow_mut().push(key);
+        if !self.pending {
+            self.queries.borrow_mut().push(key);
+        }
     }
 
     fn finish_frame(&mut self, world: &World, facts: &BlockFacts) {
@@ -326,7 +338,16 @@ fn snapshot_bounds(camera: [f64; 3], queries: &[CullKey]) -> Option<ChunkBounds>
 }
 
 fn cull_job(mut job: CullJob) -> CullResults {
-    let camera = job.queries[0].camera.map(f64::from_bits);
+    let Some(first) = job.queries.first() else {
+        return CullResults {
+            stamp: job.stamp,
+            camera: [0; 3],
+            answers: Vec::new(),
+            scratch_queries: job.queries,
+        };
+    };
+    let camera_bits = first.camera;
+    let camera = camera_bits.map(f64::from_bits);
     let culler = Culler::new(camera, 8_192);
     let mut last_chunk = LastChunk::default();
     let mut answers = Vec::with_capacity(job.queries.len());
@@ -342,8 +363,10 @@ fn cull_job(mut job: CullJob) -> CullResults {
             }
             opaque
         }) {
-            let mut sections = Vec::with_capacity(covered.len());
+            let mut sections = Vec::new();
             let mut chunks: Vec<(ChunkKey, Weak<Chunk>)> = Vec::new();
+            let mut last_section: Option<SectionKey> = None;
+            let mut last_chunk_key: Option<ChunkKey> = None;
             let mut valid = true;
             for &pos in &covered {
                 let chunk_key = (pos[0] >> 4, pos[2] >> 4);
@@ -351,22 +374,31 @@ fn cull_job(mut job: CullJob) -> CullResults {
                     valid = false;
                     break;
                 };
-                sections.push((chunk_key.0, y.div_euclid(16), chunk_key.1));
-                if let Err(index) = chunks.binary_search_by_key(&chunk_key, |(key, _)| *key) {
-                    let Some(chunk) = job.snapshot.chunk(chunk_key) else {
-                        valid = false;
-                        break;
-                    };
-                    if chunk.strong_count() == 0 {
-                        valid = false;
-                        break;
+                let section = (chunk_key.0, y.div_euclid(16), chunk_key.1);
+                if last_section != Some(section) {
+                    last_section = Some(section);
+                    sections.push(section);
+                }
+                if last_chunk_key != Some(chunk_key) {
+                    last_chunk_key = Some(chunk_key);
+                    if let Err(index) = chunks.binary_search_by_key(&chunk_key, |(key, _)| *key) {
+                        let Some(chunk) = job.snapshot.chunk(chunk_key) else {
+                            valid = false;
+                            break;
+                        };
+                        if chunk.strong_count() == 0 {
+                            valid = false;
+                            break;
+                        }
+                        chunks.insert(index, (chunk_key, chunk.clone()));
                     }
-                    chunks.insert(index, (chunk_key, chunk.clone()));
                 }
             }
             if valid {
-                sections.sort_unstable();
-                sections.dedup();
+                if sections.len() > 1 {
+                    sections.sort_unstable();
+                    sections.dedup();
+                }
                 Some(Arc::new(OcclusionProof { sections, chunks }))
             } else {
                 None
@@ -379,11 +411,13 @@ fn cull_job(mut job: CullJob) -> CullResults {
     job.queries.clear();
     CullResults {
         stamp: job.stamp,
+        camera: camera_bits,
         answers,
         scratch_queries: job.queries,
     }
 }
 
+#[inline]
 fn state_is_opaque(facts: &StateFacts) -> bool {
     facts.render_shape == RenderShape::Model
         && facts.can_occlude
@@ -420,6 +454,7 @@ impl ClusterVisibilityCache {
             .map(|entry| entry.hidden)
     }
 
+    #[cfg(test)]
     fn get_or_compute(&mut self, cluster: [i32; 3], compute: impl FnOnce() -> bool) -> bool {
         if let Some(hidden) = self.get(cluster) {
             return hidden;
@@ -434,11 +469,73 @@ impl ClusterVisibilityCache {
     }
 }
 
+#[inline]
 fn cluster_cache_slot(cluster: [i32; 3]) -> usize {
     let hash = (cluster[0] as u32).wrapping_mul(73_856_093)
         ^ (cluster[1] as u32).wrapping_mul(19_349_663)
         ^ (cluster[2] as u32).wrapping_mul(83_492_791);
     hash as usize & (CLUSTER_CACHE_SIZE - 1)
+}
+
+#[inline]
+fn section_cache_slot(section: SectionKey) -> usize {
+    let hash = (section.0 as u32).wrapping_mul(73_856_093)
+        ^ (section.1 as u32).wrapping_mul(19_349_663)
+        ^ (section.2 as u32).wrapping_mul(83_492_791);
+    hash as usize & (SECTION_CACHE_SIZE - 1)
+}
+
+/// Per-frame chunk and section-readiness cache for synchronous particle occlusion rays.
+struct SyncParticleCache<'borrow> {
+    last_chunk: Option<(ChunkKey, Option<&'borrow Chunk>)>,
+    sections: [Option<(SectionKey, bool)>; SECTION_CACHE_SIZE],
+}
+
+impl Default for SyncParticleCache<'_> {
+    fn default() -> Self {
+        Self {
+            last_chunk: None,
+            sections: [None; SECTION_CACHE_SIZE],
+        }
+    }
+}
+
+impl<'borrow> SyncParticleCache<'borrow> {
+    #[inline]
+    fn occluder_ready(&mut self, game: &'borrow Game<'_>, pos: [i32; 3]) -> bool {
+        if game.renderer.is_none() {
+            return false;
+        }
+        let chunk_key = (pos[0] >> 4, pos[2] >> 4);
+        let chunk = match self.last_chunk {
+            Some((key, chunk)) if key == chunk_key => chunk,
+            _ => {
+                let chunk = game.world.chunks.get(&chunk_key).map(Arc::as_ref);
+                self.last_chunk = Some((chunk_key, chunk));
+                chunk
+            }
+        };
+        let Some(chunk) = chunk else {
+            return false;
+        };
+        let state = chunk.block(pos[0] & 15, pos[1], pos[2] & 15);
+        if !state_is_opaque(game.res.facts().get(state)) {
+            return false;
+        }
+        let Some(y) = pos[1].checked_sub(game.world.bottom_y()) else {
+            return false;
+        };
+        let section = (chunk_key.0, y.div_euclid(16), chunk_key.1);
+        let slot = section_cache_slot(section);
+        if let Some((cached, ready)) = self.sections[slot]
+            && cached == section
+        {
+            return ready;
+        }
+        let ready = game.particle_section_ready(section);
+        self.sections[slot] = Some((section, ready));
+        ready
+    }
 }
 
 /// Use one conservatively expanded 8-block cluster bound for small particles.
@@ -473,11 +570,37 @@ fn cluster_query(min: [f64; 3], max: [f64; 3]) -> Option<([i32; 3], [f64; 3], [f
     Some((cluster, min, max))
 }
 
+struct ActiveParticleOcclusion<'borrow> {
+    camera: [f64; 3],
+    sync_culler: Option<Culler>,
+    sync_cache: SyncParticleCache<'borrow>,
+    clusters: ClusterVisibilityCache,
+}
+
+impl<'borrow> ActiveParticleOcclusion<'borrow> {
+    fn new(camera: [f64; 3]) -> Self {
+        Self {
+            camera,
+            sync_culler: None,
+            sync_cache: SyncParticleCache::default(),
+            clusters: ClusterVisibilityCache::default(),
+        }
+    }
+
+    fn occluded_sync(&mut self, game: &'borrow Game<'_>, min: [f64; 3], max: [f64; 3]) -> bool {
+        let culler = self
+            .sync_culler
+            .get_or_insert_with(|| Culler::new(self.camera, 8_192));
+        let cache = &mut self.sync_cache;
+        culler.occluded(min, max, |pos| cache.occluder_ready(game, pos))
+    }
+}
+
 pub(super) struct ParticleOcclusionContext<'borrow, 'game> {
     game: &'borrow Game<'game>,
     mode: ParticleCullingMode,
-    sync_culler: Option<Culler>,
-    clusters: ClusterVisibilityCache,
+    camera: [f64; 3],
+    active: Option<ActiveParticleOcclusion<'borrow>>,
 }
 
 impl ParticleOcclusionContext<'_, '_> {
@@ -492,18 +615,21 @@ impl ParticleOcclusionContext<'_, '_> {
         };
         let mode = self.mode;
         let game = self.game;
-        let sync_culler = self.sync_culler.as_ref();
-        self.clusters.get_or_compute(cluster, || match mode {
+        let active = self
+            .active
+            .get_or_insert_with(|| ActiveParticleOcclusion::new(self.camera));
+        if let Some(hidden) = active.clusters.get(cluster) {
+            return hidden;
+        }
+        let hidden = match mode {
             ParticleCullingMode::Off => false,
-            ParticleCullingMode::Synchronous => {
-                sync_culler.is_some_and(|culler| game.particle_occluded_sync(culler, min, max))
-            }
-            ParticleCullingMode::Asynchronous => {
-                game.async_particle_hidden(min, max).unwrap_or_else(|| {
-                    sync_culler.is_some_and(|culler| game.particle_occluded_sync(culler, min, max))
-                })
-            }
-        })
+            ParticleCullingMode::Synchronous => active.occluded_sync(game, min, max),
+            ParticleCullingMode::Asynchronous => game
+                .async_particle_hidden(min, max)
+                .unwrap_or_else(|| active.occluded_sync(game, min, max)),
+        };
+        active.clusters.insert(cluster, hidden);
+        hidden
     }
 }
 
@@ -512,15 +638,22 @@ impl Game<'_> {
         &self,
         camera: glam::DVec3,
     ) -> ParticleOcclusionContext<'_, '_> {
-        let at = camera.to_array().map(|value| value.floor() as i32);
-        let camera_inside_opaque =
-            state_is_opaque(self.res.facts().get(self.world.block(at[0], at[1], at[2])));
-        let mode =
-            if self.model_packs_are_vanilla() && self.player.is_some() && !camera_inside_opaque {
-                self.settings.horizon.particle_culling
-            } else {
+        let camera_arr = camera.to_array();
+        let mode = if self.settings.horizon.particle_culling == ParticleCullingMode::Off
+            || self.player.is_none()
+            || !self.model_packs_are_vanilla()
+        {
+            ParticleCullingMode::Off
+        } else {
+            let at = camera_arr.map(|value| value.floor() as i32);
+            let camera_inside_opaque =
+                state_is_opaque(self.res.facts().get(self.world.block(at[0], at[1], at[2])));
+            if camera_inside_opaque {
                 ParticleCullingMode::Off
-            };
+            } else {
+                self.settings.horizon.particle_culling
+            }
+        };
         if mode == ParticleCullingMode::Asynchronous {
             let mut state = self.async_particle_culler.borrow_mut();
             if state.culler.is_none() && !state.failed {
@@ -543,9 +676,8 @@ impl Game<'_> {
         ParticleOcclusionContext {
             game: self,
             mode,
-            sync_culler: (mode != ParticleCullingMode::Off)
-                .then(|| Culler::new(camera.to_array(), 8_192)),
-            clusters: ClusterVisibilityCache::default(),
+            camera: camera_arr,
+            active: None,
         }
     }
 
@@ -555,18 +687,11 @@ impl Game<'_> {
         min: [f64; 3],
         max: [f64; 3],
     ) -> bool {
-        culler.occluded(min, max, |pos| self.particle_occluder_ready(pos))
+        let mut cache = SyncParticleCache::default();
+        culler.occluded(min, max, |pos| cache.occluder_ready(self, pos))
     }
 
-    fn particle_occluder_ready(&self, pos: [i32; 3]) -> bool {
-        let state = self.world.block(pos[0], pos[1], pos[2]);
-        if !state_is_opaque(self.res.facts().get(state)) {
-            return false;
-        }
-        let Some(y) = pos[1].checked_sub(self.world.bottom_y()) else {
-            return false;
-        };
-        let section = (pos[0] >> 4, y.div_euclid(16), pos[2] >> 4);
+    fn particle_section_ready(&self, section: SectionKey) -> bool {
         self.renderer
             .as_ref()
             .is_some_and(|renderer| renderer.has_section(section))
@@ -576,48 +701,30 @@ impl Game<'_> {
     }
 
     pub(super) fn async_particle_hidden(&self, min: [f64; 3], max: [f64; 3]) -> Option<bool> {
-        enum Answer {
-            Miss,
-            Visible,
-            Hidden(Arc<OcclusionProof>),
-        }
-
-        let query = {
-            let state = self.async_particle_culler.borrow();
-            let culler = state.culler.as_ref()?;
-            culler.query(min, max)?
-        };
-        let answer = {
-            let state = self.async_particle_culler.borrow();
-            let culler = state.culler.as_ref()?;
-            match culler.cached(&query) {
-                None => Answer::Miss,
-                Some(None) => Answer::Visible,
-                Some(Some(proof)) => Answer::Hidden(Arc::clone(proof)),
-            }
-        };
-        match answer {
-            Answer::Visible => Some(false),
-            Answer::Hidden(proof) if self.particle_proof_is_current(&proof) => Some(true),
-            Answer::Miss | Answer::Hidden(_) => {
-                if let Some(culler) = self.async_particle_culler.borrow().culler.as_ref() {
-                    culler.queue(query);
-                }
+        let state = self.async_particle_culler.borrow();
+        let culler = state.culler.as_ref()?;
+        let query = culler.query(min, max)?;
+        match culler.cached(&query) {
+            Some(None) => Some(false),
+            Some(Some(proof)) if self.particle_proof_is_current(proof) => Some(true),
+            None | Some(Some(_)) => {
+                culler.queue(query);
                 Some(false)
             }
         }
     }
 
     fn particle_proof_is_current(&self, proof: &OcclusionProof) -> bool {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return false;
+        };
         proof.chunks.iter().all(|(key, expected)| {
             self.world
                 .chunks
                 .get(key)
                 .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), expected.as_ptr()))
         }) && proof.sections.iter().all(|&section| {
-            self.renderer
-                .as_ref()
-                .is_some_and(|renderer| renderer.has_section(section))
+            renderer.has_section(section)
                 && !self.world.dirty_sections.contains(&section)
                 && !self.streaming.is_meshing(section)
                 && !self.pending_uploads.iter().any(|(key, _)| *key == section)

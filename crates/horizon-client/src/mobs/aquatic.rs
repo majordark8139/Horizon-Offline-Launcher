@@ -28,15 +28,10 @@ const ROTATE_SPEED: usize = 5;
 /// `Squid.spawnInk`: the squirt sound and 30 ink particles shot from under
 /// the squid, turned by its body rotation.
 pub fn spawn_ink(m: &mut Mob) {
-    let sound = if m.species() == Species::GlowSquid {
-        "entity.glow_squid.squirt"
+    let (sound, kind) = if m.species() == Species::GlowSquid {
+        ("entity.glow_squid.squirt", "glow_squid_ink")
     } else {
-        "entity.squid.squirt"
-    };
-    let kind = if m.species() == Species::GlowSquid {
-        "glow_squid_ink"
-    } else {
-        "squid_ink"
+        ("entity.squid.squirt", "squid_ink")
     };
     // makeSound draws the voice pitch even for a silent squid.
     let pitch = m.voice_pitch();
@@ -57,7 +52,9 @@ pub fn spawn_ink(m: &mut Mob) {
     );
     let rotate = |v: Vec3| v.rotate_x(x_rot).rotate_y(y_rot);
     let pos = rotate(Vec3::new(0.0, -1.0, 0.0)).add_vector(m.position);
+    let at = [pos.x, pos.y + 0.5, pos.z];
     let offset_scale: f32 = if m.is_baby() { 0.1 } else { 0.3 };
+    m.outbox.reserve(30);
     for _ in 0..30 {
         let x = f64::from(m.random.next_float()) * 0.6 - 0.3;
         let z = f64::from(m.random.next_float()) * 0.6 - 0.3;
@@ -68,7 +65,7 @@ pub fn spawn_ink(m: &mut Mob) {
         // the players within 32 blocks.
         m.outbox.push(MobEvent::LevelParticles {
             kind,
-            at: [pos.x, pos.y + 0.5, pos.z],
+            at,
             spread: [
                 f64::from(d.x as f32),
                 f64::from(d.y as f32),
@@ -209,6 +206,7 @@ pub fn register(m: &mut Mob) {
     }
 }
 /// Pre-tick updates (Pufferfish.tick puff state).
+#[inline]
 pub fn tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if m.species() != Species::Pufferfish || !m.alive() {
         return;
@@ -236,6 +234,7 @@ pub fn tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
 }
 /// Pufferfish.getScale by puff state (the dimensions scale with it).
 /// `Salmon.Variant.boundingBoxScale`: SMALL 0.5, MEDIUM 1.0, LARGE 1.5.
+#[inline]
 pub fn salmon_scale(variant: u8) -> f32 {
     match variant {
         0 => 0.5,
@@ -243,6 +242,7 @@ pub fn salmon_scale(variant: u8) -> f32 {
         _ => 1.0,
     }
 }
+#[inline]
 pub fn puff_scale(state: i32) -> f64 {
     match state {
         0 => 0.5,
@@ -252,6 +252,7 @@ pub fn puff_scale(state: i32) -> f64 {
 }
 /// `Tadpole.setAgeLockedData`: a golden dandelion flips the lock, puts the
 /// age back to 0 and starts the particle timer (40 ticks).
+#[inline]
 pub fn set_age_locked_data(m: &mut Mob) {
     m.extra.age_locked = !m.extra.age_locked;
     m.extra.age = 0;
@@ -260,7 +261,8 @@ pub fn set_age_locked_data(m: &mut Mob) {
 /// Species aiStep additions.
 pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     use Species as S;
-    match m.species() {
+    let species = m.species();
+    match species {
         S::Squid => squid_ai_step(m),
         S::GlowSquid => {
             squid_ai_step(m);
@@ -313,7 +315,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                     m.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
                 );
                 m.on_ground = false;
-                let flop = match m.species() {
+                let flop = match species {
                     S::Cod => "entity.cod.flop",
                     S::Salmon => "entity.salmon.flop",
                     S::TropicalFish => "entity.tropical_fish.flop",
@@ -321,22 +323,19 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                 };
                 m.sound(flop, events);
             }
-            if m.species() == S::Pufferfish && m.alive() && m.extra.size > 0 {
+            if species == S::Pufferfish && m.alive() && m.extra.size > 0 {
+                let area = m.bounds().inflate(Vec3::new(0.3, 0.3, 0.3));
                 // Preserve the existing AI-side audio path. Player damage
                 // and poison are dispatched by the player tick, not fish AI.
-                if let Some(p) = &w.player
+                if m.ai.no_action_time % 10 == 0
+                    && let Some(p) = &w.player
                     && p.alive
                     && !p.creative
-                    && m.bounds()
-                        .inflate(Vec3::new(0.3, 0.3, 0.3))
-                        .intersects(p.bounds)
-                    && m.ai.no_action_time % 10 == 0
+                    && area.intersects(p.bounds)
                 {
                     m.sound("entity.puffer_fish.sting", events);
                 }
-            }
-            if m.species() == S::Pufferfish {
-                sting_touching_mobs(m, w, events);
+                sting_touching_mobs_in(m, w, area, events);
             }
         }
         S::Dolphin => {
@@ -372,6 +371,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 
 /// `EntityTypeTags.NOT_SCARY_FOR_PUFFERFISH`: the mobs a pufferfish leaves
 /// alone, its own kind and the water mobs it shares a tank with.
+#[inline]
 pub fn not_scary_for_pufferfish(s: Species) -> bool {
     matches!(
         s,
@@ -404,31 +404,43 @@ pub(super) fn sting_touching_mobs(m: &mut Mob, w: &MobWorld, events: &mut Vec<Mo
         return;
     }
     let area = m.bounds().inflate(Vec3::new(0.3, 0.3, 0.3));
-    let own = w.teams.of(Who::Mob(m.id));
+    sting_touching_mobs_in(m, w, area, events);
+}
+
+fn sting_touching_mobs_in(
+    m: &Mob,
+    w: &MobWorld,
+    area: horizon_core::geometry::Aabb,
+    events: &mut Vec<MobEvent>,
+) {
     let from = [m.position.x, m.position.y, m.position.z];
     let mob_id = m.id;
     let size = m.extra.size;
     let amount = 1.0 + size as f32;
     let poison_ticks = 60 * size;
+    let mut own = None;
     for o in w.others_near(area) {
         if o.id != mob_id
             && o.alive
             && !not_scary_for_pufferfish(o.species)
             && o.bounds.intersects(area)
-            && crate::scoreboard::teams_allow_damage(own, w.teams.of(Who::Mob(o.id)))
         {
-            events.push(MobEvent::PufferfishSting {
-                mob: mob_id,
-                target: o.id,
-                amount,
-                source: Damage::mob(mob_id, from),
-                poison_ticks,
-            });
+            let own_team = *own.get_or_insert_with(|| w.teams.of(Who::Mob(mob_id)));
+            if crate::scoreboard::teams_allow_damage(own_team, w.teams.of(Who::Mob(o.id))) {
+                events.push(MobEvent::PufferfishSting {
+                    mob: mob_id,
+                    target: o.id,
+                    amount,
+                    source: Damage::mob(mob_id, from),
+                    poison_ticks,
+                });
+            }
         }
     }
 }
 
 /// Squid.aiStep: tentacle cycle, propulsion and body rotation.
+#[inline]
 fn squid_ai_step(m: &mut Mob) {
     squid_step(m, false);
 }
@@ -436,35 +448,45 @@ fn squid_ai_step(m: &mut Mob) {
 /// Squid.aiStep also runs on remote entities: animate from packet velocity,
 /// without running goals or replacing that velocity with the server's movement vector.
 /// A glow squid's own `aiStep` follows it (the dark timer and the glow).
+#[inline]
 pub fn squid_client_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if matches!(m.species(), Species::Squid | Species::GlowSquid) {
-        m.anim.vo = m.anim.v;
-        squid_step(m, true);
-    }
-    if m.species() == Species::GlowSquid {
-        glow_squid_ai_step(m, events);
+    match m.species() {
+        Species::Squid => {
+            m.anim.vo = m.anim.v;
+            squid_step(m, true);
+        }
+        Species::GlowSquid => {
+            m.anim.vo = m.anim.v;
+            squid_step(m, true);
+            glow_squid_ai_step(m, events);
+        }
+        _ => {}
     }
 }
 
 /// `GlowSquid.getDarkTicksRemaining`: `DATA_DARK_TICKS_REMAINING`, the ticks
 /// left of the dimming a hit gave (kept in `extra.counter`).
+#[inline]
 pub fn dark_ticks(m: &Mob) -> i32 {
     m.extra.counter
 }
 
 /// `GlowSquid.setDarkTicks`: a server sends it to its clients as synched data.
+#[inline]
 pub fn set_dark_ticks(m: &mut Mob, ticks: i32) {
     m.extra.counter = ticks;
 }
 
 /// `GlowSquid.hurtServer`: a hit that went through dims the squid for 100
 /// ticks (called after `Squid.hurtServer`'s ink).
+#[inline]
 pub fn hurt_server(m: &mut Mob) {
     set_dark_ticks(m, 100);
 }
 
 /// `GlowSquid.aiStep`: its positive dark timer runs after the parent step,
 /// including when NoAI skips server AI. This upkeep consumes no random draws.
+#[inline]
 pub(super) fn glow_squid_dark_tick(m: &mut Mob) {
     let ticks = dark_ticks(m);
     if ticks > 0 {
@@ -494,20 +516,23 @@ fn glow_squid_ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
 /// `GlowSquidRenderer.getBlockLightLevel`: the block light a glow squid is
 /// drawn with, `lit` being what `EntityRenderer.getBlockLightLevel` gives (15
 /// when on fire). It glows brighter the fewer dark ticks are left.
+#[inline]
 pub fn glow_squid_block_light(m: &Mob, lit: u32) -> u32 {
+    let ticks = dark_ticks(m);
+    if ticks <= 0 {
+        return 15;
+    }
+    if ticks >= 10 {
+        return lit;
+    }
     // Mth.clampedLerp(1.0F - darkTicks / 10.0F, 0.0F, 15.0F).
-    let factor = 1.0f32 - dark_ticks(m) as f32 / 10.0;
-    let glow = if factor < 0.0 {
-        0
-    } else if factor > 1.0 {
-        15
-    } else {
-        (factor * 15.0) as u32
-    };
-    if glow == 15 { 15 } else { glow.max(lit) }
+    let factor = 1.0f32 - ticks as f32 / 10.0;
+    let glow = (factor * 15.0) as u32;
+    glow.max(lit)
 }
 
 /// Squid.handleEntityEvent(19): begin the next server-synchronised tentacle cycle.
+#[inline]
 pub fn squid_cycle_event(m: &mut Mob) {
     if matches!(m.species(), Species::Squid | Species::GlowSquid) {
         m.anim.v[TENTACLE_MOVEMENT] = 0.0;
@@ -577,7 +602,8 @@ fn squid_step(m: &mut Mob, client: bool) {
 /// Species travel overrides. Returns true when handled.
 pub fn travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>) -> bool {
     use Species as S;
-    match m.species() {
+    let species = m.species();
+    match species {
         // Squid.travel: move by the current velocity only.
         S::Squid | S::GlowSquid => {
             m.do_move(w, events);
@@ -594,7 +620,7 @@ pub fn travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>
         S::Cod | S::Salmon | S::TropicalFish | S::Pufferfish | S::Tadpole | S::Dolphin
             if m.fluids.in_water =>
         {
-            let speed = if m.species() == S::Dolphin {
+            let speed = if species == S::Dolphin {
                 m.ai.speed
             } else {
                 0.01
@@ -685,10 +711,13 @@ impl Goal for SquidFlee {
         0
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if !m.fluids.in_water {
+            return false;
+        }
         let Some(by) = m.ai.last_hurt_by.and_then(|w| cx.w.target_info(w)) else {
             return false;
         };
-        m.fluids.in_water && m.distance_sqr(by.position) < 100.0
+        m.distance_sqr(by.position) < 100.0
     }
     fn start(&mut self, _: &mut Mob, _: &mut Cx) {
         self.ticks = 0;
@@ -712,7 +741,7 @@ impl Goal for SquidFlee {
             (m.position.z + f[2]).floor() as i32,
         ];
         let air = cx.w.facts.is_air(cx.w.world.block(at[0], at[1], at[2]));
-        if cx.w.fluid(at[0], at[1], at[2]) == Fluid::Water || air {
+        if air || cx.w.fluid(at[0], at[1], at[2]) == Fluid::Water {
             let length = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
             if length > 0.0 {
                 let mut avoid = 3.0;
@@ -731,55 +760,71 @@ impl Goal for SquidFlee {
     }
 }
 /// `AbstractSchoolingFish`: cod, salmon and tropical fish.
+#[inline]
 fn schooling(s: Species) -> bool {
     matches!(s, Species::Cod | Species::Salmon | Species::TropicalFish)
 }
 /// `getMaxSchoolSize`: `AbstractFish.getMaxSpawnClusterSize` (8), a salmon's
 /// own 5.
+#[inline]
 fn max_school_size(s: Species) -> i32 {
     if s == Species::Salmon { 5 } else { 8 }
 }
 /// `isFollower`: its leader is alive.
+#[inline]
 fn follows(w: &MobWorld, leader: Option<u32>) -> bool {
     leader.and_then(|l| w.seen(l)).is_some_and(|s| s.alive)
 }
 /// `canBeFollowed`: it has followers and room for more.
+#[inline]
 fn can_be_followed(s: Species, followers: i32) -> bool {
     followers > 0 && followers + 1 < max_school_size(s)
 }
 /// `startFollowing` on a recruit, applied after the recruiter's tick. A fish
 /// another leader took this tick (its snapshot was older) stays with it.
 pub fn start_following(mobs: &mut [Mob], fish: u32, leader: u32) {
-    let alive = |mobs: &[Mob], id: u32| mobs.iter().any(|m| m.id == id && m.alive() && !m.removed);
-    let Some(current) = mobs.iter().find(|m| m.id == fish).map(|m| m.extra.leader) else {
+    let mut fish_idx = None;
+    let mut leader_idx = None;
+    for (i, m) in mobs.iter().enumerate() {
+        if fish_idx.is_none() && m.id == fish {
+            fish_idx = Some(i);
+            if leader_idx.is_some() {
+                break;
+            }
+        }
+        if leader_idx.is_none() && m.id == leader {
+            leader_idx = Some(i);
+            if fish_idx.is_some() {
+                break;
+            }
+        }
+    }
+    let Some(fi) = fish_idx else {
         return;
     };
-    if current.is_some_and(|l| alive(mobs, l)) {
+    if let Some(l) = mobs[fi].extra.leader
+        && mobs.iter().any(|m| m.id == l && m.alive() && !m.removed)
+    {
         return;
     }
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == fish) {
-        m.extra.leader = Some(leader);
-    }
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == leader) {
-        m.extra.followers += 1;
+    mobs[fi].extra.leader = Some(leader);
+    if let Some(li) = leader_idx {
+        mobs[li].extra.followers += 1;
     }
 }
 /// `AbstractSchoolingFish.tick`: a leader with no fish of its kind within 8
 /// forgets its school, checked once in 200 ticks on the level's random.
 pub fn school_tick(m: &mut Mob, w: &MobWorld, level_random: &mut impl RandomSource) {
-    if !schooling(m.species()) || m.extra.followers <= 0 {
+    if m.extra.followers <= 0 || !schooling(m.species()) {
         return;
     }
     if level_random.next_int_bound(200).unwrap_or(0) == 1 {
         let area = m.bounds().inflate(Vec3::new(8.0, 8.0, 8.0));
         let species = m.species();
-        let others = w
-            .others_near(area)
-            .filter(|s| {
-                s.id != m.id && s.species == species && s.alive && s.bounds.intersects(area)
-            })
-            .count();
-        if others == 0 {
+        let has_other = w.others_near(area).any(|s| {
+            s.id != m.id && s.species == species && s.alive && s.bounds.intersects(area)
+        });
+        if !has_other {
             m.extra.followers = 0;
         }
     }
@@ -797,7 +842,7 @@ impl Goal for FishSwim {
         self.0.flags()
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if schooling(m.species()) && follows(cx.w, m.extra.leader) {
+        if m.extra.leader.is_some() && schooling(m.species()) && follows(cx.w, m.extra.leader) {
             return false;
         }
         self.0.can_use(m, cx)
@@ -860,46 +905,58 @@ impl Goal for FollowFlockLeader {
         // follow no one, in level order; itself as it is now.
         let species = m.species();
         let area = m.bounds().inflate(Vec3::new(8.0, 8.0, 8.0));
-        let mut near: Vec<&crate::mobs::Seen> =
-            cx.w.others_near(area)
-                .filter(|s| s.species == species && s.alive && s.bounds.intersects(area))
-                .collect();
+        let mut candidates = Vec::new();
+        for s in cx.w.others_near(area) {
+            if s.species != species || !s.alive || !s.bounds.intersects(area) {
+                continue;
+            }
+            let (leader, followers) = if s.id == m.id {
+                (m.extra.leader, m.extra.followers)
+            } else {
+                (s.school.0, s.school.1)
+            };
+            let can_lead = can_be_followed(species, followers);
+            let is_follower = follows(cx.w, leader);
+            if can_lead || !is_follower {
+                candidates.push((
+                    (s.section.0[0], s.section.0[2], s.section.0[1], s.section.1),
+                    s.id,
+                    is_follower,
+                    can_lead,
+                    followers,
+                ));
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
         // `getEntitiesOfClass`: the sections by x, z, y; in each, as they entered it.
-        near.sort_by_key(|s| (s.section.0[0], s.section.0[2], s.section.0[1], s.section.1));
-        let candidates: Vec<(u32, Option<u32>, i32)> = near
-            .into_iter()
-            .map(|s| {
-                if s.id == m.id {
-                    (s.id, m.extra.leader, m.extra.followers)
-                } else {
-                    (s.id, s.school.0, s.school.1)
-                }
-            })
-            .filter(|&(_, leader, followers)| {
-                can_be_followed(species, followers) || !follows(cx.w, leader)
-            })
-            .collect();
+        if candidates.len() > 1 {
+            candidates.sort_by_key(|c| c.0);
+        }
         let (leader, school_size) = candidates
             .iter()
-            .find(|c| can_be_followed(species, c.2))
-            .map_or((m.id, m.extra.followers + 1), |c| (c.0, c.2 + 1));
+            .find(|c| c.3)
+            .map_or((m.id, m.extra.followers + 1), |c| (c.1, c.4 + 1));
         // addFollowers: the limit counts the leader before it is skipped.
         let room = (max_school_size(species) - school_size).max(0) as usize;
-        for &(id, ..) in candidates
+        let mut joined = false;
+        for &(_, id, ..) in candidates
             .iter()
-            .filter(|c| !follows(cx.w, c.1))
+            .filter(|c| !c.2)
             .take(room)
-            .filter(|c| c.0 != leader)
+            .filter(|c| c.1 != leader)
         {
             if id == m.id {
                 m.extra.leader = Some(leader);
                 cx.events.push(MobEvent::SchoolSize { leader, by: 1 });
+                joined = true;
             } else {
                 cx.events
                     .push(MobEvent::StartFollowing { fish: id, leader });
             }
         }
-        follows(cx.w, m.extra.leader)
+        joined && follows(cx.w, m.extra.leader)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         m.extra
@@ -947,14 +1004,16 @@ impl Goal for PufferfishPuff {
             cx.w.player
                 .as_ref()
                 .is_some_and(|p| p.alive && !p.creative && area.intersects(p.bounds));
+        if player {
+            return true;
+        }
         // TARGETING_CONDITIONS: not #not_scary_for_pufferfish, and alive.
-        let mob = cx.w.others_near(area).any(|s| {
+        cx.w.others_near(area).any(|s| {
             s.id != m.id
                 && s.alive
                 && !not_scary_for_pufferfish(s.species)
                 && area.intersects(s.bounds)
-        });
-        player || mob
+        })
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         m.extra.counter = 1;
@@ -1011,22 +1070,37 @@ pub fn finalize(m: &mut Mob) {
 }
 /// Model animation for the water mobs.
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
+    const TENTACLES: [&str; 8] = [
+        "tentacle0",
+        "tentacle1",
+        "tentacle2",
+        "tentacle3",
+        "tentacle4",
+        "tentacle5",
+        "tentacle6",
+        "tentacle7",
+    ];
     use Species as S;
-    let amp = if m.fluids.in_water { 1.0 } else { 1.5 };
     match m.species() {
         S::Squid | S::GlowSquid => {
             let angle = m.anim.lerp(TENTACLE_ANGLE, s.partial);
-            for i in 0..8 {
-                p.xrot(&format!("tentacle{i}"), angle);
+            for name in TENTACLES {
+                p.xrot(name, angle);
             }
         }
-        S::Cod => p.yrot("tail_fin", -amp * 0.45 * (0.6 * s.age).msin()),
+        S::Cod => {
+            let amp = if m.fluids.in_water { 1.0 } else { 1.5 };
+            p.yrot("tail_fin", -amp * 0.45 * (0.6 * s.age).msin());
+        }
         // TadpoleModel: a stronger tail swing out of water.
         S::Tadpole => {
             let a = if m.fluids.in_water { 1.0 } else { 1.5 };
             p.yrot("tail", -a * 0.25 * (0.3 * s.age).msin())
         }
-        S::TropicalFish => p.yrot("tail", -amp * 0.45 * (0.6 * s.age).msin()),
+        S::TropicalFish => {
+            let amp = if m.fluids.in_water { 1.0 } else { 1.5 };
+            p.yrot("tail", -amp * 0.45 * (0.6 * s.age).msin());
+        }
         S::Salmon => {
             let (a, k) = if m.fluids.in_water {
                 (1.0, 1.0)
@@ -1050,9 +1124,10 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
             p.yrot("body", s.y_rot.to_radians());
             let moving = m.velocity.x * m.velocity.x + m.velocity.z * m.velocity.z > 1.0e-7;
             if moving {
-                p.get("body")[3] += -0.05 - 0.05 * (s.age * 0.3).mcos();
-                p.xrot("tail", -0.1 * (s.age * 0.3).mcos());
-                p.xrot("tail_fin", -0.2 * (s.age * 0.3).mcos());
+                let wave = (s.age * 0.3).mcos();
+                p.get("body")[3] += -0.05 - 0.05 * wave;
+                p.xrot("tail", -0.1 * wave);
+                p.xrot("tail_fin", -0.2 * wave);
             }
         }
         _ => {}
@@ -1061,37 +1136,36 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
 /// Renderer setupRotations for the water mobs (replacing or extending the default).
 pub fn rotations(m: &Mob, alpha: f32, body: f32) -> Option<glam::Mat4> {
     use Species as S;
-    let age = m.age as f32 + alpha;
-    match m.species() {
+    let species = m.species();
+    match species {
         S::Squid | S::GlowSquid => {
-            let baby = m.is_baby();
+            let (y0, y1) = if m.is_baby() {
+                (0.25, -0.6)
+            } else {
+                (0.5, -1.2)
+            };
             let x = m.anim.lerp(X_BODY_ROT, alpha);
             let z = m.anim.lerp(Z_BODY_ROT, alpha);
             Some(
-                glam::Mat4::from_translation(glam::Vec3::new(
-                    0.0,
-                    if baby { 0.25 } else { 0.5 },
-                    0.0,
-                )) * glam::Mat4::from_rotation_y((180.0 - body).to_radians())
+                glam::Mat4::from_translation(glam::Vec3::new(0.0, y0, 0.0))
+                    * glam::Mat4::from_rotation_y((180.0 - body).to_radians())
                     * glam::Mat4::from_rotation_x(x.to_radians())
                     * glam::Mat4::from_rotation_y(z.to_radians())
-                    * glam::Mat4::from_translation(glam::Vec3::new(
-                        0.0,
-                        if baby { -0.6 } else { -1.2 },
-                        0.0,
-                    )),
+                    * glam::Mat4::from_translation(glam::Vec3::new(0.0, y1, 0.0)),
             )
         }
         S::Cod | S::Salmon | S::TropicalFish => {
-            let (a, k) = if m.species() == S::Salmon && !m.fluids.in_water {
+            let age = m.age as f32 + alpha;
+            let in_water = m.fluids.in_water;
+            let (a, k) = if !in_water && species == S::Salmon {
                 (1.3, 1.7)
             } else {
                 (1.0, 1.0)
             };
             let mut t = glam::Mat4::from_rotation_y((180.0 - body).to_radians())
                 * glam::Mat4::from_rotation_y((a * 4.3 * (k * 0.6 * age).msin()).to_radians());
-            if !m.fluids.in_water {
-                let off = if m.species() == S::Cod {
+            if !in_water {
+                let off = if species == S::Cod {
                     glam::Vec3::new(0.1, 0.1, -0.1)
                 } else {
                     glam::Vec3::new(0.2, 0.1, 0.0)
@@ -1100,10 +1174,13 @@ pub fn rotations(m: &Mob, alpha: f32, body: f32) -> Option<glam::Mat4> {
             }
             Some(t)
         }
-        S::Pufferfish => Some(
-            glam::Mat4::from_translation(glam::Vec3::new(0.0, (age * 0.05).mcos() * 0.08, 0.0))
-                * glam::Mat4::from_rotation_y((180.0 - body).to_radians()),
-        ),
+        S::Pufferfish => {
+            let age = m.age as f32 + alpha;
+            Some(
+                glam::Mat4::from_translation(glam::Vec3::new(0.0, (age * 0.05).mcos() * 0.08, 0.0))
+                    * glam::Mat4::from_rotation_y((180.0 - body).to_radians()),
+            )
+        }
         _ => None,
     }
 }

@@ -1600,12 +1600,13 @@ impl GraphicsUi {
         shell::scroller(batch, atlas, &cols, content, self.scroll.amount);
         self.draw_dock(batch, atlas, s, &cols, described, current);
 
-        let mut foot = vec![(cols.button(0), "Done", Target::Done)];
+        let foot = [
+            (cols.button(0), "Done", Target::Done),
+            (cols.button(1), "Undo", Target::Undo),
+        ];
         // Undo only once there is something to undo.
-        if self.changed {
-            foot.push((cols.button(1), "Undo", Target::Undo));
-        }
-        for (rect, label, target) in foot {
+        let foot_len = if self.changed { 2 } else { 1 };
+        for (rect, label, target) in foot.into_iter().take(foot_len) {
             let label = Text::literal(lang::get(label));
             let focused = self.focus == Some(target);
             let primary = target == Target::Done;

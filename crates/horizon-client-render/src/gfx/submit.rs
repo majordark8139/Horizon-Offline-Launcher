@@ -107,6 +107,7 @@ impl Queue {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     /// Whether frames can go to the submit thread.
+    #[inline]
     pub fn threaded(&self) -> bool {
         self.thread.is_some()
     }
@@ -126,10 +127,16 @@ impl Queue {
         }
     }
     /// Wait until the frame on the submit thread is submitted and presented.
+    #[inline]
     pub fn wait(&self) {
         if !self.pending.load(Ordering::Acquire) {
             return;
         }
+        self.wait_slow();
+    }
+    #[cold]
+    #[inline(never)]
+    fn wait_slow(&self) {
         let mut landing = self.lock();
         if !self.pending.load(Ordering::Acquire) {
             return;
@@ -150,12 +157,20 @@ impl Queue {
     /// How long the window's thread waited for the submit thread since the last call: in a
     /// GPU-bound view, the previous frame's submission and present hold up every use of the
     /// queue (uploads in the frame's first half too), and that is waiting, not the frame's work.
+    #[inline]
     pub fn take_waited(&self) -> Duration {
+        if self.thread.is_none() {
+            return Duration::ZERO;
+        }
         Duration::from_nanos(self.waited.swap(0, Ordering::Relaxed))
     }
     /// The submission of the frame [`submit_later`](Self::submit_later) took, once it is
     /// made; `None` if it was taken already.
+    #[inline]
     pub fn landed(&self) -> Option<wgpu::SubmissionIndex> {
+        if self.thread.is_none() {
+            return None;
+        }
         self.wait();
         self.lock().as_mut().and_then(|l| l.landed.take())
     }
@@ -163,6 +178,7 @@ impl Queue {
 
 impl Deref for Queue {
     type Target = wgpu::Queue;
+    #[inline]
     fn deref(&self) -> &wgpu::Queue {
         self.wait();
         &self.queue

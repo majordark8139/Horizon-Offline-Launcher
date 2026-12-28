@@ -290,9 +290,14 @@ impl EntityOutline {
             );
             pass.set_pipeline(&self.silhouette);
             pass.set_bind_group(0, entity_group, &[]);
-            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            let max_quads = self.quads.max(self.posed.1);
+            pass.set_index_buffer(
+                indices.slice(..u64::from(max_quads) * 6 * 4),
+                wgpu::IndexFormat::Uint32,
+            );
             if self.quads > 0 {
-                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                let bytes = u64::from(self.quads) * 4 * std::mem::size_of::<Vertex>() as u64;
+                pass.set_vertex_buffer(0, self.vertices.slice(..bytes));
                 pass.draw_indexed(0..self.quads * 6, 0, 0..1);
             }
             let (first, quads) = self.posed;
@@ -318,6 +323,7 @@ impl EntityOutline {
     }
 }
 
+#[inline]
 fn begin<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     label: &str,

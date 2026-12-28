@@ -76,7 +76,8 @@ const STORE_LIMIT: u32 = 4 << 20;
 
 /// Local rotations repeat across bones, entities and frames. Exact input bits
 /// keep signed zero and animation precision; collisions only replace an entry.
-struct Rotations([Option<Rotation>; 64]);
+/// Empty slots hold `key == [0; 3]`, which is handled before probing the table.
+struct Rotations([Rotation; 64]);
 
 #[derive(Clone, Copy)]
 struct Rotation {
@@ -85,36 +86,34 @@ struct Rotation {
     normal: glam::Mat3,
 }
 
+const ZERO_ROTATION: Rotation = Rotation {
+    key: [0; 3],
+    matrix: glam::Mat4::IDENTITY,
+    normal: glam::Mat3::IDENTITY,
+};
+
 impl Default for Rotations {
     fn default() -> Self {
-        Self([None; 64])
+        Self([ZERO_ROTATION; 64])
     }
 }
 
 impl Rotations {
     #[inline]
-    fn get(&mut self, p: [f32; 9]) -> &Rotation {
-        use std::hash::Hasher;
-        let key = [p[3].to_bits(), p[4].to_bits(), p[5].to_bits()];
+    fn get(&mut self, key: [u32; 3], p: [f32; 9]) -> &Rotation {
         // Positive zero produces these exact matrices on both original paths.
         // Keep it outside the table so a stream of animated misses cannot evict it.
         if key == [0; 3] {
-            return &Rotation {
-                key: [0; 3],
-                matrix: glam::Mat4::IDENTITY,
-                normal: glam::Mat3::IDENTITY,
-            };
+            return &ZERO_ROTATION;
         }
-        let mut hash = crate::fast_hash::FxHasher::default();
-        // Hash each angle separately: packing two into a u64 makes opposite
-        // signs collide in common mirrored limb poses.
-        for angle in key {
-            hash.write_u32(angle);
-        }
-        let index = hash.finish() as usize & (self.0.len() - 1);
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = u64::from(key[0]).wrapping_mul(K);
+        h = (h.rotate_left(5) ^ u64::from(key[1])).wrapping_mul(K);
+        h = (h.rotate_left(5) ^ u64::from(key[2])).wrapping_mul(K);
+        let index = ((h ^ (h >> 26)) as usize) & (self.0.len() - 1);
         let slot = &mut self.0[index];
-        if slot.as_ref().is_none_or(|rotation| rotation.key != key) {
-            *slot = Some(Rotation {
+        if slot.key != key {
+            *slot = Rotation {
                 key,
                 matrix: glam::Mat4::from_quat(glam::Quat::from_euler(
                     glam::EulerRot::ZYX,
@@ -123,9 +122,9 @@ impl Rotations {
                     p[3],
                 )),
                 normal: ModelNormals::rotation(p[3], p[4], p[5]),
-            });
+            };
         }
-        slot.as_ref().unwrap()
+        slot
     }
 }
 
@@ -211,6 +210,7 @@ fn flatten_item(
         return None;
     }
     let mut runs: Vec<ItemRun> = Vec::new();
+    out.reserve(model.quads.len() * 4);
     let mut lo = glam::Vec3::INFINITY;
     let mut hi = glam::Vec3::NEG_INFINITY;
     for (i, q) in model.quads.iter().enumerate() {
@@ -416,11 +416,18 @@ impl<'a> Skin<'a> {
             && last.base == base
             && last.poses == poses.version()
         {
-            for i in last.jobs.clone() {
+            let range = last.jobs.clone();
+            let template = paint.job(0, 0, 0, 0);
+            self.frame.jobs.reserve(range.len());
+            for i in range {
                 let job = self.frame.jobs[i];
                 self.frame.jobs.push(SkinJob {
+                    first: job.first,
+                    count: job.count,
+                    part: job.part,
                     dst: self.frame.vertices,
-                    ..paint.job(job.first, job.count, job.part, job.cull)
+                    cull: job.cull,
+                    ..template
                 });
                 self.frame.vertices += job.count;
             }
@@ -479,6 +486,7 @@ impl<'a> Skin<'a> {
 impl Paint {
     /// A job drawing `count` stored vertices from `first`, posed by the parts
     /// from `part`, in this paint (`dst` left 0).
+    #[inline]
     fn job(self, first: u32, count: u32, part: u32, cull: u32) -> SkinJob {
         SkinJob {
             first,
@@ -517,28 +525,37 @@ impl Walk<'_> {
     fn part(&mut self, part: &Part, base: glam::Mat4, normals: ModelNormals) {
         let index = self.index;
         let stored = self.stored.parts[index as usize];
-        let p = self.poses.pose(part);
-        let m = super::render::posed(base, p);
-        if self.poses.is_hidden(part) || p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
+        if self.poses.is_hidden(part) {
             // The whole subtree is left out.
             self.index = stored.end;
             return;
         }
+        if stored.count == 0 && part.children.is_empty() {
+            self.index = stored.end;
+            return;
+        }
+        let p = self.poses.pose(part);
+        if p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
+            // The whole subtree is left out.
+            self.index = stored.end;
+            return;
+        }
+        let m = super::render::posed(base, p);
         let normals = normals.part(p);
-        let n = if normals.trusted {
-            normals.matrix
-        } else {
-            glam::Mat3::from_cols(
-                normals.matrix.x_axis.normalize_or_zero(),
-                normals.matrix.y_axis.normalize_or_zero(),
-                normals.matrix.z_axis.normalize_or_zero(),
-            )
-        };
-        self.parts[index as usize] = SkinPart {
-            matrix: m.to_cols_array(),
-            normal: n.to_cols_array(),
-        };
-        if !self.poses.skips(part) && stored.count > 0 {
+        if stored.count > 0 && !self.poses.skips(part) {
+            let n = if normals.trusted {
+                normals.matrix
+            } else {
+                glam::Mat3::from_cols(
+                    normals.matrix.x_axis.normalize_or_zero(),
+                    normals.matrix.y_axis.normalize_or_zero(),
+                    normals.matrix.z_axis.normalize_or_zero(),
+                )
+            };
+            self.parts[index as usize] = SkinPart {
+                matrix: m.to_cols_array(),
+                normal: n.to_cols_array(),
+            };
             self.emit(stored);
             if let Some((lo, hi)) = self.stored.bounds[index as usize] {
                 let (lo, hi) = (glam::Vec3::from_array(lo), glam::Vec3::from_array(hi));
@@ -605,29 +622,48 @@ impl CachedWalk<'_> {
     fn part(&mut self, part: &Part, base: glam::Mat4, normals: ModelNormals) {
         let index = self.index;
         let stored = self.stored.parts[index as usize];
-        let p = self.poses.pose(part);
-        if self.poses.is_hidden(part) || p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
+        if self.poses.is_hidden(part) {
             // The whole subtree is left out.
             self.index = stored.end;
             return;
         }
-        let rotation = self.rotations.get(p);
-        let m = super::render::posed_rotated(base, p, rotation.matrix);
-        let normals = normals.part_rotated(p, rotation.normal);
-        let n = if normals.trusted {
-            normals.matrix
+        if stored.count == 0 && part.children.is_empty() {
+            self.index = stored.end;
+            return;
+        }
+        let p = self.poses.pose(part);
+        if p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
+            // The whole subtree is left out.
+            self.index = stored.end;
+            return;
+        }
+        let rot_key = [p[3].to_bits(), p[4].to_bits(), p[5].to_bits()];
+        let (m, normals) = if rot_key == [0; 3] {
+            (
+                super::render::posed_rotated(base, p, glam::Mat4::IDENTITY),
+                normals.part(p),
+            )
         } else {
-            glam::Mat3::from_cols(
-                normals.matrix.x_axis.normalize_or_zero(),
-                normals.matrix.y_axis.normalize_or_zero(),
-                normals.matrix.z_axis.normalize_or_zero(),
+            let rotation = self.rotations.get(rot_key, p);
+            (
+                super::render::posed_rotated(base, p, rotation.matrix),
+                normals.part_rotated(p, rotation.normal),
             )
         };
-        self.parts[index as usize] = SkinPart {
-            matrix: m.to_cols_array(),
-            normal: n.to_cols_array(),
-        };
-        if !self.poses.skips(part) && stored.count > 0 {
+        if stored.count > 0 && !self.poses.skips(part) {
+            let n = if normals.trusted {
+                normals.matrix
+            } else {
+                glam::Mat3::from_cols(
+                    normals.matrix.x_axis.normalize_or_zero(),
+                    normals.matrix.y_axis.normalize_or_zero(),
+                    normals.matrix.z_axis.normalize_or_zero(),
+                )
+            };
+            self.parts[index as usize] = SkinPart {
+                matrix: m.to_cols_array(),
+                normal: n.to_cols_array(),
+            };
             self.emit(stored);
             if let Some((lo, hi)) = self.stored.bounds[index as usize] {
                 let (lo, hi) = (glam::Vec3::from_array(lo), glam::Vec3::from_array(hi));

@@ -772,6 +772,7 @@ impl HudAtlas {
         let spawned = std::thread::Builder::new()
             .name("Atlas packing".into())
             .spawn(move || {
+                horizon_threads::behind_server();
                 let _ = job_slot.set(lz4_flex::compress_prepend_size(&job_raw));
             });
         if spawned.is_err() {
@@ -1522,8 +1523,19 @@ pub struct HudVertex {
     /// pack's text shader draws when it has one.
     pub text: u32,
 }
-/// Sutherland-Hodgman against one half plane, interpolating every attribute.
-fn clip_polygon(poly: &[HudVertex], axis: usize, limit: f32, keep_below: bool) -> Vec<HudVertex> {
+/// Sutherland-Hodgman against one half plane into a fixed stack buffer,
+/// interpolating every attribute with zero heap allocation.
+fn clip_polygon_into(
+    poly: &[HudVertex],
+    axis: usize,
+    limit: f32,
+    keep_below: bool,
+    out: &mut [HudVertex; 8],
+) -> usize {
+    let n = poly.len();
+    if n == 0 {
+        return 0;
+    }
     let inside = |v: &HudVertex| {
         if keep_below {
             v.pos[axis] < limit
@@ -1531,35 +1543,79 @@ fn clip_polygon(poly: &[HudVertex], axis: usize, limit: f32, keep_below: bool) -
             v.pos[axis] >= limit
         }
     };
-    let lerp = |a: &HudVertex, b: &HudVertex, t: f32| {
-        let mix = |p: f32, q: f32| p + (q - p) * t;
-        let mut v = *a;
-        v.pos = [mix(a.pos[0], b.pos[0]), mix(a.pos[1], b.pos[1])];
-        v.uv = [mix(a.uv[0], b.uv[0]), mix(a.uv[1], b.uv[1])];
-        v.depth = mix(a.depth, b.depth);
-        v.glint_uv = [
-            mix(a.glint_uv[0], b.glint_uv[0]),
-            mix(a.glint_uv[1], b.glint_uv[1]),
-        ];
-        v.pos[axis] = limit;
-        v
-    };
-    let mut out = Vec::with_capacity(poly.len() + 2);
-    for i in 0..poly.len() {
-        let (a, b) = (&poly[i], &poly[(i + 1) % poly.len()]);
+    let mut count = 0usize;
+    for i in 0..n {
+        let a = &poly[i];
+        let b = &poly[if i + 1 < n { i + 1 } else { 0 }];
         let (ia, ib) = (inside(a), inside(b));
-        if ia {
-            out.push(*a);
+        if ia && count < 8 {
+            out[count] = *a;
+            count += 1;
         }
-        if ia != ib {
-            out.push(lerp(
-                a,
-                b,
-                (limit - a.pos[axis]) / (b.pos[axis] - a.pos[axis]),
-            ));
+        if ia != ib && count < 8 {
+            let t = (limit - a.pos[axis]) / (b.pos[axis] - a.pos[axis]);
+            let mut v = *a;
+            v.pos = [
+                a.pos[0] + (b.pos[0] - a.pos[0]) * t,
+                a.pos[1] + (b.pos[1] - a.pos[1]) * t,
+            ];
+            v.uv = [
+                a.uv[0] + (b.uv[0] - a.uv[0]) * t,
+                a.uv[1] + (b.uv[1] - a.uv[1]) * t,
+            ];
+            v.depth = a.depth + (b.depth - a.depth) * t;
+            v.glint_uv = [
+                a.glint_uv[0] + (b.glint_uv[0] - a.glint_uv[0]) * t,
+                a.glint_uv[1] + (b.glint_uv[1] - a.glint_uv[1]) * t,
+            ];
+            v.pos[axis] = limit;
+            out[count] = v;
+            count += 1;
         }
     }
-    out
+    count
+}
+
+const MISSING_GLYPH_BARS: [(f32, f32, f32, f32); 4] = [
+    (0.0, 0.0, 5.0, 1.0),
+    (0.0, 7.0, 5.0, 1.0),
+    (0.0, 1.0, 1.0, 6.0),
+    (4.0, 1.0, 1.0, 6.0),
+];
+
+/// Exact integer `ARGB.scaleRGB(color, 0.25)` preserving alpha.
+#[inline(always)]
+fn shade_color(c: u32) -> u32 {
+    ((c & 0x00FC_FCFC) >> 2) | (c & 0xFF00_0000)
+}
+
+#[derive(Default)]
+struct ClipScratch {
+    quads: Vec<[HudVertex; 6]>,
+    moved: Vec<u32>,
+}
+
+struct StyledGlyph {
+    gx: f32,
+    glyph: crate::font::Glyph,
+    color: u32,
+    custom_shadow: Option<u32>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    first: bool,
+    advance: f32,
+    object: Option<crate::text::InlineObject>,
+}
+
+thread_local! {
+    static CLIP_SCRATCH: std::cell::RefCell<ClipScratch> =
+        std::cell::RefCell::new(ClipScratch::default());
+    static PLAIN_GLYPHS: std::cell::RefCell<Vec<(f32, crate::font::Glyph)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static STYLED_GLYPHS: std::cell::RefCell<Vec<StyledGlyph>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 /// The GUI Scale option (0 = auto).
 pub static GUI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1615,6 +1671,7 @@ pub struct EndPortalFill {
     pub sprites: [[f32; 4]; 2],
     pub game_time: f32,
 }
+#[inline(always)]
 pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
     u32::from(a) << 24 | u32::from(b) << 16 | u32::from(g) << 8 | u32::from(r)
 }
@@ -1646,10 +1703,12 @@ impl HudBatch {
         }
     }
     /// Draw the vertices added since `start` with the inverting blend.
+    #[inline]
     pub fn invert_since(&mut self, start: usize) {
         self.blend_since(start, Blend::Invert);
     }
     /// Draw the vertices added since `start` with `blend`.
+    #[inline]
     pub fn blend_since(&mut self, start: usize, blend: Blend) {
         let range = start as u32..self.vertices.len() as u32;
         if range.is_empty() || blend == Blend::Alpha {
@@ -1680,7 +1739,15 @@ impl HudBatch {
     }
     /// The vertex ranges in order, each with its blend.
     pub fn runs(&self) -> Vec<(std::ops::Range<u32>, Blend)> {
-        let mut out = Vec::new();
+        let end = self.vertices.len() as u32;
+        if self.blends.is_empty() {
+            return if end > 0 {
+                vec![(0..end, Blend::Alpha)]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut out = Vec::with_capacity(self.blends.len() * 2 + 1);
         let mut at = 0;
         for (r, blend) in &self.blends {
             if r.start > at {
@@ -1689,41 +1756,126 @@ impl HudBatch {
             out.push((r.clone(), *blend));
             at = r.end;
         }
-        let end = self.vertices.len() as u32;
         if end > at {
             out.push((at..end, Blend::Alpha));
         }
         out
     }
     fn runs_in(&self, vertices: std::ops::Range<u32>) -> Vec<(std::ops::Range<u32>, Blend)> {
-        let mut runs = self.runs();
-        for (range, _) in &mut runs {
-            *range = range.start.max(vertices.start)..range.end.min(vertices.end);
+        let v_end = vertices.end.min(self.vertices.len() as u32);
+        if vertices.start >= v_end {
+            return Vec::new();
         }
-        runs.retain(|(range, _)| !range.is_empty());
-        runs
+        if self.blends.is_empty() {
+            return vec![(vertices.start..v_end, Blend::Alpha)];
+        }
+        let mut out = Vec::with_capacity(self.blends.len() * 2 + 1);
+        let mut at = 0u32;
+        for (r, blend) in &self.blends {
+            if r.start > at {
+                let s = at.max(vertices.start);
+                let e = r.start.min(v_end);
+                if s < e {
+                    out.push((s..e, Blend::Alpha));
+                }
+            }
+            let s = r.start.max(vertices.start);
+            let e = r.end.min(v_end);
+            if s < e {
+                out.push((s..e, *blend));
+            }
+            at = r.end;
+            if at >= v_end {
+                return out;
+            }
+        }
+        if v_end > at {
+            let s = at.max(vertices.start);
+            if s < v_end {
+                out.push((s..v_end, Blend::Alpha));
+            }
+        }
+        out
     }
     /// `AbstractContainerScreen.init`: center in integer GUI coordinates.
+    #[inline]
     pub fn centered_origin(&self, width: f32, height: f32) -> (f32, f32) {
         (
-            ((self.width - width) / 2.0).trunc(),
-            ((self.height - height) / 2.0).trunc(),
+            ((self.width - width) * 0.5).trunc(),
+            ((self.height - height) * 0.5).trunc(),
         )
     }
+    #[inline]
+    fn quad_ex(
+        &mut self,
+        p: [[f32; 2]; 4],
+        uv: [[f32; 2]; 4],
+        color: u32,
+        depth: f32,
+        text: u32,
+    ) {
+        let v0 = HudVertex {
+            pos: p[0],
+            uv: uv[0],
+            color,
+            depth,
+            glint_uv: [0.0, 0.0],
+            text,
+        };
+        let v1 = HudVertex {
+            pos: p[1],
+            uv: uv[1],
+            color,
+            depth,
+            glint_uv: [0.0, 0.0],
+            text,
+        };
+        let v2 = HudVertex {
+            pos: p[2],
+            uv: uv[2],
+            color,
+            depth,
+            glint_uv: [0.0, 0.0],
+            text,
+        };
+        let v3 = HudVertex {
+            pos: p[3],
+            uv: uv[3],
+            color,
+            depth,
+            glint_uv: [0.0, 0.0],
+            text,
+        };
+        self.vertices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+    }
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn quad_rect_ex(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: Rect,
+        color: u32,
+        depth: f32,
+        text: u32,
+    ) {
+        self.quad_ex(
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]],
+            color,
+            depth,
+            text,
+        );
+    }
+    #[inline]
     pub fn quad(&mut self, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], color: u32) {
-        for i in [0, 1, 2, 0, 2, 3] {
-            self.vertices.push(HudVertex {
-                pos: p[i],
-                uv: uv[i],
-                color,
-                depth: 0.0,
-                glint_uv: [0.0, 0.0],
-                text: 0,
-            });
-        }
+        self.quad_ex(p, uv, color, 0.0, 0);
     }
     /// A quad whose texture is the `GLINT_TEXTURING` sample at `glint_uv`;
     /// `uv` is the item's atlas UV, which the shader masks by.
+    #[inline]
     pub fn quad_glint(
         &mut self,
         p: [[f32; 2]; 4],
@@ -1731,28 +1883,75 @@ impl HudBatch {
         glint_uv: [[f32; 2]; 4],
         color: u32,
     ) {
-        for i in [0, 1, 2, 0, 2, 3] {
-            self.vertices.push(HudVertex {
-                pos: p[i],
-                uv: uv[i],
-                color,
-                depth: 0.0,
-                glint_uv: glint_uv[i],
-                text: 0,
-            });
-        }
+        let v0 = HudVertex {
+            pos: p[0],
+            uv: uv[0],
+            color,
+            depth: 0.0,
+            glint_uv: glint_uv[0],
+            text: 0,
+        };
+        let v1 = HudVertex {
+            pos: p[1],
+            uv: uv[1],
+            color,
+            depth: 0.0,
+            glint_uv: glint_uv[1],
+            text: 0,
+        };
+        let v2 = HudVertex {
+            pos: p[2],
+            uv: uv[2],
+            color,
+            depth: 0.0,
+            glint_uv: glint_uv[2],
+            text: 0,
+        };
+        let v3 = HudVertex {
+            pos: p[3],
+            uv: uv[3],
+            color,
+            depth: 0.0,
+            glint_uv: glint_uv[3],
+            text: 0,
+        };
+        self.vertices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
     }
+    #[inline]
     pub fn quad_3d(&mut self, p: [[f32; 3]; 4], uv: [[f32; 2]; 4], color: u32) {
-        for i in [0, 1, 2, 0, 2, 3] {
-            self.vertices.push(HudVertex {
-                pos: [p[i][0], p[i][1]],
-                uv: uv[i],
-                color,
-                depth: p[i][2],
-                glint_uv: [0.0, 0.0],
-                text: 0,
-            });
-        }
+        let v0 = HudVertex {
+            pos: [p[0][0], p[0][1]],
+            uv: uv[0],
+            color,
+            depth: p[0][2],
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v1 = HudVertex {
+            pos: [p[1][0], p[1][1]],
+            uv: uv[1],
+            color,
+            depth: p[1][2],
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v2 = HudVertex {
+            pos: [p[2][0], p[2][1]],
+            uv: uv[2],
+            color,
+            depth: p[2][2],
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v3 = HudVertex {
+            pos: [p[3][0], p[3][1]],
+            uv: uv[3],
+            color,
+            depth: p[3][2],
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        self.vertices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
     }
     /// Keep per-vertex depth for an orthographic GUI model, with +z toward the viewer.
     pub fn depth_since(&mut self, start: usize, clip: [f32; 4]) {
@@ -1760,16 +1959,27 @@ impl HudBatch {
         if vertices.is_empty() {
             return;
         }
-        let min = vertices
-            .iter()
-            .map(|v| v.depth)
-            .fold(f32::INFINITY, f32::min);
-        let max = vertices
-            .iter()
-            .map(|v| v.depth)
-            .fold(f32::NEG_INFINITY, f32::max);
-        for v in vertices {
-            v.depth = (max - v.depth) / (max - min).max(f32::EPSILON);
+        let mut min = vertices[0].depth;
+        let mut max = min;
+        for v in &vertices[1..] {
+            let d = v.depth;
+            if d < min {
+                min = d;
+            }
+            if d > max {
+                max = d;
+            }
+        }
+        let span = max - min;
+        if span <= f32::EPSILON {
+            for v in vertices {
+                v.depth = ((max - v.depth) / f32::EPSILON).clamp(0.0, 1.0);
+            }
+        } else {
+            let inv_span = 1.0 / span;
+            for v in vertices {
+                v.depth = ((max - v.depth) * inv_span).clamp(0.0, 1.0);
+            }
         }
         let [x0, y0, x1, y1] = clip.map(|v| (v * self.scale).max(0.0) as u32);
         // Separate previews clear depth independently, even if their scissors match.
@@ -1778,18 +1988,17 @@ impl HudBatch {
             Blend::Depth([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]),
         ));
     }
+    #[inline]
     pub fn rect_uv(&mut self, x: f32, y: f32, w: f32, h: f32, r: Rect, color: u32) {
-        self.quad(
-            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
-            [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]],
-            color,
-        );
+        self.quad_rect_ex(x, y, x + w, y + h, r, color, 0.0, 0);
     }
+    #[inline]
     pub fn sprite(&mut self, atlas: &HudAtlas, name: &str, x: f32, y: f32) {
-        if let Some(r) = atlas.sprites.get(name).copied() {
+        if let Some(&r) = atlas.sprites.get(name) {
             self.rect_uv(x, y, r.w as f32, r.h as f32, r, u32::MAX);
         }
     }
+    #[inline]
     pub fn sprite_scaled(
         &mut self,
         atlas: &HudAtlas,
@@ -1800,11 +2009,12 @@ impl HudBatch {
         h: f32,
         color: u32,
     ) {
-        if let Some(r) = atlas.sprites.get(name).copied() {
+        if let Some(&r) = atlas.sprites.get(name) {
             self.rect_uv(x, y, w, h, r, color);
         }
     }
     /// Draw part of a sprite, `fraction` of its width from the left.
+    #[inline]
     pub fn sprite_part(&mut self, atlas: &HudAtlas, name: &str, x: f32, y: f32, fraction: f32) {
         if let Some(mut r) = atlas.sprites.get(name).copied() {
             let w = r.w as f32 * fraction;
@@ -1812,9 +2022,6 @@ impl HudBatch {
             self.rect_uv(x, y, w, r.h as f32, r, u32::MAX);
         }
     }
-    /// Clip the quads drawn since `start` to `[x0, x1) x [y0, y1)` (the
-    /// GUI scissor): axis-aligned quads are cut with their UVs, others (item
-    /// triangles) are clipped as polygons.
     /// Scale the vertices pushed since `start` about `(cx, cy)` (a GUI pose
     /// matrix of translate, scale, translate back).
     pub fn scale_since(&mut self, start: usize, cx: f32, cy: f32, sx: f32, sy: f32) {
@@ -1823,32 +2030,60 @@ impl HudBatch {
             v.pos[1] = cy + (v.pos[1] - cy) * sy;
         }
     }
+    /// Clip the quads drawn since `start` to `[x0, x1) x [y0, y1)` (the
+    /// GUI scissor): axis-aligned quads are cut with their UVs, others (item
+    /// triangles) are clipped as polygons.
     pub fn clip_since(&mut self, start: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
-        let quads: Vec<[HudVertex; 6]> = self.vertices[start..].as_chunks::<6>().0.to_vec();
+        if start >= self.vertices.len() {
+            return;
+        }
+        let mut scratch = CLIP_SCRATCH.with_borrow_mut(std::mem::take);
+        scratch.quads.clear();
+        scratch
+            .quads
+            .extend_from_slice(self.vertices[start..].as_chunks::<6>().0);
         self.vertices.truncate(start);
-        // Where each source quad now begins, to move the blend ranges (foil
-        // items are an additive run) along with their vertices.
-        let mut moved = Vec::with_capacity(quads.len() + 1);
-        for q in quads {
-            moved.push(self.vertices.len() as u32);
-            let corners = [q[0], q[1], q[2], q[5]];
-            let (mut x_lo, mut x_hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            let (mut y_lo, mut y_hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for v in &corners {
-                x_lo = x_lo.min(v.pos[0]);
-                x_hi = x_hi.max(v.pos[0]);
-                y_lo = y_lo.min(v.pos[1]);
-                y_hi = y_hi.max(v.pos[1]);
+        let track_blends = self.blends.iter().any(|(r, _)| (r.start as usize) >= start);
+        if track_blends {
+            scratch.moved.clear();
+            scratch.moved.reserve(scratch.quads.len() + 1);
+        }
+        let mut poly_a = [bytemuck::Zeroable::zeroed(); 8];
+        let mut poly_b = [bytemuck::Zeroable::zeroed(); 8];
+        for q in scratch.quads.iter().copied() {
+            if track_blends {
+                scratch.moved.push(self.vertices.len() as u32);
             }
-            // An axis-aligned rectangle, its corners in any order.
-            let find = |x: f32, y: f32| corners.iter().find(|v| v.pos == [x, y]).copied();
-            let rect = (
-                find(x_lo, y_lo),
-                find(x_hi, y_lo),
-                find(x_hi, y_hi),
-                find(x_lo, y_hi),
-            );
-            let (Some(tl), Some(tr), Some(br), Some(bl)) = rect else {
+            let (c0, c1, c2, c3) = (q[0], q[1], q[2], q[5]);
+            // Fast path: standard top-left -> top-right -> bottom-right -> bottom-left axis-aligned quad.
+            let rect = if c0.pos[1] == c1.pos[1]
+                && c1.pos[0] == c2.pos[0]
+                && c2.pos[1] == c3.pos[1]
+                && c3.pos[0] == c0.pos[0]
+                && c0.pos[0] <= c1.pos[0]
+                && c0.pos[1] <= c2.pos[1]
+            {
+                Some((c0.pos[0], c1.pos[0], c0.pos[1], c2.pos[1], c0, c1, c2, c3))
+            } else {
+                let corners = [c0, c1, c2, c3];
+                let x_lo = c0.pos[0].min(c1.pos[0]).min(c2.pos[0].min(c3.pos[0]));
+                let x_hi = c0.pos[0].max(c1.pos[0]).max(c2.pos[0].max(c3.pos[0]));
+                let y_lo = c0.pos[1].min(c1.pos[1]).min(c2.pos[1].min(c3.pos[1]));
+                let y_hi = c0.pos[1].max(c1.pos[1]).max(c2.pos[1].max(c3.pos[1]));
+                let find = |x: f32, y: f32| corners.iter().find(|v| v.pos == [x, y]).copied();
+                match (
+                    find(x_lo, y_lo),
+                    find(x_hi, y_lo),
+                    find(x_hi, y_hi),
+                    find(x_lo, y_hi),
+                ) {
+                    (Some(tl), Some(tr), Some(br), Some(bl)) => {
+                        Some((x_lo, x_hi, y_lo, y_hi, tl, tr, br, bl))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((x_lo, x_hi, y_lo, y_hi, tl, tr, br, bl)) = rect else {
                 // Item geometry arrives as triangles: clip each against the
                 // rectangle and re-emit the fan, so a triangle straddling the
                 // edge keeps its visible part instead of vanishing whole.
@@ -1858,15 +2093,29 @@ impl HudBatch {
                     if area == 0.0 {
                         continue;
                     }
-                    let mut poly = tri.to_vec();
-                    for (axis, limit, keep_below) in
-                        [(0, x0, false), (0, x1, true), (1, y0, false), (1, y1, true)]
-                    {
-                        poly = clip_polygon(&poly, axis, limit, keep_below);
+                    poly_a[0] = tri[0];
+                    poly_a[1] = tri[1];
+                    poly_a[2] = tri[2];
+                    let n1 = clip_polygon_into(&poly_a[..3], 0, x0, false, &mut poly_b);
+                    if n1 < 3 {
+                        continue;
                     }
-                    for i in 1..poly.len().saturating_sub(1) {
+                    let n2 = clip_polygon_into(&poly_b[..n1], 0, x1, true, &mut poly_a);
+                    if n2 < 3 {
+                        continue;
+                    }
+                    let n3 = clip_polygon_into(&poly_a[..n2], 1, y0, false, &mut poly_b);
+                    if n3 < 3 {
+                        continue;
+                    }
+                    let n4 = clip_polygon_into(&poly_b[..n3], 1, y1, true, &mut poly_a);
+                    if n4 < 3 {
+                        continue;
+                    }
+                    let a = poly_a[0];
+                    for i in 1..(n4 - 1) {
                         // A triangle as the quad `a, b, c, c`.
-                        let (a, b, c) = (poly[0], poly[i], poly[i + 1]);
+                        let (b, c) = (poly_a[i], poly_a[i + 1]);
                         self.vertices.extend_from_slice(&[a, b, c, a, c, c]);
                     }
                 }
@@ -1877,35 +2126,57 @@ impl HudBatch {
             if cx0 >= cx1 || cy0 >= cy1 {
                 continue;
             }
-            let t = |p: f32, lo: f32, hi: f32| if hi == lo { 0.0 } else { (p - lo) / (hi - lo) };
-            let uv = |x: f32, y: f32| {
-                let (s, r) = (t(x, x_lo, x_hi), t(y, y_lo, y_hi));
-                std::array::from_fn(|i| {
-                    let top = tl.uv[i] + (tr.uv[i] - tl.uv[i]) * s;
-                    let bottom = bl.uv[i] + (br.uv[i] - bl.uv[i]) * s;
-                    top + (bottom - top) * r
-                })
+            let uvs = if cx0 == x_lo && cx1 == x_hi && cy0 == y_lo && cy1 == y_hi {
+                [tl.uv, tr.uv, br.uv, bl.uv]
+            } else {
+                let inv_x = if x_hi == x_lo { 0.0 } else { 1.0 / (x_hi - x_lo) };
+                let inv_y = if y_hi == y_lo { 0.0 } else { 1.0 / (y_hi - y_lo) };
+                let (s0, s1) = ((cx0 - x_lo) * inv_x, (cx1 - x_lo) * inv_x);
+                let (r0, r1) = ((cy0 - y_lo) * inv_y, (cy1 - y_lo) * inv_y);
+                let uv = |s: f32, r: f32| {
+                    let top0 = tl.uv[0] + (tr.uv[0] - tl.uv[0]) * s;
+                    let bot0 = bl.uv[0] + (br.uv[0] - bl.uv[0]) * s;
+                    let top1 = tl.uv[1] + (tr.uv[1] - tl.uv[1]) * s;
+                    let bot1 = bl.uv[1] + (br.uv[1] - bl.uv[1]) * s;
+                    [top0 + (bot0 - top0) * r, top1 + (bot1 - top1) * r]
+                };
+                [uv(s0, r0), uv(s1, r0), uv(s1, r1), uv(s0, r1)]
             };
-            self.quad(
+            self.quad_ex(
                 [[cx0, cy0], [cx1, cy0], [cx1, cy1], [cx0, cy1]],
-                [uv(cx0, cy0), uv(cx1, cy0), uv(cx1, cy1), uv(cx0, cy1)],
+                uvs,
                 tl.color,
+                0.0,
+                tl.text,
             );
-            let end = self.vertices.len();
-            for v in &mut self.vertices[end - 6..] {
-                v.text = tl.text;
-            }
         }
-        moved.push(self.vertices.len() as u32);
-        let at = |v: u32| moved[((v as usize).saturating_sub(start) / 6).min(moved.len() - 1)];
-        for (range, _) in &mut self.blends {
-            if range.start as usize >= start {
-                *range = at(range.start)..at(range.end);
+        if track_blends {
+            scratch.moved.push(self.vertices.len() as u32);
+            let last_idx = scratch.moved.len() - 1;
+            let at = |v: u32| scratch.moved[((v as usize).saturating_sub(start) / 6).min(last_idx)];
+            for (range, _) in &mut self.blends {
+                if range.start as usize >= start {
+                    *range = at(range.start)..at(range.end);
+                }
             }
+            self.blends.retain(|(range, _)| !range.is_empty());
         }
-        self.blends.retain(|(range, _)| !range.is_empty());
+        scratch.quads.clear();
+        scratch.moved.clear();
+        if scratch.quads.capacity() > 2048 {
+            scratch.quads.shrink_to(2048);
+        }
+        if scratch.moved.capacity() > 2048 {
+            scratch.moved.shrink_to(2048);
+        }
+        CLIP_SCRATCH.with_borrow_mut(|slot| {
+            if scratch.quads.capacity() >= slot.quads.capacity() {
+                *slot = scratch;
+            }
+        });
     }
     /// `blit` of the top-left `w x h` texels of a `tw x th` texture.
+    #[inline]
     pub fn sprite_region(
         &mut self,
         atlas: &HudAtlas,
@@ -1920,22 +2191,27 @@ impl HudBatch {
             self.rect_uv(x, y, w, h, r, u32::MAX);
         }
     }
+    #[inline]
     pub fn fill(&mut self, atlas: &HudAtlas, x: f32, y: f32, w: f32, h: f32, color: u32) {
-        let mut r = atlas.white;
-        let (cu, cv) = ((r.u0 + r.u1) / 2.0, (r.v0 + r.v1) / 2.0);
-        r.u0 = cu;
-        r.u1 = cu;
-        r.v0 = cv;
-        r.v1 = cv;
-        self.rect_uv(x, y, w, h, r, color);
+        let r = atlas.white;
+        let uv = [(r.u0 + r.u1) * 0.5, (r.v0 + r.v1) * 0.5];
+        self.quad_ex(
+            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            [uv; 4],
+            color,
+            0.0,
+            0,
+        );
     }
     /// Any four-cornered shape in one colour, corners in order round it.
+    #[inline]
     pub fn fill_quad(&mut self, atlas: &HudAtlas, corners: [[f32; 2]; 4], color: u32) {
         let w = atlas.white;
-        let uv = [(w.u0 + w.u1) / 2.0, (w.v0 + w.v1) / 2.0];
-        self.quad(corners, [uv; 4], color);
+        let uv = [(w.u0 + w.u1) * 0.5, (w.v0 + w.v1) * 0.5];
+        self.quad_ex(corners, [uv; 4], color, 0.0, 0);
     }
     /// GuiGraphics.fillGradient: `top` to `bottom`, down the rectangle.
+    #[inline]
     pub fn fill_gradient(
         &mut self,
         atlas: &HudAtlas,
@@ -1944,22 +2220,182 @@ impl HudBatch {
         bottom: u32,
     ) {
         let r = atlas.white;
-        let uv = [(r.u0 + r.u1) / 2.0, (r.v0 + r.v1) / 2.0];
-        let p = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
-        let c = [top, top, bottom, bottom];
-        for i in [0, 1, 2, 0, 2, 3] {
-            self.vertices.push(HudVertex {
-                pos: p[i],
-                uv,
-                color: c[i],
-                depth: 0.0,
-                glint_uv: [0.0, 0.0],
-                text: 0,
-            });
-        }
+        let uv = [(r.u0 + r.u1) * 0.5, (r.v0 + r.v1) * 0.5];
+        let v0 = HudVertex {
+            pos: [x, y],
+            uv,
+            color: top,
+            depth: 0.0,
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v1 = HudVertex {
+            pos: [x + w, y],
+            uv,
+            color: top,
+            depth: 0.0,
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v2 = HudVertex {
+            pos: [x + w, y + h],
+            uv,
+            color: bottom,
+            depth: 0.0,
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v3 = HudVertex {
+            pos: [x, y + h],
+            uv,
+            color: bottom,
+            depth: 0.0,
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        self.vertices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
     }
     pub fn text_width(atlas: &HudAtlas, text: &str) -> f32 {
         atlas.font.width(text)
+    }
+    /// Zero-allocation fast path for printable ASCII HUD text (no `§` codes,
+    /// no inline objects, no RTL/bidi reordering).
+    fn plain_ascii_text(
+        &mut self,
+        atlas: &HudAtlas,
+        text: &str,
+        x: f32,
+        y: f32,
+        color: u32,
+        shadow: bool,
+    ) -> f32 {
+        let font = &atlas.font;
+        let white = font.white();
+        if !shadow {
+            self.vertices.reserve(text.len() * 6);
+            let mut cursor = x;
+            for b in text.bytes() {
+                let g = font.glyph(b as char);
+                match g.rect {
+                    Some(r) => {
+                        self.quad_rect_ex(
+                            cursor + g.left,
+                            y + g.top,
+                            cursor + g.right,
+                            y + g.bottom,
+                            r,
+                            color,
+                            0.0,
+                            1,
+                        );
+                    }
+                    None if g.right > 0.0 => {
+                        for (fx, fy, fw, fh) in MISSING_GLYPH_BARS {
+                            self.quad_rect_ex(
+                                cursor + fx,
+                                y + fy,
+                                cursor + fx + fw,
+                                y + fy + fh,
+                                white,
+                                color,
+                                0.0,
+                                1,
+                            );
+                        }
+                    }
+                    None => {}
+                }
+                cursor += g.advance;
+            }
+            self.patches.extend(font.take_patches());
+            return cursor - x;
+        }
+        let mut glyphs = PLAIN_GLYPHS.with_borrow_mut(std::mem::take);
+        glyphs.clear();
+        glyphs.reserve(text.len());
+        let mut cursor = x;
+        for b in text.bytes() {
+            let g = font.glyph(b as char);
+            glyphs.push((cursor, g));
+            cursor += g.advance;
+        }
+        self.patches.extend(font.take_patches());
+        self.vertices.reserve(glyphs.len() * 12);
+        let shadow_color = shade_color(color);
+        for &(gx, g) in &glyphs {
+            let px = gx + g.offset;
+            let py = y + g.offset;
+            match g.rect {
+                Some(r) => {
+                    self.quad_rect_ex(
+                        px + g.left,
+                        py + g.top,
+                        px + g.right,
+                        py + g.bottom,
+                        r,
+                        shadow_color,
+                        0.0,
+                        1,
+                    );
+                }
+                None if g.right > 0.0 => {
+                    for (fx, fy, fw, fh) in MISSING_GLYPH_BARS {
+                        self.quad_rect_ex(
+                            px + fx,
+                            py + fy,
+                            px + fx + fw,
+                            py + fy + fh,
+                            white,
+                            shadow_color,
+                            0.0,
+                            1,
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        for &(gx, g) in &glyphs {
+            match g.rect {
+                Some(r) => {
+                    self.quad_rect_ex(
+                        gx + g.left,
+                        y + g.top,
+                        gx + g.right,
+                        y + g.bottom,
+                        r,
+                        color,
+                        0.0,
+                        1,
+                    );
+                }
+                None if g.right > 0.0 => {
+                    for (fx, fy, fw, fh) in MISSING_GLYPH_BARS {
+                        self.quad_rect_ex(
+                            gx + fx,
+                            y + fy,
+                            gx + fx + fw,
+                            y + fy + fh,
+                            white,
+                            color,
+                            0.0,
+                            1,
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        glyphs.clear();
+        if glyphs.capacity() > 1024 {
+            glyphs.shrink_to(1024);
+        }
+        PLAIN_GLYPHS.with_borrow_mut(|slot| {
+            if glyphs.capacity() >= slot.capacity() {
+                *slot = glyphs;
+            }
+        });
+        cursor - x
     }
     /// Draw plain text (legacy `§` codes are honoured); returns the advance.
     pub fn text(
@@ -1971,6 +2407,12 @@ impl HudBatch {
         color: u32,
         shadow: bool,
     ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        if text.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+            return self.plain_ascii_text(atlas, text, x, y, color, shadow);
+        }
         let t = if text.contains('§') {
             crate::text::Text::legacy(text)
         } else {
@@ -2020,15 +2462,17 @@ impl HudBatch {
         color: u32,
         outline: u32,
     ) -> (f32, usize) {
+        let mut glyphs = STYLED_GLYPHS.with_borrow_mut(std::mem::take);
+        glyphs.clear();
+        let advance = self.collect_styled_glyphs(atlas, text, x, color, true, &mut glyphs);
+        self.vertices.reserve(glyphs.len() * 54);
         for dx in -1..=1 {
             for dy in -1..=1 {
                 if dx != 0 || dy != 0 {
-                    self.styled_text(
+                    self.emit_styled_glyphs(
                         atlas,
-                        text,
-                        x,
+                        &glyphs,
                         y,
-                        color,
                         false,
                         true,
                         Some((outline, [dx as f32, dy as f32])),
@@ -2037,22 +2481,26 @@ impl HudBatch {
             }
         }
         let front = self.vertices.len();
-        (
-            self.styled_text(atlas, text, x, y, color, false, true, None),
-            front,
-        )
+        self.emit_styled_glyphs(atlas, &glyphs, y, false, true, None);
+        glyphs.clear();
+        if glyphs.capacity() > 1024 {
+            glyphs.shrink_to(1024);
+        }
+        STYLED_GLYPHS.with_borrow_mut(|slot| {
+            if glyphs.capacity() >= slot.capacity() {
+                *slot = glyphs;
+            }
+        });
+        (advance, front)
     }
-    #[allow(clippy::too_many_arguments)]
-    fn styled_text(
+    fn collect_styled_glyphs(
         &mut self,
         atlas: &HudAtlas,
         text: &crate::text::Text,
         x: f32,
-        y: f32,
         color: u32,
-        shadow: bool,
         world: bool,
-        outline: Option<(u32, [f32; 2])>,
+        glyphs: &mut Vec<StyledGlyph>,
     ) -> f32 {
         // StringDecomposer.iterateFormatted inside Font.drawInternal:
         // `§` codes inside a span restyle what follows and are not drawn.
@@ -2061,7 +2509,6 @@ impl HudBatch {
         let text = crate::bidi::visual(&text);
         let font = &atlas.font;
         let alpha = (color >> 24) as u8;
-        let mut glyphs = Vec::new();
         let mut cursor = x;
         let mut previous = None;
         for (i, (ch, style)) in text.chars().enumerate() {
@@ -2077,10 +2524,10 @@ impl HudBatch {
             // Font.PreparedTextBuilder.accept: lines start 1 left of a
             // sequence's first character. Language.getVisualOrder makes a
             // sequence of each run of one style, which world text has.
-            let first = i == 0 || world && previous != Some(style);
+            let first = i == 0 || (world && previous != Some(style));
             previous = Some(style);
             // The style's font (`Style.getFont`), the default one unless set.
-            let mut g = if object.is_some() {
+            let mut glyph = if object.is_some() {
                 crate::font::Glyph {
                     rect: None,
                     left: 0.0,
@@ -2096,87 +2543,85 @@ impl HudBatch {
             // Font.StringRenderOutput.accept: obfuscated characters draw a
             // random glyph of the same width each frame.
             if object.is_none() && style.obfuscated == Some(true) && ch != ' ' {
-                g = font.random_glyph(style, g.advance);
+                glyph = font.random_glyph(style, glyph.advance);
             }
             let c = style.color.map_or(color, |rgb| {
                 rgba((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, alpha)
             });
             let bold = object.is_none() && style.is_bold();
-            let advance = g.advance + if bold { g.offset } else { 0.0 };
-            glyphs.push((
-                cursor,
-                g,
-                c,
-                style.shadow_color,
+            let advance = glyph.advance + if bold { glyph.offset } else { 0.0 };
+            glyphs.push(StyledGlyph {
+                gx: cursor,
+                glyph,
+                color: c,
+                custom_shadow: style.shadow_color,
                 bold,
-                style.is_italic(),
-                style.underlined == Some(true),
-                style.strikethrough == Some(true),
+                italic: style.is_italic(),
+                underline: style.underlined == Some(true),
+                strike: style.strikethrough == Some(true),
                 first,
                 advance,
-                object.cloned(),
-            ));
+                object: object.cloned(),
+            });
             cursor += advance;
         }
         self.patches.extend(font.take_patches());
-        let white = font.white();
-        let has_shadow = outline.is_none()
+        cursor - x
+    }
+    fn emit_styled_glyphs(
+        &mut self,
+        atlas: &HudAtlas,
+        glyphs: &[StyledGlyph],
+        y: f32,
+        shadow: bool,
+        world: bool,
+        outline: Option<(u32, [f32; 2])>,
+    ) {
+        if glyphs.is_empty() {
+            return;
+        }
+        let white = atlas.font.white();
+        let any_shadow = outline.is_none()
             && (shadow
                 || glyphs
                     .iter()
-                    .any(|glyph| glyph.3.is_some_and(|color| color != 0)));
-        let passes: &[bool] = if has_shadow { &[true, false] } else { &[false] };
-        // ARGB.scaleRGB(color, 0.25): the default shadow colour.
-        let shade = |c: u32| {
-            let b = c.to_le_bytes();
-            rgba(
-                (f32::from(b[0]) * 0.25) as u8,
-                (f32::from(b[1]) * 0.25) as u8,
-                (f32::from(b[2]) * 0.25) as u8,
-                b[3],
-            )
-        };
+                    .any(|g| g.custom_shadow.is_some_and(|color| color != 0)));
+        let passes: &[bool] = if any_shadow { &[true, false] } else { &[false] };
+        let text_flag = u32::from(!world);
+        self.vertices
+            .reserve(glyphs.len() * if any_shadow { 12 } else { 6 });
         for &is_shadow in passes {
-            for (
-                gx,
-                g,
-                c,
-                custom_shadow,
-                bold,
-                italic,
-                underline,
-                strike,
-                first,
-                advance,
-                object,
-            ) in &glyphs
-            {
-                let shadow_color = if let Some(argb) = custom_shadow {
-                    let text_alpha = (c >> 24) as u8 as u16;
-                    let shadow_alpha = (argb >> 24) as u8 as u16;
-                    let alpha = (shadow_alpha * text_alpha / 255) as u8;
-                    rgba((argb >> 16) as u8, (argb >> 8) as u8, *argb as u8, alpha)
+            for item in glyphs {
+                let g = item.glyph;
+                let (has_shadow, shadow_color) = if outline.is_some() {
+                    (false, 0)
+                } else if let Some(argb) = item.custom_shadow {
+                    if argb == 0 {
+                        (false, 0)
+                    } else {
+                        let text_alpha = ((item.color >> 24) & 0xFF) as u16;
+                        let shadow_alpha = ((argb >> 24) & 0xFF) as u16;
+                        let a = (shadow_alpha * text_alpha / 255) as u8;
+                        let sc = rgba((argb >> 16) as u8, (argb >> 8) as u8, argb as u8, a);
+                        (!(world && sc == 0), sc)
+                    }
+                } else if shadow {
+                    let sc = shade_color(item.color);
+                    (!(world && sc == 0), sc)
                 } else {
-                    shade(*c)
+                    (false, 0)
                 };
-                let has_shadow = outline.is_none()
-                    && (custom_shadow.is_some_and(|argb| argb != 0)
-                        || custom_shadow.is_none() && shadow)
-                    && !(world && shadow_color == 0);
                 if is_shadow && !has_shadow {
                     continue;
                 }
-                let (dx, col) = if is_shadow {
-                    (g.offset, shadow_color)
+                let (px, py, col) = if let Some((ocol, [dx, dy])) = outline {
+                    (item.gx + dx * g.offset, y + dy * g.offset, ocol)
+                } else if is_shadow {
+                    (item.gx + g.offset, y + g.offset, shadow_color)
                 } else {
-                    (0.0, *c)
+                    (item.gx, y, item.color)
                 };
-                let (px, py, col) = if let Some((color, [dx, dy])) = outline {
-                    (*gx + dx * g.offset, y + dy * g.offset, color)
-                } else {
-                    (*gx + dx, y + dx, col)
-                };
-                if let Some(object) = object {
+                if let Some(object) = &item.object {
                     // `PlainTextRenderable.render`: sprite glyphs use the same
                     // shadow colour and offset as text, with the front at SHADOW_DEPTH.
                     let start = self.vertices.len();
@@ -2188,9 +2633,18 @@ impl HudBatch {
                     }
                     continue;
                 }
-                let shear = |v: f32| if *italic { 1.0 - 0.25 * v } else { 0.0 };
-                let thick = if *bold { 0.1 } else { 0.0 };
-                let draw = |batch: &mut Self, ox: f32| match g.rect {
+                let (s_top, s_bot) = if item.italic {
+                    (1.0 - 0.25 * g.top, 1.0 - 0.25 * g.bottom)
+                } else {
+                    (0.0, 0.0)
+                };
+                let thick = if item.bold { 0.1 } else { 0.0 };
+                let z_base = if world && has_shadow && !is_shadow {
+                    0.03
+                } else {
+                    0.0
+                };
+                let draw_glyph = |batch: &mut Self, ox: f32, z: f32| match g.rect {
                     Some(r) => {
                         let (x0, x1, y0, y1) = (
                             px + ox + g.left,
@@ -2198,65 +2652,81 @@ impl HudBatch {
                             py + g.top,
                             py + g.bottom,
                         );
-                        batch.quad(
+                        batch.quad_ex(
                             [
-                                [x0 + shear(g.top) - thick, y0 - thick],
-                                [x1 + shear(g.top) + thick, y0 - thick],
-                                [x1 + shear(g.bottom) + thick, y1 + thick],
-                                [x0 + shear(g.bottom) - thick, y1 + thick],
+                                [x0 + s_top - thick, y0 - thick],
+                                [x1 + s_top + thick, y0 - thick],
+                                [x1 + s_bot + thick, y1 + thick],
+                                [x0 + s_bot - thick, y1 + thick],
                             ],
                             [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]],
                             col,
+                            z,
+                            text_flag,
                         );
                     }
                     None if g.right > 0.0 => {
-                        // SpecialGlyphs.MISSING: a 5x8 outline.
-                        let (bx, by) = (px + ox, py);
-                        for (fx, fy, fw, fh) in [
-                            (0.0, 0.0, 5.0, 1.0),
-                            (0.0, 7.0, 5.0, 1.0),
-                            (0.0, 1.0, 1.0, 6.0),
-                            (4.0, 1.0, 1.0, 6.0),
-                        ] {
-                            batch.rect_uv(bx + fx, by + fy, fw, fh, white, col);
+                        let bx = px + ox;
+                        for (fx, fy, fw, fh) in MISSING_GLYPH_BARS {
+                            batch.quad_rect_ex(
+                                bx + fx,
+                                py + fy,
+                                bx + fx + fw,
+                                py + fy + fh,
+                                white,
+                                col,
+                                z,
+                                text_flag,
+                            );
                         }
                     }
                     None => {}
                 };
-                let base = if has_shadow && !is_shadow { 0.03 } else { 0.0 };
-                let lift = |batch: &mut Self, start: usize, z: f32| {
-                    if world {
-                        for v in &mut batch.vertices[start..] {
-                            v.depth = z;
-                        }
+                draw_glyph(self, 0.0, z_base);
+                if item.bold {
+                    let z_bold = if world { z_base + 0.001 } else { 0.0 };
+                    draw_glyph(self, g.offset, z_bold);
+                }
+                if item.strike || item.underline {
+                    let x0 = if item.first { px - 1.0 } else { px };
+                    let x1 = px + item.advance;
+                    let z_line = if world { z_base + 0.01 } else { 0.0 };
+                    if item.strike {
+                        self.quad_rect_ex(x0, py + 3.5, x1, py + 4.5, white, col, z_line, text_flag);
                     }
-                };
-                let glyph = self.vertices.len();
-                let start = self.vertices.len();
-                draw(self, 0.0);
-                lift(self, start, base);
-                if *bold {
-                    let start = self.vertices.len();
-                    draw(self, g.offset);
-                    lift(self, start, base + 0.001);
-                }
-                let x0 = if *first { px - 1.0 } else { px };
-                let start = self.vertices.len();
-                if *strike {
-                    self.rect_uv(x0, py + 3.5, px + *advance - x0, 1.0, white, col);
-                }
-                if *underline {
-                    self.rect_uv(x0, py + 8.0, px + *advance - x0, 1.0, white, col);
-                }
-                lift(self, start, base + 0.01);
-                if !world {
-                    for v in &mut self.vertices[glyph..] {
-                        v.text = 1;
+                    if item.underline {
+                        self.quad_rect_ex(x0, py + 8.0, x1, py + 9.0, white, col, z_line, text_flag);
                     }
                 }
             }
         }
-        cursor - x
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn styled_text(
+        &mut self,
+        atlas: &HudAtlas,
+        text: &crate::text::Text,
+        x: f32,
+        y: f32,
+        color: u32,
+        shadow: bool,
+        world: bool,
+        outline: Option<(u32, [f32; 2])>,
+    ) -> f32 {
+        let mut glyphs = STYLED_GLYPHS.with_borrow_mut(std::mem::take);
+        glyphs.clear();
+        let advance = self.collect_styled_glyphs(atlas, text, x, color, world, &mut glyphs);
+        self.emit_styled_glyphs(atlas, &glyphs, y, shadow, world, outline);
+        glyphs.clear();
+        if glyphs.capacity() > 1024 {
+            glyphs.shrink_to(1024);
+        }
+        STYLED_GLYPHS.with_borrow_mut(|slot| {
+            if glyphs.capacity() >= slot.capacity() {
+                *slot = glyphs;
+            }
+        });
+        advance
     }
 
     fn draw_inline_object(
@@ -2271,28 +2741,35 @@ impl HudBatch {
         match object {
             InlineObject::Player { profile, hat, .. } => {
                 let id = crate::skins::parse_profile(profile).id;
-                let name = inline_profile_name(profile);
-                let by_id = atlas.object_skins.get(&format!("id:{id:032x}"));
-                let by_name = name.and_then(|name| {
-                    atlas
-                        .object_skins
-                        .get(&format!("name:{}", name.to_ascii_lowercase()))
-                });
-                let resolved = if profile.get("id").is_some() {
-                    by_id.or(by_name)
+                let resolved = if atlas.object_skins.is_empty() {
+                    None
                 } else {
-                    by_name.or(by_id)
+                    let lookup_id = || atlas.object_skins.get(&format!("id:{id:032x}"));
+                    let lookup_name = || {
+                        inline_profile_name(profile).and_then(|name| {
+                            atlas
+                                .object_skins
+                                .get(&format!("name:{}", name.to_ascii_lowercase()))
+                        })
+                    };
+                    if profile.get("id").is_some() {
+                        lookup_id().or_else(lookup_name)
+                    } else {
+                        lookup_name().or_else(lookup_id)
+                    }
                 };
                 let default = crate::tab_list::default_skin(id);
                 let skin = resolved
                     .filter(|path| atlas.sprites.contains_key(*path))
                     .map_or(default, String::as_str);
-                let Some(rect) = atlas.sprites.get(skin).copied() else {
+                let Some(&rect) = atlas.sprites.get(skin) else {
                     return;
                 };
+                let du = (rect.u1 - rect.u0) * (1.0 / 64.0);
+                let dv = (rect.v1 - rect.v0) * (1.0 / 64.0);
+                let v0 = rect.v0 + dv * 8.0;
+                let v1 = rect.v0 + dv * 16.0;
                 for u in [8.0, 40.0].into_iter().take(if *hat { 2 } else { 1 }) {
-                    let du = (rect.u1 - rect.u0) / 64.0;
-                    let dv = (rect.v1 - rect.v0) / 64.0;
                     self.rect_uv(
                         x,
                         y,
@@ -2300,9 +2777,9 @@ impl HudBatch {
                         8.0,
                         Rect {
                             u0: rect.u0 + du * u,
-                            v0: rect.v0 + dv * 8.0,
+                            v0,
                             u1: rect.u0 + du * (u + 8.0),
-                            v1: rect.v0 + dv * 16.0,
+                            v1,
                             w: 8,
                             h: 8,
                         },
@@ -2312,7 +2789,7 @@ impl HudBatch {
             }
             InlineObject::Atlas { sprite, .. } => {
                 let key = sprite.strip_prefix("minecraft:").unwrap_or(sprite);
-                if let Some(rect) = atlas.sprites.get(key).copied() {
+                if let Some(&rect) = atlas.sprites.get(key) {
                     self.rect_uv(x, y, 8.0, 8.0, rect, tint);
                 }
             }
@@ -2332,22 +2809,57 @@ impl HudBatch {
         color: u32,
         background: u32,
     ) -> usize {
-        let x = -atlas.font.width_text(text) / 2.0;
-        let start = self.vertices.len();
-        let advance = self.text_styled(atlas, text, x, y, color, false);
+        let x = -atlas.font.width_text(text) * 0.5;
         if background >> 24 == 0 {
+            self.text_styled(atlas, text, x, y, color, false);
             return 0;
         }
         // PreparedTextBuilder.markBackground: one pixel round the advances,
-        // from a pixel above the line to 9 below its top.
-        let glyphs = self.vertices.split_off(start);
-        self.fill(atlas, x - 1.0, y - 1.0, advance + 1.0, 10.0, background);
-        let behind = self.vertices.len() - start;
-        self.vertices.extend(glyphs);
-        behind
+        // from a pixel above the line to 9 below its top. Reserve the 6
+        // background vertices in place so glyph vertices never need copying.
+        let start = self.vertices.len();
+        self.vertices
+            .extend_from_slice(&[bytemuck::Zeroable::zeroed(); 6]);
+        let advance = self.text_styled(atlas, text, x, y, color, false);
+        let r = atlas.white;
+        let uv = [(r.u0 + r.u1) * 0.5, (r.v0 + r.v1) * 0.5];
+        let (x0, y0, x1, y1) = (x - 1.0, y - 1.0, x + advance, y + 9.0);
+        let v0 = HudVertex {
+            pos: [x0, y0],
+            uv,
+            color: background,
+            depth: 0.0,
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v1 = HudVertex {
+            pos: [x1, y0],
+            uv,
+            color: background,
+            depth: 0.0,
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v2 = HudVertex {
+            pos: [x1, y1],
+            uv,
+            color: background,
+            depth: 0.0,
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        let v3 = HudVertex {
+            pos: [x0, y1],
+            uv,
+            color: background,
+            depth: 0.0,
+            glint_uv: [0.0, 0.0],
+            text: 0,
+        };
+        self.vertices[start..start + 6].copy_from_slice(&[v0, v1, v2, v0, v2, v3]);
+        6
     }
 }
-
 fn inline_profile_name(profile: &serde_json::Value) -> Option<&str> {
     profile
         .as_str()
@@ -2396,6 +2908,8 @@ pub struct HudRenderer {
     /// The pack's CIT enchantment glints, when it has any.
     cit_glint: Option<cit_glint::CitGlintPass>,
     uniform: wgpu::Buffer,
+    last_uniform: HudUniform,
+    blend_scratch: Vec<u8>,
     buffer: wgpu::Buffer,
     capacity: u64,
     format: wgpu::TextureFormat,
@@ -2429,9 +2943,10 @@ impl HudRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let initial_uniform = HudUniform::new([1.0; 4], EndPortalFill::default(), 0);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("HUD size"),
-            contents: bytemuck::bytes_of(&HudUniform::new([1.0; 4], EndPortalFill::default(), 0)),
+            contents: bytemuck::bytes_of(&initial_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2443,7 +2958,9 @@ impl HudRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<HudUniform>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -2647,6 +3164,8 @@ impl HudRenderer {
             group,
             cit_glint: None,
             uniform,
+            last_uniform: initial_uniform,
+            blend_scratch: Vec::new(),
             buffer,
             capacity,
             format,
@@ -2683,9 +3202,14 @@ impl HudRenderer {
         encoder: &mut wgpu::CommandEncoder,
         tick: u64,
     ) {
+        if self.sprite_animations.is_empty() {
+            return;
+        }
         let Some(texture) = &self.atlas_texture else {
             return;
         };
+        let (tex_w, tex_h) = (texture.width(), texture.height());
+        let (tex_wf, tex_hf) = (tex_w as f32, tex_h as f32);
         for (rect, animation, previous) in &mut self.sprite_animations {
             // `SpriteContents.AnimationState`: the frame from the mcmeta's
             // list, blended into the next one by the sub-frame's thousandths
@@ -2695,38 +3219,33 @@ impl HudRenderer {
             if state == *previous {
                 continue;
             }
-            let (w, h) = rect.texels((texture.width(), texture.height()));
-            let pixels = if blend.millis == 0 {
-                animation.resized_pixels(blend.frame, w, h)
+            let (w, h) = rect.texels((tex_w, tex_h));
+            let copy_info = wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: (rect.u0 * tex_wf).round() as u32,
+                    y: (rect.v0 * tex_hf).round() as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            };
+            if blend.millis == 0 {
+                let pixels = animation.resized_pixels(blend.frame, w, h);
+                uploads.texture(encoder, copy_info, w, h, &pixels);
             } else {
                 let current = animation.resized_pixels(blend.frame, w, h);
                 let next = animation.resized_pixels(blend.next, w, h);
                 let millis = blend.millis;
-                current
-                    .iter()
-                    .zip(next)
-                    .map(|(&a, b)| {
-                        ((u32::from(a) * (1000 - millis) + u32::from(b) * millis + 500) / 1000)
-                            as u8
-                    })
-                    .collect()
-            };
-            uploads.texture(
-                encoder,
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: (rect.u0 * texture.width() as f32).round() as u32,
-                        y: (rect.v0 * texture.height() as f32).round() as u32,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                w,
-                h,
-                &pixels,
-            );
+                let inv_millis = 1000 - millis;
+                self.blend_scratch.clear();
+                self.blend_scratch.reserve(current.len());
+                for (&a, &b) in current.iter().zip(next.iter()) {
+                    self.blend_scratch
+                        .push(((u32::from(a) * inv_millis + u32::from(b) * millis + 500) / 1000) as u8);
+                }
+                uploads.texture(encoder, copy_info, w, h, &self.blend_scratch);
+            }
             *previous = state;
         }
     }
@@ -2737,11 +3256,13 @@ impl HudRenderer {
         encoder: &mut wgpu::CommandEncoder,
         patches: &[crate::font::Patch],
     ) {
+        if patches.is_empty() {
+            return;
+        }
         if let Some(texture) = &self.atlas_texture {
+            let (tex_w, tex_h) = (texture.width(), texture.height());
             for p in patches {
-                if p.x.saturating_add(p.width) <= texture.width()
-                    && p.y.saturating_add(p.height) <= texture.height()
-                {
+                if p.x.saturating_add(p.width) <= tex_w && p.y.saturating_add(p.height) <= tex_h {
                     uploads.texture(
                         encoder,
                         wgpu::TexelCopyTextureInfo {
@@ -2792,21 +3313,20 @@ impl HudRenderer {
             0,
             bytemuck::cast_slice(&batch.vertices),
         );
-        uploads.buffer(
-            encoder,
-            &self.uniform,
-            0,
-            bytemuck::bytes_of(&HudUniform::new(
-                [
-                    size[0] as f32,
-                    size[1] as f32,
-                    batch.scale * self.zoom,
-                    batch.glint_alpha,
-                ],
-                batch.end_portal,
-                batch.glint_colour,
-            )),
+        let next_uniform = HudUniform::new(
+            [
+                size[0] as f32,
+                size[1] as f32,
+                batch.scale * self.zoom,
+                batch.glint_alpha,
+            ],
+            batch.end_portal,
+            batch.glint_colour,
         );
+        if bytemuck::bytes_of(&next_uniform) != bytemuck::bytes_of(&self.last_uniform) {
+            uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&next_uniform));
+            self.last_uniform = next_uniform;
+        }
         if let Some(pack_text) = &self.pack_text {
             pack_text.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
         }
@@ -2857,11 +3377,20 @@ impl HudRenderer {
         let runs = batch.runs_in(vertices);
         let mut at = 0;
         while at < runs.len() {
-            let clip = match runs[at].1 {
-                Blend::Depth(clip) => Some(clip),
+            let scissor = match runs[at].1 {
+                Blend::Depth(clip) => {
+                    let [x, y, w, h] = clip.map(|v| (v as f32 * self.zoom) as u32);
+                    let (x, y) = (x.min(size[0]), y.min(size[1]));
+                    let (w, h) = (w.min(size[0] - x), h.min(size[1] - y));
+                    if w == 0 || h == 0 {
+                        at += 1;
+                        continue;
+                    }
+                    Some([x, y, w, h])
+                }
                 _ => None,
             };
-            let end = if clip.is_some() {
+            let end = if scissor.is_some() {
                 at + 1
             } else {
                 runs[at..]
@@ -2873,7 +3402,7 @@ impl HudRenderer {
                 label: Some("HUD"),
                 timestamp_writes: timing.as_deref_mut().and_then(|t| t.writes("HUD")),
                 color_attachments: &attachments,
-                depth_stencil_attachment: clip.map(|_| wgpu::RenderPassDepthStencilAttachment {
+                depth_stencil_attachment: scissor.map(|_| wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
@@ -2885,14 +3414,7 @@ impl HudRenderer {
             });
             pass.set_bind_group(0, &self.group, &[]);
             pass.set_vertex_buffer(0, self.buffer.slice(..));
-            if let Some(clip) = clip {
-                let [x, y, w, h] = clip.map(|v| (v as f32 * self.zoom) as u32);
-                let (x, y) = (x.min(size[0]), y.min(size[1]));
-                let (w, h) = (w.min(size[0] - x), h.min(size[1] - y));
-                if w == 0 || h == 0 {
-                    at = end;
-                    continue;
-                }
+            if let Some([x, y, w, h]) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
             }
             for (range, blend) in &runs[at..end] {
@@ -2932,7 +3454,6 @@ impl HudRenderer {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

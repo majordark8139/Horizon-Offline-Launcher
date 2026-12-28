@@ -113,6 +113,7 @@ impl Default for Frame {
 static FRAME: Mutex<Frame> = Mutex::new(Frame::DEFAULT);
 
 /// `m`'s value, even if a thread panicked holding it.
+#[inline]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -130,6 +131,7 @@ pub fn set_frame(mut frame: Frame) {
     *current = frame;
 }
 
+#[inline]
 fn frame() -> Frame {
     *lock(&FRAME)
 }
@@ -182,7 +184,7 @@ pub struct Animation {
 /// Each entity's variables, by entity id.
 #[derive(Default)]
 struct Saved {
-    entities: HashMap<u32, Vars>,
+    entities: crate::fast_hash::FxHashMap<u32, Vars>,
     /// The frame of the last eviction, so that a full table is scanned once a frame at most.
     evicted: Option<u32>,
 }
@@ -363,7 +365,7 @@ pub(super) fn compile_animation(
     };
     let mut steps = Vec::new();
     let mut count = 0;
-    let mut unknown = std::collections::HashSet::new();
+    let mut unknown = crate::fast_hash::FxHashSet::default();
     'entries: for (this, part, pairs) in entries {
         for (target, src) in pairs.iter() {
             count += 1;
@@ -421,6 +423,7 @@ thread_local!(static SLOTS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new())
 const SAVED: usize = 4096;
 const STALE: u32 = 600;
 
+#[inline]
 fn flag(b: bool) -> f32 {
     f32::from(b)
 }
@@ -438,7 +441,7 @@ impl Animation {
         self.run_with(
             m.id,
             frame.frame_counter,
-            |slots| params(m, s, frame, rule_index, slots),
+            |slots| params(m, s, frame, rule_index, IN_GUI.get(), slots),
             poses,
         );
     }
@@ -457,13 +460,17 @@ impl Animation {
                 slots[base + 9] = flag(!poses.is_hidden_named(&b.name));
                 slots[base + 10] = flag(!poses.skips_named(&b.name));
             }
-            let mut saved = lock(&self.saved);
             // Each run of a frame starts from the variables the frame began with; only the
             // first one in the world keeps its result, so that drawing again (or in a
             // preview) changes nothing. A preview of an entity the world no longer draws
             // keeps its result too.
+            let mut saved = if !self.vars.is_empty() || !self.globals.is_empty() {
+                Some(lock(&self.saved))
+            } else {
+                None
+            };
             let mut vars = None;
-            if !self.vars.is_empty() || !self.globals.is_empty() {
+            if let Some(saved) = saved.as_deref_mut() {
                 if saved.entities.len() >= SAVED && !saved.entities.contains_key(&id) {
                     saved.make_room(counter);
                 }
@@ -562,8 +569,17 @@ impl Saved {
     }
 }
 
-fn params(m: &Mob, s: &State, frame: &Frame, rule_index: f32, slots: &mut [f32]) {
+fn params(
+    m: &Mob,
+    s: &State,
+    frame: &Frame,
+    rule_index: f32,
+    preview: bool,
+    slots: &mut [f32],
+) {
     let max_health = super::finalize::max_health(m);
+    let species = m.species();
+    let main_left = m.main_arm_left();
     let (dx, dy, dz) = (
         m.position.x - frame.player[0],
         m.position.y - frame.player[1],
@@ -576,8 +592,8 @@ fn params(m: &Mob, s: &State, frame: &Frame, rule_index: f32, slots: &mut [f32])
         if len < 1.0e-4 {
             (0.0, 0.0)
         } else {
-            let yaw = m.head_yaw.to_radians();
-            let (fx, fz) = (-yaw.sin(), yaw.cos());
+            let (sin, cos) = m.head_yaw.to_radians().sin_cos();
+            let (fx, fz) = (-sin, cos);
             ((vx * fx + vz * fz) / len, (vx * -fz + vz * fx) / len)
         }
     };
@@ -588,13 +604,13 @@ fn params(m: &Mob, s: &State, frame: &Frame, rule_index: f32, slots: &mut [f32])
         "minecraft:player" | "minecraft:mannequin" => {
             m.extra.avatar_pose == crate::pose::Pose::Swimming
         }
-        _ => m.extra.pose == 3 || (m.species() == super::Species::Drowned && m.extra.flag),
+        _ => m.extra.pose == 3 || (species == super::Species::Drowned && m.extra.flag),
     };
     // The arm the current swing moves: the main arm unless the swing named its hand.
     let swinging = m.ai.swinging || m.extra.swing_right_arm.is_some();
-    let swing_right = m.extra.swing_right_arm.unwrap_or(!m.main_arm_left());
+    let swing_right = m.extra.swing_right_arm.unwrap_or(!main_left);
     // `HumanoidArm`'s items: the main hand is on the main arm.
-    let (right_hand, left_hand) = if m.main_arm_left() {
+    let (right_hand, left_hand) = if main_left {
         (&m.extra.off_hand, &m.extra.main_hand)
     } else {
         (&m.extra.main_hand, &m.extra.off_hand)
@@ -667,13 +683,13 @@ fn params(m: &Mob, s: &State, frame: &Frame, rule_index: f32, slots: &mut [f32])
             Climbing => flag(m.climbing),
             Jumping => flag(!m.on_ground && m.velocity.y > 0.0),
             Paused => flag(frame.paused),
-            InGui => flag(IN_GUI.get()),
+            InGui => flag(preview),
             FirstPerson => flag(frame.first_person),
             ThirdPerson => flag(!frame.first_person && !frame.third_person_reversed),
             ThirdPersonReversed => flag(frame.third_person_reversed),
-            RightHanded => flag(!m.main_arm_left()),
+            RightHanded => flag(!main_left),
             // The tamed animals' DATA_FLAGS_ID, and the species that keep their own.
-            Sitting => flag(match m.species() {
+            Sitting => flag(match species {
                 super::Species::Fox => super::fox::flag(m, super::fox::SITTING),
                 super::Species::Panda => super::panda::is_sitting(m),
                 super::Species::Camel | super::Species::CamelHusk => super::camel::sitting(m),

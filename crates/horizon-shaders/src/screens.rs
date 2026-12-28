@@ -2,6 +2,7 @@
 //! what each screen shows, `sliders` the options shown as sliders, `profile.NAME` sets of values
 //! picked together.
 
+use horizon_core::fast_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{PackOption, Properties};
@@ -62,7 +63,7 @@ impl Screens {
             }
             w => Item::Option(w.to_owned()),
         };
-        let placed: BTreeSet<&str> = lists.values().flat_map(|l| l.split_whitespace()).collect();
+        let placed: FxHashSet<&str> = lists.values().flat_map(|l| l.split_whitespace()).collect();
         // `*`: every option no screen names.
         let rest: Vec<Item> = options
             .values()
@@ -112,6 +113,7 @@ impl Screens {
     }
 
     /// The items of screen `name` (`""`: the main screen) and its columns.
+    #[inline]
     pub fn screen(&self, name: &str) -> Option<(&[Item], u32)> {
         self.screens.get(name).map(|(i, c)| (i.as_slice(), *c))
     }
@@ -133,7 +135,7 @@ fn profile_values(
     options: &BTreeMap<String, PackOption>,
 ) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = FxHashSet::default();
     let mut pending = vec![name];
     while let Some(profile) = pending.pop() {
         if !seen.insert(profile) {

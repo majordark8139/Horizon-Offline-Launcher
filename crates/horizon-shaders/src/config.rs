@@ -47,7 +47,15 @@ impl Format {
 
     /// A format name of 6.7, in any case.
     pub fn parse(name: &str) -> Option<Format> {
-        let name = name.trim().to_ascii_uppercase();
+        let trimmed = name.trim();
+        if trimmed.len() > 32 || !trimmed.is_ascii() {
+            return None;
+        }
+        let mut buf = [0u8; 32];
+        for (dst, &b) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = b.to_ascii_uppercase();
+        }
+        let name = std::str::from_utf8(&buf[..trimmed.len()]).ok()?;
         let packed = |channels, bits, kind| {
             Some(Format {
                 channels,
@@ -55,7 +63,7 @@ impl Format {
                 kind,
             })
         };
-        match name.as_str() {
+        match name {
             "RGBA" => return Some(Self::RGBA8),
             "R3_G3_B2" => return packed(3, 3, Kind::Unorm),
             "RGB5_A1" => return packed(4, 5, Kind::Unorm),
@@ -210,6 +218,7 @@ impl Default for Config {
 
 /// The shadowcolor buffer a sampler or image name reads: `shadowcolor` and `shadowcolor0` to
 /// `shadowcolor7`.
+#[inline]
 pub fn shadow_color(name: &str) -> Option<usize> {
     match name.strip_prefix("shadowcolor")?.as_bytes() {
         [] => Some(0),
@@ -219,19 +228,18 @@ pub fn shadow_color(name: &str) -> Option<usize> {
 }
 
 /// The colortex index of a buffer name or alias (6.1.1).
+#[inline]
 pub fn buffer_index(name: &str) -> Option<usize> {
-    let alias = [
-        "gcolor",
-        "gdepth",
-        "gnormal",
-        "composite",
-        "gaux1",
-        "gaux2",
-        "gaux3",
-        "gaux4",
-    ];
-    if let Some(i) = alias.iter().position(|a| *a == name) {
-        return Some(i);
+    match name {
+        "gcolor" => return Some(0),
+        "gdepth" => return Some(1),
+        "gnormal" => return Some(2),
+        "composite" => return Some(3),
+        "gaux1" => return Some(4),
+        "gaux2" => return Some(5),
+        "gaux3" => return Some(6),
+        "gaux4" => return Some(7),
+        _ => {}
     }
     let n: usize = name.strip_prefix("colortex")?.parse().ok()?;
     (n < BUFFERS).then_some(n)
@@ -309,11 +317,20 @@ impl Config {
             return;
         }
         let format = ty == "int" && name.strip_suffix("Format").and_then(buffer_index).is_some();
-        if !shadow && VERTEX_IGNORED.contains(&name) {
+        if !shadow
+            && matches!(
+                name,
+                "shadowDistance"
+                    | "sunPathRotation"
+                    | "shadowIntervalSize"
+                    | "shadowNearPlane"
+                    | "shadowFarPlane"
+            )
+        {
             return;
         }
         // Any other shadow setting (`shadow_constant` knows the names) where `shadow` or `others`.
-        if Config::default().shadow_constant(ty, name, value) {
+        if is_shadow_constant(ty, name) {
             if shadow || others {
                 self.shadow_constant(ty, name, value);
             }
@@ -368,16 +385,42 @@ impl Config {
     }
 }
 
-/// Shadow settings a vertex stage's `const` doesn't set: Iris 1.11.7 ignored each declared only in
-/// `final.vsh`, `gbuffers_textured.vsh` or `shadow.vsh` of probe packs of ours (#10490), with
-/// and without a shadow pass. The other shadow settings were not probed there.
-const VERTEX_IGNORED: [&str; 5] = [
-    "shadowDistance",
-    "sunPathRotation",
-    "shadowIntervalSize",
-    "shadowNearPlane",
-    "shadowFarPlane",
-];
+#[inline]
+fn is_shadow_constant(ty: &str, name: &str) -> bool {
+    if matches!(
+        name,
+        "shadowMapResolution"
+            | "shadowDistance"
+            | "shadowDistanceRenderMul"
+            | "voxelDistance"
+            | "shadowIntervalSize"
+            | "sunPathRotation"
+            | "shadowNearPlane"
+            | "shadowFarPlane"
+            | "shadowMapFov"
+            | "shadowHardwareFiltering"
+            | "shadowHardwareFiltering0"
+            | "shadowHardwareFiltering1"
+            | "shadowtexNearest"
+            | "shadowtex0Nearest"
+            | "shadow0MinMagNearest"
+            | "shadowtex1Nearest"
+            | "shadow1MinMagNearest"
+    ) {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("shadowcolor") else {
+        return false;
+    };
+    let setting = match rest.as_bytes().first() {
+        Some(b'0'..=b'7') => &rest[1..],
+        _ => rest,
+    };
+    matches!(
+        (setting, ty),
+        ("Format", "int") | ("Clear", "bool") | ("ClearColor", "vec4")
+    )
+}
 
 impl Config {
     /// A shadow setting of 6.3 or 7.1; true when `name` is one (read or not).
@@ -465,8 +508,21 @@ pub fn draw_buffers(pp: &Preprocessed) -> Option<Vec<u32>> {
     for (_, comment) in &pp.comments {
         let text = comment.trim();
         if let Some(digits) = text.strip_prefix("DRAWBUFFERS:") {
-            let list: Option<Vec<u32>> = digits.trim().chars().map(|c| c.to_digit(10)).collect();
-            found = list.or(found);
+            let digits = digits.trim().as_bytes();
+            let mut list = Vec::with_capacity(digits.len().min(8));
+            let mut ok = true;
+            for &b in digits {
+                if !b.is_ascii_digit() {
+                    ok = false;
+                    break;
+                }
+                if list.len() < 8 {
+                    list.push(u32::from(b - b'0'));
+                }
+            }
+            if ok {
+                found = Some(list);
+            }
         } else if let Some(list) = text.strip_prefix("RENDERTARGETS:") {
             let list: Option<Vec<u32>> = list
                 .split(',')
@@ -511,10 +567,12 @@ fn constants(text: &str) -> Vec<(usize, &str, &str, &str)> {
     out
 }
 
+#[inline]
 fn code_line(code: &str, at: usize) -> usize {
-    code[..at].matches('\n').count()
+    code[..at].as_bytes().iter().filter(|&&b| b == b'\n').count()
 }
 
+#[inline]
 fn boolean(value: &str) -> Option<bool> {
     match value {
         "true" => Some(true),
@@ -523,6 +581,7 @@ fn boolean(value: &str) -> Option<bool> {
     }
 }
 
+#[inline]
 fn number(text: &str) -> Option<f32> {
     let text = text.trim();
     text.strip_suffix(['f', 'F']).unwrap_or(text).parse().ok()
@@ -535,12 +594,15 @@ fn vec4(value: &str) -> Option<[f32; 4]> {
         .trim()
         .strip_prefix('(')?
         .strip_suffix(')')?;
-    let parts: Option<Vec<f32>> = inner.split(',').map(number).collect();
-    match parts?.as_slice() {
-        [x] => Some([*x; 4]),
-        [r, g, b, a] => Some([*r, *g, *b, *a]),
-        _ => None,
-    }
+    let mut it = inner.split(',');
+    let a = number(it.next()?)?;
+    let Some(b_raw) = it.next() else {
+        return Some([a; 4]);
+    };
+    let b = number(b_raw)?;
+    let c = number(it.next()?)?;
+    let d = number(it.next()?)?;
+    it.next().is_none().then_some([a, b, c, d])
 }
 
 #[cfg(test)]

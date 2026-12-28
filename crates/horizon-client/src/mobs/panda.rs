@@ -81,15 +81,19 @@ pub struct State {
     sneezed: Option<([f64; 3], [f64; 3])>,
 }
 
+#[inline]
 fn st(m: &mut Mob) -> &mut State {
     m.extra.panda.get_or_insert_with(Default::default)
 }
+#[inline]
 pub fn get(m: &Mob) -> Option<&State> {
     m.extra.panda.as_deref()
 }
+#[inline]
 fn flag(m: &Mob, f: u8) -> bool {
     get(m).is_some_and(|s| s.flags & f != 0)
 }
+#[inline]
 fn set_flag(m: &mut Mob, f: u8, on: bool) {
     let s = st(m);
     if on {
@@ -102,22 +106,28 @@ fn set_flag(m: &mut Mob, f: u8, on: bool) {
 // ---- genes ----------------------------------------------------------------
 
 /// `Panda.getVariant`: the gene a panda shows.
+#[inline]
 pub fn variant(m: &Mob) -> u8 {
     finalize::panda_variant(m.extra.variant, m.extra.variant2)
 }
+#[inline]
 pub fn is_lazy(m: &Mob) -> bool {
     variant(m) == LAZY
 }
+#[inline]
 pub fn is_worried(m: &Mob) -> bool {
     variant(m) == WORRIED
 }
+#[inline]
 pub fn is_playful(m: &Mob) -> bool {
     variant(m) == PLAYFUL
 }
+#[inline]
 pub fn is_weak(m: &Mob) -> bool {
     variant(m) == WEAK
 }
 /// `Panda.isAggressive`: the gene, not the mob flag.
+#[inline]
 pub fn is_aggressive(m: &Mob) -> bool {
     variant(m) == AGGRESSIVE
 }
@@ -176,24 +186,30 @@ pub fn gene_from_name(name: &str) -> u8 {
 
 // ---- state ----------------------------------------------------------------
 
+#[inline]
 pub fn is_sitting(m: &Mob) -> bool {
     flag(m, FLAG_SIT)
 }
+#[inline]
 fn is_rolling(m: &Mob) -> bool {
     flag(m, FLAG_ROLL)
 }
 /// `Panda.isOnBack`.
+#[inline]
 pub fn is_on_back(m: &Mob) -> bool {
     flag(m, FLAG_ON_BACK)
 }
+#[inline]
 fn is_eating(m: &Mob) -> bool {
     get(m).is_some_and(|s| s.eat > 0)
 }
 /// `Panda.isScared`: a worried panda in a thunderstorm.
+#[inline]
 fn is_scared(m: &Mob, thundering: bool) -> bool {
     is_worried(m) && thundering
 }
 /// `Panda.canPerformAction`.
+#[inline]
 pub fn can_perform_action(m: &Mob, thundering: bool) -> bool {
     !is_on_back(m) && !is_scared(m, thundering) && !is_eating(m) && !is_rolling(m) && !is_sitting(m)
 }
@@ -245,6 +261,7 @@ pub fn start_eating(m: &mut Mob) {
     eat(m, true);
 }
 /// `isScared` as of its last tick, for a click or a sneeze.
+#[inline]
 pub fn scared(m: &Mob) -> bool {
     get(m).is_some_and(|s| s.scared)
 }
@@ -264,6 +281,7 @@ pub fn set_food(m: &mut Mob, near: bool, at: Option<[f64; 3]>) {
     s.food_at = at;
 }
 /// The size of the stack in its mouth, for what it drops.
+#[inline]
 pub fn held_count(m: &Mob) -> u32 {
     get(m).map_or(1, |s| s.held_count.max(1))
 }
@@ -314,10 +332,12 @@ fn play(m: &Mob, sound: &'static str, volume: f32, pitch: f32, events: &mut Vec<
         events.push(MobEvent::Sound(sound, at, volume, pitch));
     }
 }
+#[inline]
 fn lerp(a: f32, o: f32, n: f32) -> f32 {
     o + a * (n - o)
 }
 /// `updateSitAmount`, `updateOnBackAnimation` and `updateRollAmount`.
+#[inline]
 fn step_amount(amount: &mut [f32; 2], on: bool) {
     amount[0] = amount[1];
     amount[1] = if on {
@@ -363,6 +383,7 @@ fn handle_roll(m: &mut Mob, server: bool) {
         }
     }
 }
+#[inline]
 fn rnd(m: &mut Mob, bound: i32) -> i32 {
     m.random.next_int_bound(bound).unwrap_or(0)
 }
@@ -457,7 +478,8 @@ fn after_sneeze(m: &mut Mob, events: &mut Vec<MobEvent>) {
 /// `Panda.tick` after `super.tick()`.
 pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let thundering = w.thundering;
-    if is_worried(m) {
+    let worried = is_worried(m);
+    if worried {
         if thundering && !m.fluids.in_water {
             sit(m, true);
             eat(m, false);
@@ -501,7 +523,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if is_sitting(m) {
         m.head_pitch = 0.0;
     }
-    st(m).scared = is_scared(m, thundering);
+    st(m).scared = worried && thundering;
     update_amounts(m);
     handle_eating(m, w, events);
     // updateOnBackAnimation and updateRollAmount ran with the others.
@@ -525,13 +547,29 @@ pub fn client_tick(m: &mut Mob, thundering: bool) {
 
 /// `PandaRenderer.getTextureLocation`.
 pub fn texture(m: &Mob) -> String {
+    const ADULT: [&str; 7] = [
+        "entity/panda/panda",
+        "entity/panda/panda_lazy",
+        "entity/panda/panda_worried",
+        "entity/panda/panda_playful",
+        "entity/panda/panda_brown",
+        "entity/panda/panda_weak",
+        "entity/panda/panda_aggressive",
+    ];
+    const BABY: [&str; 7] = [
+        "entity/panda/panda_baby",
+        "entity/panda/lazy_panda_baby",
+        "entity/panda/worried_panda_baby",
+        "entity/panda/playful_panda_baby",
+        "entity/panda/brown_panda_baby",
+        "entity/panda/weak_panda_baby",
+        "entity/panda/aggressive_panda_baby",
+    ];
     let v = usize::from(variant(m)).min(GENES.len() - 1);
-    let gene = GENES[v];
-    match (m.is_baby(), gene) {
-        (false, "normal") => "entity/panda/panda".into(),
-        (false, g) => format!("entity/panda/panda_{g}"),
-        (true, "normal") => "entity/panda/panda_baby".into(),
-        (true, g) => format!("entity/panda/{g}_panda_baby"),
+    if m.is_baby() {
+        BABY[v].into()
+    } else {
+        ADULT[v].into()
     }
 }
 /// What `PandaRenderState` gives `PandaModel.setupAnim`.
@@ -672,9 +710,11 @@ impl<G: Goal + Clone + 'static> Goal for When<G> {
         self.goal.tick(m, cx)
     }
 }
+#[inline]
 fn acts(m: &Mob, w: &MobWorld) -> bool {
     can_perform_action(m, w.thundering)
 }
+#[inline]
 fn avoids(m: &Mob, w: &MobWorld) -> bool {
     is_worried(m) && acts(m, w)
 }
@@ -709,6 +749,7 @@ impl Goal for PandaPanic {
     }
 }
 /// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`), or burning.
+#[inline]
 fn environmental(m: &Mob) -> bool {
     m.fire_ticks > 0 && !m.kind.flags.fire_immune
         || m.last_damage.is_some_and(|(d, t)| {
@@ -998,7 +1039,8 @@ impl Goal for PandaRoll {
         MOVE | LOOK | JUMP
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if !((m.is_baby() || is_playful(m)) && m.on_ground) || !acts(m, cx.w) {
+        let playful = is_playful(m);
+        if !((m.is_baby() || playful) && m.on_ground) || !acts(m, cx.w) {
             return false;
         }
         let angle = m.yaw * DEG_TO_RAD;
@@ -1012,7 +1054,7 @@ impl Goal for PandaRoll {
         if cx.w.facts.is_air(cx.w.world.block(x, below, z)) {
             return true;
         }
-        if is_playful(m) && rnd(m, reduced(60)) == 1 {
+        if playful && rnd(m, reduced(60)) == 1 {
             true
         } else {
             rnd(m, reduced(500)) == 1

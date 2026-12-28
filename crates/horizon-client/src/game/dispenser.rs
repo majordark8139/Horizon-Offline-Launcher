@@ -34,6 +34,7 @@ const CLICK: i32 = 1000;
 const FAIL: i32 = 1001;
 const LAUNCH: i32 = 1002;
 
+#[inline]
 fn step(d: Direction) -> [i32; 3] {
     match d {
         Direction::Down => [0, -1, 0],
@@ -44,11 +45,13 @@ fn step(d: Direction) -> [i32; 3] {
         Direction::East => [1, 0, 0],
     }
 }
+#[inline]
 fn offset(p: Pos, d: Direction) -> Pos {
     let s = step(d);
     (p.0 + s[0], p.1 + s[1], p.2 + s[2])
 }
 /// `Direction.get3DDataValue`.
+#[inline]
 fn data_value(d: Direction) -> i32 {
     match d {
         Direction::Down => 0,
@@ -60,6 +63,7 @@ fn data_value(d: Direction) -> i32 {
     }
 }
 /// `Direction.toYRot` (vertical directions give 270 through `data2d = -1`).
+#[inline]
 fn y_rot(d: Direction) -> f32 {
     match d {
         Direction::South => 0.0,
@@ -72,18 +76,21 @@ fn y_rot(d: Direction) -> f32 {
 /// `DirectionalPlaceContext.getRotation`: `get2DDataValue() * 90`, so a
 /// vertical direction (`data2d = -1`) gives -90 where `toYRot` gives 270: the
 /// same horizontal facing, but the raw value a mod's placement hook reads.
+#[inline]
 fn place_rotation(d: Direction) -> f32 {
     match d {
         Direction::Up | Direction::Down => -90.0,
         _ => y_rot(d),
     }
 }
+#[inline]
 fn block_box(p: Pos) -> Aabb {
     Aabb::new(
         Vec3::new(f64::from(p.0), f64::from(p.1), f64::from(p.2)),
         Vec3::new(f64::from(p.0 + 1), f64::from(p.1 + 1), f64::from(p.2 + 1)),
     )
 }
+#[inline]
 fn overlaps(a: Aabb, b: Aabb) -> bool {
     let (a0, a1, b0, b1) = (
         a.min_position(),
@@ -94,6 +101,7 @@ fn overlaps(a: Aabb, b: Aabb) -> bool {
     a0.x < b1.x && b0.x < a1.x && a0.y < b1.y && b0.y < a1.y && a0.z < b1.z && b0.z < a1.z
 }
 /// `ItemStack.shrink(1)`; the slot is empty at zero.
+#[inline]
 fn shrink(mut stack: ItemStack) -> Option<ItemStack> {
     stack.count -= 1;
     (stack.count > 0).then_some(stack)
@@ -191,6 +199,7 @@ impl Slot {
         })
     }
     /// The player's armour array index (head, chest, legs, feet).
+    #[inline]
     fn armor_index(self) -> Option<usize> {
         match self {
             Self::Head => Some(0),
@@ -201,6 +210,7 @@ impl Slot {
         }
     }
     /// `ArmorStand` equipment index (mainhand, offhand, feet, legs, chest, head).
+    #[inline]
     fn stand_index(self) -> Option<usize> {
         match self {
             Self::MainHand => Some(0),
@@ -214,6 +224,7 @@ impl Slot {
     }
 }
 
+#[inline]
 fn equine(s: Species) -> bool {
     matches!(
         s,
@@ -338,6 +349,7 @@ impl Game<'_> {
         }
         self.pack.assets.registry.resolve(&s).ok()
     }
+    #[inline]
     fn block_at(&self, p: Pos) -> BlockStateId {
         self.world.block(p.0, p.1, p.2)
     }
@@ -357,6 +369,7 @@ impl Game<'_> {
             FluidKind::Water | FluidKind::FlowingWater
         )
     }
+    #[inline]
     fn center(p: Pos) -> [f64; 3] {
         [
             f64::from(p.0) + 0.5,
@@ -364,6 +377,7 @@ impl Game<'_> {
             f64::from(p.2) + 0.5,
         ]
     }
+    #[inline]
     fn pos_of(p: Pos) -> BlockPos {
         BlockPos::new(p.0, p.1, p.2)
     }
@@ -642,8 +656,8 @@ impl Game<'_> {
             }
             return Ok(left);
         }
-        let item = stack.item.to_string();
-        let (left, event) = match item.as_str() {
+        let item = stack.item.clone();
+        let (left, event) = match &*item {
             "minecraft:arrow"
             | "minecraft:tipped_arrow"
             | "minecraft:spectral_arrow"

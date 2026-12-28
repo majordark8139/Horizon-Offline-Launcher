@@ -15,30 +15,40 @@ impl PerlinNoise {
             table: GradientTable::new(random, 256.0),
         }
     }
+    #[inline]
     pub fn table(&self) -> &GradientTable {
         &self.table
     }
+    #[inline]
     pub fn range(&self) -> [f32; 2] {
         [-2.0, 2.0]
     }
+    #[inline]
     pub fn get2(&self, x: f64, z: f64) -> f32 {
         self.get3(wrap(x), 0.0, wrap(z))
     }
+    #[inline]
     pub fn get3(&self, x: f64, y: f64, z: f64) -> f32 {
         let (cell, relative) = self.coordinates([x, y, z]);
-        let point = relative.map(|v| v as f32);
+        let point = [relative[0] as f32, relative[1] as f32, relative[2] as f32];
         self.sample(cell, point, point[1])
     }
 
+    #[inline]
     fn coordinates(&self, point: [f64; 3]) -> ([i32; 3], [f64; 3]) {
-        let shifted: [f64; 3] = std::array::from_fn(|i| wrap(point[i]) + self.table.offsets[i]);
-        let cell = shifted.map(floor_i32);
+        let sx = wrap(point[0]) + self.table.offsets[0];
+        let sy = wrap(point[1]) + self.table.offsets[1];
+        let sz = wrap(point[2]) + self.table.offsets[2];
+        let cx = floor_i32(sx);
+        let cy = floor_i32(sy);
+        let cz = floor_i32(sz);
         (
-            cell,
-            std::array::from_fn(|i| shifted[i] - f64::from(cell[i])),
+            [cx, cy, cz],
+            [sx - f64::from(cx), sy - f64::from(cy), sz - f64::from(cz)],
         )
     }
 
+    #[inline]
     fn gradients(&self, cell: [i32; 3]) -> [[f32; 3]; 8] {
         self.gradients_at(
             self.table.permute(cell[0]),
@@ -71,30 +81,40 @@ impl PerlinNoise {
         let upper = self.table.permute(p.wrapping_add(cell_y).wrapping_add(1));
         let lower_x = self.table.permute(q.wrapping_add(cell_y));
         let upper_x = self.table.permute(q.wrapping_add(cell_y).wrapping_add(1));
-        let rows = [
-            lower, lower_x, upper, upper_x, lower, lower_x, upper, upper_x,
-        ];
-        std::array::from_fn(|i| {
-            (self
-                .table
-                .permute(rows[i].wrapping_add(cell_z).wrapping_add((i / 4) as i32))
-                & 15) as usize
-        })
+        let l0 = lower.wrapping_add(cell_z);
+        let lx0 = lower_x.wrapping_add(cell_z);
+        let u0 = upper.wrapping_add(cell_z);
+        let ux0 = upper_x.wrapping_add(cell_z);
+        [
+            (self.table.permute(l0) & 15) as usize,
+            (self.table.permute(lx0) & 15) as usize,
+            (self.table.permute(u0) & 15) as usize,
+            (self.table.permute(ux0) & 15) as usize,
+            (self.table.permute(l0.wrapping_add(1)) & 15) as usize,
+            (self.table.permute(lx0.wrapping_add(1)) & 15) as usize,
+            (self.table.permute(u0.wrapping_add(1)) & 15) as usize,
+            (self.table.permute(ux0.wrapping_add(1)) & 15) as usize,
+        ]
     }
 
+    #[inline]
     fn corner_values(gradients: [[f32; 3]; 8], point: [f32; 3]) -> [f32; 8] {
-        std::array::from_fn(|i| {
-            dot(
-                gradients[i],
-                [
-                    point[0] - (i & 1) as f32,
-                    point[1] - ((i >> 1) & 1) as f32,
-                    point[2] - ((i >> 2) & 1) as f32,
-                ],
-            )
-        })
+        let (x0, x1) = (point[0] - 0.0, point[0] - 1.0);
+        let (y0, y1) = (point[1] - 0.0, point[1] - 1.0);
+        let (z0, z1) = (point[2] - 0.0, point[2] - 1.0);
+        [
+            dot(gradients[0], [x0, y0, z0]),
+            dot(gradients[1], [x1, y0, z0]),
+            dot(gradients[2], [x0, y1, z0]),
+            dot(gradients[3], [x1, y1, z0]),
+            dot(gradients[4], [x0, y0, z1]),
+            dot(gradients[5], [x1, y0, z1]),
+            dot(gradients[6], [x0, y1, z1]),
+            dot(gradients[7], [x1, y1, z1]),
+        ]
     }
 
+    #[inline]
     fn sample(&self, cell: [i32; 3], point: [f32; 3], interpolation_y: f32) -> f32 {
         let values = Self::corner_values(self.gradients(cell), point);
         lerp3(
@@ -114,8 +134,11 @@ impl PerlinNoise {
         let gradients = self.gradients(cell);
         let values = Self::corner_values(gradients, point);
         let fade = point.map(smoothstep);
-        let gradient =
-            std::array::from_fn::<_, 3, _>(|axis| lerp3(fade, gradients.map(|g| g[axis])));
+        let gradient = [
+            lerp3(fade, gradients.map(|g| g[0])),
+            lerp3(fade, gradients.map(|g| g[1])),
+            lerp3(fade, gradients.map(|g| g[2])),
+        ];
         let changes = [
             lerp2(
                 fade[1],
@@ -148,9 +171,9 @@ impl PerlinNoise {
                 ],
             ),
         ];
-        for axis in 0..3 {
-            derivative[axis] += gradient[axis] + smoothstep_derivative(point[axis]) * changes[axis];
-        }
+        derivative[0] += gradient[0] + smoothstep_derivative(point[0]) * changes[0];
+        derivative[1] += gradient[1] + smoothstep_derivative(point[1]) * changes[1];
+        derivative[2] += gradient[2] + smoothstep_derivative(point[2]) * changes[2];
         lerp3(fade, values)
     }
 
@@ -240,8 +263,22 @@ impl PerlinNoise {
         // A column's corner terms depend on its Y cell only through the corners'
         // gradients. When the cell changes often, tabulate per column each of the
         // sixteen gradients' terms once instead of computing them per cell.
-        let changes = cells.windows(2).filter(|pair| pair[0] != pair[1]).count();
-        let tabulate = BATCH && changes >= TABULATE_CHANGES;
+        let tabulate = if BATCH {
+            let mut changes = 0usize;
+            let mut enough = false;
+            for y in 1..cells.len() {
+                if cells[y - 1] != cells[y] {
+                    changes += 1;
+                    if changes >= TABULATE_CHANGES {
+                        enough = true;
+                        break;
+                    }
+                }
+            }
+            enough
+        } else {
+            false
+        };
         let mut index = 0;
         for z in 0..size_z {
             let shifted_z =
@@ -278,11 +315,15 @@ impl PerlinNoise {
                     // Four Ys in four cells, as when the cells change often: side by side too,
                     // each lane with the corners of its own cell.
                     if let Some(terms) = terms.as_ref().filter(|_| y + 4 <= size_y) {
-                        let block = &cells[y..y + 4];
-                        if block.windows(2).all(|pair| pair[0] != pair[1]) {
-                            let indices: [[usize; 8]; 4] = std::array::from_fn(|lane| {
-                                self.gradient_indices_at(p, q, block[lane], cell_z)
-                            });
+                        let (c0, c1, c2, c3) =
+                            (cells[y], cells[y + 1], cells[y + 2], cells[y + 3]);
+                        if c0 != c1 && c1 != c2 && c2 != c3 {
+                            let indices = [
+                                self.gradient_indices_at(p, q, c0, cell_z),
+                                self.gradient_indices_at(p, q, c1, cell_z),
+                                self.gradient_indices_at(p, q, c2, cell_z),
+                                self.gradient_indices_at(p, q, c3, cell_z),
+                            ];
                             add_four(
                                 &mut column[y..y + 4],
                                 &offsets[y..y + 4],
@@ -313,7 +354,12 @@ impl PerlinNoise {
                     }
                     // Four Ys in one cell share the corners: side by side, LLVM computes them
                     // as vectors. Cell boundaries and the column's tail go one at a time.
-                    if BATCH && y + 4 <= size_y && cells[y + 1..y + 4].iter().all(|&c| c == cell) {
+                    if BATCH
+                        && y + 4 <= size_y
+                        && cells[y + 1] == cell
+                        && cells[y + 2] == cell
+                        && cells[y + 3] == cell
+                    {
                         add_four(
                             &mut column[y..y + 4],
                             &offsets[y..y + 4],
@@ -326,9 +372,18 @@ impl PerlinNoise {
                         continue;
                     }
                     let dy = offsets[y];
-                    let values = std::array::from_fn(|i| {
-                        xz_dots[i] + y_gradients[i] * (dy - ((i >> 1) & 1) as f32)
-                    });
+                    let dy0 = dy - 0.0;
+                    let dy1 = dy - 1.0;
+                    let values = [
+                        xz_dots[0] + y_gradients[0] * dy0,
+                        xz_dots[1] + y_gradients[1] * dy0,
+                        xz_dots[2] + y_gradients[2] * dy1,
+                        xz_dots[3] + y_gradients[3] * dy1,
+                        xz_dots[4] + y_gradients[4] * dy0,
+                        xz_dots[5] + y_gradients[5] * dy0,
+                        xz_dots[6] + y_gradients[6] * dy1,
+                        xz_dots[7] + y_gradients[7] * dy1,
+                    ];
                     column[y] += amplitude * lerp3([fade_x, fades[y], fade_z], values);
                     y += 1;
                 }
@@ -350,16 +405,25 @@ const TABULATE_CHANGES: usize = 4;
 struct CornerTerms([[[f32; 2]; 16]; 4]);
 
 impl CornerTerms {
+    #[inline]
     fn new(dx: f32, dz: f32) -> Self {
-        Self(std::array::from_fn(|corner| {
-            std::array::from_fn(|gradient| {
+        #[inline]
+        fn table(dxc: f32, dzc: f32) -> [[f32; 2]; 16] {
+            let mut out = [[0.0_f32; 2]; 16];
+            for gradient in 0..16 {
                 let [gx, gy, gz] = PERLIN_GRADIENTS[gradient];
-                [
-                    gx * (dx - (corner & 1) as f32) + gz * (dz - (corner >> 1) as f32),
-                    gy,
-                ]
-            })
-        }))
+                out[gradient] = [gx * dxc + gz * dzc, gy];
+            }
+            out
+        }
+        let (dx0, dx1) = (dx - 0.0, dx - 1.0);
+        let (dz0, dz1) = (dz - 0.0, dz - 1.0);
+        Self([
+            table(dx0, dz0),
+            table(dx1, dz0),
+            table(dx0, dz1),
+            table(dx1, dz1),
+        ])
     }
 
     /// The XZ dot product and Y gradient of `corner` (bit 0 X, bit 1 Y, bit 2 Z).
@@ -382,6 +446,7 @@ impl SmearedPerlinNoise {
             fudge_y_scale,
         }
     }
+    #[inline]
     pub fn table(&self) -> &GradientTable {
         self.base.table()
     }
@@ -393,9 +458,11 @@ impl SmearedPerlinNoise {
             Ok([-bound, bound])
         }
     }
+    #[inline]
     pub fn get2(&self, x: f64, z: f64) -> f32 {
         self.get3(wrap(x), 0.0, wrap(z))
     }
+    #[inline]
     pub fn get3(&self, x: f64, y: f64, z: f64) -> f32 {
         let (cell, relative) = self.base.coordinates([x, y, z]);
         let fudge = compute_fudge_y(y, relative[1], self.fudge_y_scale);
@@ -452,6 +519,7 @@ impl SmearedPerlinNoise {
     }
 }
 
+#[inline]
 fn compute_fudge_y(input_y: f64, relative_y: f64, scale: f64) -> f64 {
     let limited_y = if input_y >= 0.0 && input_y < relative_y {
         input_y
@@ -473,17 +541,55 @@ fn add_four(
     [fade_x, fade_z]: [f32; 2],
     amplitude: f32,
 ) {
-    let dy: [f32; 4] = std::array::from_fn(|lane| offsets[lane]);
-    let fy: [f32; 4] = std::array::from_fn(|lane| fades[lane]);
-    let values: [[f32; 4]; 8] = std::array::from_fn(|i| {
-        std::array::from_fn(|lane| {
-            let [dot, gradient] = corner(i, lane);
-            dot + gradient * (dy[lane] - ((i >> 1) & 1) as f32)
-        })
-    });
-    for lane in 0..4 {
-        out[lane] += amplitude * lerp3([fade_x, fy[lane], fade_z], values.map(|v| v[lane]));
+    let dy = [offsets[0], offsets[1], offsets[2], offsets[3]];
+    let fy = [fades[0], fades[1], fades[2], fades[3]];
+    let dy0 = [dy[0] - 0.0, dy[1] - 0.0, dy[2] - 0.0, dy[3] - 0.0];
+    let dy1 = [dy[0] - 1.0, dy[1] - 1.0, dy[2] - 1.0, dy[3] - 1.0];
+    let mut values = [[0.0_f32; 4]; 8];
+    macro_rules! fill {
+        ($i:expr, $dy:expr) => {{
+            let [d0, g0] = corner($i, 0);
+            let [d1, g1] = corner($i, 1);
+            let [d2, g2] = corner($i, 2);
+            let [d3, g3] = corner($i, 3);
+            values[$i] = [
+                d0 + g0 * $dy[0],
+                d1 + g1 * $dy[1],
+                d2 + g2 * $dy[2],
+                d3 + g3 * $dy[3],
+            ];
+        }};
     }
+    fill!(0, dy0);
+    fill!(1, dy0);
+    fill!(2, dy1);
+    fill!(3, dy1);
+    fill!(4, dy0);
+    fill!(5, dy0);
+    fill!(6, dy1);
+    fill!(7, dy1);
+    macro_rules! lane_add {
+        ($lane:expr) => {
+            out[$lane] += amplitude
+                * lerp3(
+                    [fade_x, fy[$lane], fade_z],
+                    [
+                        values[0][$lane],
+                        values[1][$lane],
+                        values[2][$lane],
+                        values[3][$lane],
+                        values[4][$lane],
+                        values[5][$lane],
+                        values[6][$lane],
+                        values[7][$lane],
+                    ],
+                );
+        };
+    }
+    lane_add!(0);
+    lane_add!(1);
+    lane_add!(2);
+    lane_add!(3);
 }
 
 #[cfg(test)]

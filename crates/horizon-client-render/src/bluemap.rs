@@ -243,6 +243,7 @@ impl Lowres {
         (MAX_TILE_BYTES / (pixels * std::mem::size_of::<Pixel>())).max(16)
     }
     /// Blocks a pixel of `level` (1 = finest) spans, about.
+    #[inline]
     pub fn scale(&self, level: u8) -> i32 {
         self.factor.saturating_pow(u32::from(level) - 1)
     }
@@ -255,6 +256,7 @@ impl Lowres {
     }
     /// The far-terrain cell widths drawn from `level`'s pixels, `(min, max)`:
     /// up to a chunk from level 1 (`BlueMap::chunk`), wider from `level_for`.
+    #[inline]
     pub fn widths(&self, level: u8) -> (i32, i32) {
         let next = if level >= self.levels {
             i32::MAX
@@ -283,6 +285,7 @@ impl Lowres {
         (tile, pixel as usize)
     }
     /// The blocks of one axis a tile of `level` covers, `[min, max)`.
+    #[inline]
     pub fn span(&self, axis: usize, level: u8, tile: i32) -> (i32, i32) {
         let blocks = self.tile[axis].saturating_mul(self.scale(level));
         (
@@ -294,18 +297,33 @@ impl Lowres {
 
 /// `pathFromCoords`: `(12, -3)` → `x1/2/z-3`.
 pub fn tile_path(x: i32, z: i32) -> String {
-    let digits = |n: i32| {
-        let mut out = String::new();
+    fn push_digits(out: &mut String, n: i32) {
         if n < 0 {
             out.push('-');
         }
-        for c in n.unsigned_abs().to_string().chars() {
-            out.push(c);
+        let mut val = n.unsigned_abs();
+        let mut buf = [0u8; 10];
+        let mut len = 0usize;
+        if val == 0 {
+            buf[0] = b'0';
+            len = 1;
+        } else {
+            while val > 0 {
+                buf[len] = b'0' + (val % 10) as u8;
+                val /= 10;
+                len += 1;
+            }
+        }
+        for &b in buf[..len].iter().rev() {
+            out.push(b as char);
             out.push('/');
         }
-        out
-    };
-    let mut path = format!("x{}z{}", digits(x), digits(z));
+    }
+    let mut path = String::with_capacity(28);
+    path.push('x');
+    push_digits(&mut path, x);
+    path.push('z');
+    push_digits(&mut path, z);
     path.pop();
     path
 }
@@ -325,6 +343,7 @@ pub struct Tile {
     pixels: Vec<Pixel>,
 }
 impl Tile {
+    #[inline]
     pub fn pixel(&self, x: usize, z: usize) -> Pixel {
         self.pixels[z * self.width + x]
     }
@@ -463,8 +482,13 @@ const GRASS_GREY: f32 = 0.6;
 const LEAVES_GREY: f32 = 0.5;
 const WATER_GREY: f32 = 0.7;
 
+#[inline]
 fn rgb(color: u32) -> [f32; 3] {
-    [16, 8, 0].map(|s| ((color >> s) & 255) as f32)
+    [
+        ((color >> 16) & 255) as f32,
+        ((color >> 8) & 255) as f32,
+        (color & 255) as f32,
+    ]
 }
 impl Palette {
     pub fn new(
@@ -487,7 +511,10 @@ impl Palette {
                 });
             }
         }
-        let tinted = |tint: u32, grey: f32| rgb(tint).map(|c| c * grey);
+        let tinted = |tint: u32, grey: f32| {
+            let [r, g, b] = rgb(tint);
+            [r * grey, g * grey, b * grey]
+        };
         let mut seen = FxHashSet::default();
         for b in biomes {
             for (state, color, under, water) in [
@@ -554,8 +581,10 @@ impl Palette {
             let want = rgb(key);
             let distance = |c: &Candidate| {
                 // Weighted towards green, as the eye is (a "redmean"-ish norm).
-                let d = [0, 1, 2].map(|i| c.rgb[i] - want[i]);
-                2.0 * d[0] * d[0] + 4.0 * d[1] * d[1] + 3.0 * d[2] * d[2]
+                let d0 = c.rgb[0] - want[0];
+                let d1 = c.rgb[1] - want[1];
+                let d2 = c.rgb[2] - want[2];
+                2.0 * d0 * d0 + 4.0 * d1 * d1 + 3.0 * d2 * d2
             };
             (0..self.candidates.len())
                 .min_by(|&a, &b| {
@@ -641,6 +670,7 @@ struct MapInfo {
     lowres: Lowres,
 }
 impl Slot {
+    #[inline]
     fn found(&self) -> Found<Arc<Tile>> {
         match self {
             Slot::Ready(tile) => Found::Ready(tile.clone()),
@@ -855,10 +885,19 @@ impl BlueMap {
         let pixels: [_; 256] = std::array::from_fn(|i| {
             let at = (i / 16 + 1) * 18 + i % 16 + 1;
             let pixel = ring[at]?;
-            let low = [at - 1, at + 1, at - 18, at + 18]
-                .into_iter()
-                .filter_map(top)
-                .fold(i32::from(pixel.height) + 1, i32::min);
+            let mut low = i32::from(pixel.height) + 1;
+            if let Some(h) = top(at - 1) {
+                low = low.min(h);
+            }
+            if let Some(h) = top(at + 1) {
+                low = low.min(h);
+            }
+            if let Some(h) = top(at - 18) {
+                low = low.min(h);
+            }
+            if let Some(h) = top(at + 18) {
+                low = low.min(h);
+            }
             Some((pixel, low))
         });
         let mut columns = self.inner.palette.columns(pixels);
@@ -978,8 +1017,13 @@ impl State {
         let (z0, z1) = lowres.span(1, key.0, key.2);
         let dx = (x0 - x).max(x - x1).max(0);
         let dz = (z0 - z).max(z - z1).max(0);
-        (dx.max(dz) <= radius).then(|| i64::from(dx).pow(2) + i64::from(dz).pow(2))
+        (dx.max(dz) <= radius).then(|| {
+            let dx = i64::from(dx);
+            let dz = i64::from(dz);
+            dx * dx + dz * dz
+        })
     }
+    #[inline]
     fn online(&self) -> bool {
         self.offline_until.is_none_or(|t| t <= Instant::now())
     }

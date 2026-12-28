@@ -147,11 +147,18 @@ fn mix(x: i32) -> usize {
 /// slot): open addressing with linear probing, a rehash to twice the size
 /// past three quarters full, and iteration from the last slot down.
 pub fn chunk_map_order(positions: impl IntoIterator<Item = Pos>) -> Vec<Pos> {
+    let mut iter = positions.into_iter();
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
+    let Some(second) = iter.next() else {
+        return vec![first];
+    };
     // HashCommon.arraySize(16, .75f), and maxFill of each size.
     let mut slots: Vec<Option<Pos>> = vec![None; 32];
     let max_fill = |n: usize| (n * 3).div_ceil(4).min(n - 1);
     let mut size = 0;
-    for p in positions {
+    for p in [first, second].into_iter().chain(iter) {
         let mask = slots.len() - 1;
         let mut at = mix(java_hash(p)) & mask;
         let mut known = false;
@@ -181,17 +188,23 @@ pub fn chunk_map_order(positions: impl IntoIterator<Item = Pos>) -> Vec<Pos> {
             }
         }
     }
-    slots.into_iter().rev().flatten().collect()
+    let mut out = Vec::with_capacity(size);
+    for p in slots.into_iter().rev().flatten() {
+        out.push(p);
+    }
+    out
 }
 
 impl BlockEntities {
     /// Whether the ticking table has been built.
+    #[inline]
     pub fn has_states(&self) -> bool {
         !self.states.is_empty()
     }
     pub fn set_states(&mut self, states: Vec<Ticking>) {
         self.states = states;
     }
+    #[inline]
     pub fn ticking(&self, state: u32) -> Ticking {
         self.states.get(state as usize).copied().unwrap_or_default()
     }
@@ -199,6 +212,7 @@ impl BlockEntities {
         self.mod_containers = containers;
     }
     /// The container of a mod block's block entity in block state `state`.
+    #[inline]
     pub fn mod_container(&self, state: u32) -> Option<&Arc<ModContainer>> {
         self.mod_containers.get(&state)
     }
@@ -206,6 +220,7 @@ impl BlockEntities {
         self.mod_fluids = fluids;
     }
     /// The fluid tanks of a mod block's block entity in block state `state`.
+    #[inline]
     pub fn mod_fluids(&self, state: u32) -> Option<&Arc<ModFluidTanks>> {
         self.mod_fluids.get(&state)
     }
@@ -213,26 +228,36 @@ impl BlockEntities {
         self.mod_energy = energy;
     }
     /// The energy buffer of a mod block's block entity in block state `state`.
+    #[inline]
     pub fn mod_energy(&self, state: u32) -> Option<&Arc<ModEnergyBuffer>> {
         self.mod_energy.get(&state)
     }
 
+    #[inline]
     fn next(&mut self) -> u32 {
         let n = self.next_slot;
         self.next_slot = n.wrapping_add(1);
         n
     }
     /// A ticker may be made for `pos` now (`updateBlockEntityTicker`).
+    #[inline]
     fn add(&mut self, pos: Pos) {
         let token = self.next();
         self.pending.insert(pos, token);
         self.added.push((pos, token));
     }
     /// `removeBlockEntityTicker`: no slot, made or pending.
+    #[inline]
     fn cancel(&mut self, pos: &Pos) {
-        self.asleep.remove(pos);
-        self.freed |= self.live.remove(pos).is_some();
-        self.pending.remove(pos);
+        if !self.asleep.is_empty() {
+            self.asleep.remove(pos);
+        }
+        if !self.live.is_empty() {
+            self.freed |= self.live.remove(pos).is_some();
+        }
+        if !self.pending.is_empty() {
+            self.pending.remove(pos);
+        }
     }
 
     /// Attachment map for a live block entity.
@@ -251,6 +276,9 @@ impl BlockEntities {
         x: i32,
         z: i32,
     ) -> Vec<(Pos, horizon_world::attachments::Attachments)> {
+        if self.attachments.is_empty() {
+            return Vec::new();
+        }
         self.attachments
             .iter()
             .filter(|(p, _)| p.0 >> 4 == x && p.2 >> 4 == z)
@@ -265,6 +293,7 @@ impl BlockEntities {
     }
     /// Whether any mod block entity is in the map: until one is, a block change
     /// never looks one up (`LevelAccess::has_mod_block_entity`).
+    #[inline]
     pub fn has_mods(&self) -> bool {
         !self.mods.is_empty()
     }
@@ -275,10 +304,11 @@ impl BlockEntities {
             .filter_map(|pos| Some((pos, self.map.get(pos)?)))
     }
     /// Keeps `pos` listed in `boxes` exactly while `entity` shows a box.
+    #[inline]
     fn note_box(&mut self, pos: Pos, entity: Option<&BlockEntity>) {
         if entity.is_some_and(shows_box) {
             self.boxes.insert(pos);
-        } else {
+        } else if !self.boxes.is_empty() {
             self.boxes.remove(&pos);
         }
     }
@@ -295,11 +325,15 @@ impl BlockEntities {
             .flat_map(|(_, set)| set)
     }
     /// `LevelChunk.getBlockEntity`: the block entity at `pos`, if any.
+    #[inline]
     pub fn get(&self, pos: &Pos) -> Option<&BlockEntity> {
         self.map.get(pos)
     }
+    #[inline]
     pub fn get_mut(&mut self, pos: &Pos) -> Option<&mut BlockEntity> {
-        self.asleep.remove(pos);
+        if !self.asleep.is_empty() {
+            self.asleep.remove(pos);
+        }
         self.map.get_mut(pos)
     }
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Pos, &mut BlockEntity)> {
@@ -310,13 +344,15 @@ impl BlockEntities {
         self.asleep.clear();
         self.map.values_mut()
     }
+    #[inline]
     pub fn sleep(&mut self, pos: Pos) {
         if self.map.contains_key(&pos) {
             self.asleep.insert(pos);
         }
     }
+    #[inline]
     pub fn is_asleep(&self, pos: &Pos) -> bool {
-        self.asleep.contains(pos)
+        !self.asleep.is_empty() && self.asleep.contains(pos)
     }
     /// `LevelChunk.setBlockEntity` (+ `addAndRegisterBlockEntity`): a new
     /// block entity may get a slot; one replacing another keeps its slot.
@@ -325,16 +361,29 @@ impl BlockEntities {
     /// attachments stay; any other replacement starts them over.
     pub fn insert(&mut self, pos: Pos, entity: BlockEntity) -> Option<BlockEntity> {
         let new_is_mod = matches!(entity, BlockEntity::Mod(_));
-        let same_type = |old: &BlockEntity| match (old, &entity) {
-            (BlockEntity::Mod(old), BlockEntity::Mod(new)) => old.id == new.id,
-            (old, new) => std::mem::discriminant(old) == std::mem::discriminant(new),
-        };
-        if !self.map.get(&pos).is_some_and(same_type) {
-            self.attachments.remove(&pos);
-        }
         let new_box = shows_box(&entity);
-        self.asleep.remove(&pos);
-        let old = self.map.insert(pos, entity);
+        if !self.asleep.is_empty() {
+            self.asleep.remove(&pos);
+        }
+        let old = match self.map.entry(pos) {
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                let same = match (occupied.get(), &entity) {
+                    (BlockEntity::Mod(old), BlockEntity::Mod(new)) => old.id == new.id,
+                    (old, new) => std::mem::discriminant(old) == std::mem::discriminant(new),
+                };
+                if !same && !self.attachments.is_empty() {
+                    self.attachments.remove(&pos);
+                }
+                Some(occupied.insert(entity))
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                if !self.attachments.is_empty() {
+                    self.attachments.remove(&pos);
+                }
+                vacant.insert(entity);
+                None
+            }
+        };
         if old.is_none() {
             self.add(pos);
         }
@@ -356,36 +405,51 @@ impl BlockEntities {
         pos: Pos,
         make: impl FnOnce() -> BlockEntity,
     ) -> &mut BlockEntity {
-        let absent = !self.map.contains_key(&pos);
-        if absent {
-            self.add(pos);
+        if !self.asleep.is_empty() {
+            self.asleep.remove(&pos);
         }
-        self.asleep.remove(&pos);
-        let entity = self.map.entry(pos).or_insert_with(make);
-        if absent && matches!(entity, BlockEntity::Mod(_)) {
-            self.mods.entry(chunk_of(pos)).or_default().insert(pos);
+        match self.map.entry(pos) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let entity = entry.insert(make());
+                let is_mod = matches!(entity, BlockEntity::Mod(_));
+                let is_box = shows_box(entity);
+                let token = self.next_slot;
+                self.next_slot = token.wrapping_add(1);
+                self.pending.insert(pos, token);
+                self.added.push((pos, token));
+                if is_mod {
+                    self.mods.entry(chunk_of(pos)).or_default().insert(pos);
+                }
+                if is_box {
+                    self.boxes.insert(pos);
+                }
+                entity
+            }
         }
-        if absent && shows_box(entity) {
-            self.boxes.insert(pos);
-        }
-        entity
     }
     /// `LevelChunk.removeBlockEntity`: the block entity and its slot.
     pub fn remove(&mut self, pos: &Pos) -> Option<BlockEntity> {
-        self.attachments.remove(pos);
-        self.asleep.remove(pos);
+        if !self.attachments.is_empty() {
+            self.attachments.remove(pos);
+        }
         self.cancel(pos);
         let removed = self.map.remove(pos);
         if matches!(removed, Some(BlockEntity::Mod(_))) {
             forget_mod(&mut self.mods, *pos);
         }
-        self.boxes.remove(pos);
+        if !self.boxes.is_empty() {
+            self.boxes.remove(pos);
+        }
         removed
     }
     /// The block entity at `pos`, out of the map for a while: its slot stays
     /// for `put` to bring it back (a tick working on it).
+    #[inline]
     pub fn take(&mut self, pos: &Pos) -> Option<BlockEntity> {
-        self.asleep.remove(pos);
+        if !self.asleep.is_empty() {
+            self.asleep.remove(pos);
+        }
         let taken = self.map.remove(pos);
         if taken.is_some() {
             self.out.insert(*pos);
@@ -394,8 +458,12 @@ impl BlockEntities {
     }
     /// Brings back what `take` took, in its slot.
     pub fn put(&mut self, pos: Pos, entity: BlockEntity) {
-        self.out.remove(&pos);
-        self.asleep.remove(&pos);
+        if !self.out.is_empty() {
+            self.out.remove(&pos);
+        }
+        if !self.asleep.is_empty() {
+            self.asleep.remove(&pos);
+        }
         if matches!(entity, BlockEntity::Mod(_)) {
             self.mods.entry(chunk_of(pos)).or_default().insert(pos);
         }
@@ -411,15 +479,24 @@ impl BlockEntities {
     /// the positions `gone` names and changes none it keeps, so those that
     /// sleep stay asleep (a moving player unloads chunks most ticks).
     pub fn unload(&mut self, mut gone: impl FnMut(&Pos) -> bool) {
+        if self.map.is_empty() {
+            return;
+        }
         let asleep = std::mem::take(&mut self.asleep);
         self.retain(|p, _| !gone(p));
         self.asleep = asleep;
-        let map = &self.map;
-        self.asleep.retain(|p| map.contains_key(p));
+        if !self.asleep.is_empty() {
+            let map = &self.map;
+            self.asleep.retain(|p| map.contains_key(p));
+        }
     }
     /// Removes the block entities `keep` refuses, and their slots
     /// (`clearAllBlockEntities` of unloaded chunks).
     pub fn retain(&mut self, mut keep: impl FnMut(&Pos, &mut BlockEntity) -> bool) {
+        if self.map.is_empty() {
+            self.asleep.clear();
+            return;
+        }
         let (live, pending, freed, attachments) = (
             &mut self.live,
             &mut self.pending,
@@ -431,11 +508,21 @@ impl BlockEntities {
         self.map.retain(|p, e| {
             let kept = keep(p, e);
             if !kept {
-                attachments.remove(p);
-                *freed |= live.remove(p).is_some();
-                pending.remove(p);
-                forget_mod(mods, *p);
-                boxes.remove(p);
+                if !attachments.is_empty() {
+                    attachments.remove(p);
+                }
+                if !live.is_empty() {
+                    *freed |= live.remove(p).is_some();
+                }
+                if !pending.is_empty() {
+                    pending.remove(p);
+                }
+                if !mods.is_empty() && matches!(e, BlockEntity::Mod(_)) {
+                    forget_mod(mods, *p);
+                }
+                if !boxes.is_empty() && shows_box(e) {
+                    boxes.remove(p);
+                }
             }
             kept
         });
@@ -460,10 +547,18 @@ impl BlockEntities {
     /// already at its position (`LevelChunk.setBlockEntity`) drops that one;
     /// its slot is decided by the block state at the next tick.
     pub fn load_chunk(&mut self, entities: Vec<(Pos, BlockEntity)>) {
+        if entities.is_empty() {
+            return;
+        }
         let order = chunk_map_order(entities.iter().map(|(p, _)| *p));
+        self.map.reserve(entities.len());
         for (p, e) in entities {
-            self.attachments.remove(&p);
-            self.asleep.remove(&p);
+            if !self.attachments.is_empty() {
+                self.attachments.remove(&p);
+            }
+            if !self.asleep.is_empty() {
+                self.asleep.remove(&p);
+            }
             let new_is_mod = matches!(e, BlockEntity::Mod(_));
             self.note_box(p, Some(&e));
             let old = self.map.insert(p, e);
@@ -483,8 +578,10 @@ impl BlockEntities {
     /// `LevelChunk.setBlockState` on a block entity's position, from state
     /// `old` to `new`: a ticker made, kept or dropped.
     pub fn state_changed(&mut self, pos: Pos, old: u32, new: u32) {
-        self.asleep.remove(&pos);
-        if self.states.is_empty() || !self.map.contains_key(&pos) {
+        if !self.asleep.is_empty() {
+            self.asleep.remove(&pos);
+        }
+        if self.states.is_empty() || self.map.is_empty() || !self.map.contains_key(&pos) {
             return;
         }
         match self.ticking(new) {
@@ -504,24 +601,28 @@ impl BlockEntities {
     /// Returns the slots to tick, in order; check each with `is_live` before
     /// ticking it, as the ticks before it can free it.
     pub fn tickers(&mut self, state: impl Fn(Pos) -> u32) -> Arc<Vec<(Pos, u32)>> {
-        for (pos, token) in std::mem::take(&mut self.added) {
-            if self.pending.get(&pos) != Some(&token) {
-                continue;
+        if !self.added.is_empty() {
+            for (pos, token) in std::mem::take(&mut self.added) {
+                if self.pending.get(&pos) != Some(&token) {
+                    continue;
+                }
+                self.pending.remove(&pos);
+                if self.live.contains_key(&pos)
+                    || !self.map.contains_key(&pos)
+                    || self.ticking(state(pos)) != Ticking::Yes
+                {
+                    continue;
+                }
+                let slot = self.next();
+                self.live.insert(pos, slot);
+                Arc::make_mut(&mut self.tickers).push((pos, slot));
             }
-            self.pending.remove(&pos);
-            if self.live.contains_key(&pos)
-                || !self.map.contains_key(&pos)
-                || self.ticking(state(pos)) != Ticking::Yes
-            {
-                continue;
-            }
-            let slot = self.next();
-            self.live.insert(pos, slot);
-            Arc::make_mut(&mut self.tickers).push((pos, slot));
         }
-        for pos in std::mem::take(&mut self.replaced) {
-            if self.live.contains_key(&pos) && self.ticking(state(pos)) != Ticking::Yes {
-                self.cancel(&pos);
+        if !self.replaced.is_empty() {
+            for pos in std::mem::take(&mut self.replaced) {
+                if self.live.contains_key(&pos) && self.ticking(state(pos)) != Ticking::Yes {
+                    self.cancel(&pos);
+                }
             }
         }
         if !std::mem::take(&mut self.freed) && self.out.is_empty() {
@@ -530,24 +631,30 @@ impl BlockEntities {
         self.out.clear();
         let (live, map) = (&mut self.live, &self.map);
         Arc::make_mut(&mut self.tickers).retain(|(p, slot)| {
-            let mine = live.get(p) == Some(slot);
-            if mine && !map.contains_key(p) {
-                live.remove(p);
+            if live.get(p) != Some(slot) {
+                return false;
             }
-            mine && map.contains_key(p)
+            if !map.contains_key(p) {
+                live.remove(p);
+                return false;
+            }
+            true
         });
         Arc::clone(&self.tickers)
     }
     /// How many block entities tick (`Level.blockEntityTickers`, the slots still live), as of
     /// the last [`Self::tickers`]: what a diagnostics mod counts.
+    #[inline]
     pub fn ticking_len(&self) -> usize {
         self.live.len()
     }
     /// Whether a slot from `tickers` still ticks.
+    #[inline]
     pub fn is_live(&self, (pos, slot): (Pos, u32)) -> bool {
         self.live.get(&pos) == Some(&slot) && self.map.contains_key(&pos)
     }
     /// Frees the slot at `pos` (the block entity stays).
+    #[inline]
     pub fn forget(&mut self, pos: &Pos) {
         self.cancel(pos);
     }

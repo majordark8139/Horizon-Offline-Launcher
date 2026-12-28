@@ -121,23 +121,29 @@ struct Entry {
     b: B,
 }
 
+#[inline]
 fn brain(m: &Mob) -> Option<&Brain> {
     m.extra.brain.as_deref()
 }
+#[inline]
 fn brain_mut(m: &mut Mob) -> &mut Brain {
     m.extra.brain.as_deref_mut().expect("brain")
 }
+#[inline]
 fn mem(m: &mut Mob) -> &mut Memories {
     &mut brain_mut(m).mem
 }
 /// `CANT_REACH_WALK_TARGET_SINCE`, for `compute_path`.
+#[inline]
 fn cant_reach(m: &mut Mob) -> &mut Slot<i64> {
     &mut mem(m).cant_reach_walk_target_since
 }
+#[inline]
 fn mem_ref(m: &Mob) -> &Memories {
     &brain(m).expect("brain").mem
 }
 /// Whether the species thinks with this brain.
+#[inline]
 pub fn has_brain(s: Species) -> bool {
     matches!(s, Species::Breeze | Species::Creaking)
 }
@@ -191,7 +197,9 @@ pub fn tick(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<M
     }
     mem(m).tick();
     tick_sensors(m, w);
-    let mut list = std::mem::take(&mut brain_mut(m).list);
+    let b = brain_mut(m);
+    let activity = b.activity;
+    let mut list = std::mem::take(&mut b.list);
     let mut cx = Bx {
         w,
         lr,
@@ -199,8 +207,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<M
         now: w.game_time,
     };
     for e in list.iter_mut() {
-        let active = e.act == Act::Core || e.act == brain_mut(m).activity;
-        if active && !e.b.running() {
+        if (e.act == Act::Core || e.act == activity) && !e.b.running() {
             e.b.try_start(m, &mut cx);
         }
     }
@@ -228,11 +235,13 @@ fn update_activity(m: &mut Mob) {
         b.activity = Act::Idle;
     }
 }
+#[inline]
 fn fight_requirements(b: &Brain) -> bool {
     b.mem.attack_target.present()
         && (b.default_activity != Act::Fight || !b.mem.walk_target.present())
 }
 /// `Mob.getTarget` is `getTargetFromBrain` for both species.
+#[inline]
 fn sync_target(m: &mut Mob) {
     m.ai.target = mem_ref(m).attack_target.value();
 }
@@ -269,7 +278,8 @@ fn hurt_by_entity(m: &Mob, w: &MobWorld) -> Option<Who> {
 // ---- Sensors ------------------------------------------------------------
 
 fn tick_sensors(m: &mut Mob, w: &MobWorld) {
-    for i in 0..brain_mut(m).sensors.len() {
+    let sensor_len = brain_mut(m).sensors.len();
+    for i in 0..sensor_len {
         let (kind, fire) = {
             let s = &mut brain_mut(m).sensors[i];
             s.1 -= 1;
@@ -392,9 +402,14 @@ fn visible_test(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
 }
 /// `NearestVisibleLivingEntities.findClosest`.
 fn find_closest(m: &mut Mob, w: &MobWorld, filter: impl Fn(&Mob, Who) -> bool) -> Option<Who> {
-    let list = mem_ref(m).visible_mobs.get()?.list.clone();
-    list.into_iter()
-        .find(|&who| filter(m, who) && visible_test(m, w, who))
+    let len = mem_ref(m).visible_mobs.get()?.list.len();
+    for i in 0..len {
+        let who = mem_ref(m).visible_mobs.get()?.list[i];
+        if filter(m, who) && visible_test(m, w, who) {
+            return Some(who);
+        }
+    }
+    None
 }
 /// `NearestVisibleLivingEntities.contains(entity)`.
 fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
@@ -411,30 +426,33 @@ fn sense_players(m: &mut Mob, w: &MobWorld) {
         .player
         .as_ref()
         .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|&p| attackable(m, w, p))
-        .collect();
+    if !near {
+        let mm = mem(m);
+        mm.nearest_players.set_list(Vec::new());
+        mm.nearest_visible_player.set_opt(None);
+        mm.nearest_visible_targetable_players.set_list(Vec::new());
+        mm.nearest_visible_targetable_player.set_opt(None);
+        return;
+    }
+    let vis = targetable(m, w, Who::Player);
+    let atk = vis && attackable(m, w, Who::Player);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
+    mm.nearest_players.set_list(vec![Who::Player]);
+    mm.nearest_visible_player.set_opt(vis.then_some(Who::Player));
     mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
+        .set_list(if atk { vec![Who::Player] } else { Vec::new() });
     mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+        .set_opt(atk.then_some(Who::Player));
 }
 /// `BreezeAttackEntitySensor`: the nearest living entity (not a creative or
 /// spectator player) it may attack.
 fn sense_breeze_attack(m: &mut Mob, w: &MobWorld) {
-    let list = mem_ref(m).mobs.value().unwrap_or_default();
-    let found = list.into_iter().find(|&who| {
+    let len = mem_ref(m).mobs.get().map_or(0, Vec::len);
+    let mut found = None;
+    for i in 0..len {
+        let Some(who) = mem_ref(m).mobs.get().map(|l| l[i]) else {
+            break;
+        };
         let shown = match who {
             Who::Player => w
                 .player
@@ -442,8 +460,11 @@ fn sense_breeze_attack(m: &mut Mob, w: &MobWorld) {
                 .is_some_and(|p| !p.creative && !p.spectator),
             Who::Mob(_) => true,
         };
-        shown && attackable(m, w, who)
-    });
+        if shown && attackable(m, w, who) {
+            found = Some(who);
+            break;
+        }
+    }
     mem(m).nearest_attackable.set_opt(found);
 }
 
@@ -547,6 +568,7 @@ impl RunOne {
 }
 
 impl B {
+    #[inline]
     fn running(&self) -> bool {
         match self {
             B::Swim { t, .. }
@@ -951,12 +973,12 @@ impl B {
                     self.do_stop(m, cx);
                     return;
                 }
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if m.ai.nav.path.is_some()
                     && let Some(last) = *last_target
                     && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
@@ -1064,6 +1086,7 @@ impl B {
     }
 }
 
+#[inline]
 fn manhattan_sq(a: [i32; 3], b: [i32; 3]) -> i64 {
     let d = [
         i64::from(a[0] - b[0]),
@@ -1072,6 +1095,7 @@ fn manhattan_sq(a: [i32; 3], b: [i32; 3]) -> i64 {
     ];
     d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
 }
+#[inline]
 fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1079,10 +1103,12 @@ fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
         _ => false,
     }
 }
+#[inline]
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
+#[inline]
 fn swim_condition(m: &Mob) -> bool {
     m.fluids.water > m.fluid_jump_threshold() || m.fluids.in_lava
 }
@@ -1130,6 +1156,7 @@ pub fn look_at_eyes(m: &mut Mob, at: [f64; 3]) {
     m.previous_body_yaw = m.body_yaw;
 }
 /// `Mth.wrapDegrees(float)`.
+#[inline]
 fn wrap_degrees(angle: f32) -> f32 {
     let mut w = angle % 360.0;
     if w >= 180.0 {
@@ -1169,10 +1196,11 @@ fn point_behind(m: &mut Mob, q: &Quarry) -> Vec3 {
     q.position.add_vector(d)
 }
 /// `BreezeUtil.hasLineOfSight`.
+#[inline]
 fn line_of_sight(m: &Mob, w: &MobWorld, target: Vec3) -> bool {
     let from = m.position;
     let range = 50.0_f64.max(m.attrs.follow_range);
-    target.distance(from) <= range && w.clear_between(from, target, false)
+    target.distance_squared(from) <= range * range && w.clear_between(from, target, false)
 }
 /// `Slide.start`.
 fn slide_start(m: &mut Mob, cx: &mut Bx) {
@@ -1200,8 +1228,8 @@ fn slide_start(m: &mut Mob, cx: &mut Bx) {
             m.default_random_pos_away(cx.w, 5, 5, [q.position.x, q.position.y, q.position.z])
     {
         let away = Vec3::new(away[0], away[1], away[2]);
-        if line_of_sight(m, cx.w, away)
-            && q.position.distance_squared(away) > q.position.distance_squared(m.position)
+        if q.position.distance_squared(away) > q.position.distance_squared(m.position)
+            && line_of_sight(m, cx.w, away)
         {
             position = Some(away);
         }

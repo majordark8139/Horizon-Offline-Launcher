@@ -16,19 +16,26 @@
 
 use super::scan::{is_ident, significant};
 use crate::macros::lex;
+use horizon_core::fast_hash::FxHashSet;
+use std::borrow::Cow;
 
-const ATOMICS: [&str; 8] = [
-    "atomicAdd",
-    "atomicMin",
-    "atomicMax",
-    "atomicAnd",
-    "atomicOr",
-    "atomicXor",
-    "atomicExchange",
-    "atomicCompSwap",
-];
+#[inline]
+fn is_atomic(name: &str) -> bool {
+    matches!(
+        name,
+        "atomicAdd"
+            | "atomicMin"
+            | "atomicMax"
+            | "atomicAnd"
+            | "atomicOr"
+            | "atomicXor"
+            | "atomicExchange"
+            | "atomicCompSwap"
+    )
+}
 
 /// The name the copy of image `name` is bound under.
+#[inline]
 pub(super) fn before_name(name: &str) -> String {
     format!("hz_before_{name}")
 }
@@ -36,6 +43,12 @@ pub(super) fn before_name(name: &str) -> String {
 /// The images of `code` (name, declared `coherent` or `volatile`) whose loads may read the copy
 /// taken before the dispatch.
 pub(super) fn snapshots(code: &str, images: &[(String, bool)]) -> Vec<String> {
+    if images.iter().all(|(_, coherent)| *coherent)
+        || !code.contains("imageLoad")
+        || !code.contains("imageStore")
+    {
+        return Vec::new();
+    }
     let tokens = lex(code);
     let next = |i: usize| (i + 1..tokens.len()).find(|&j| significant(tokens[j]));
     // Positions of the calls taking each image as first argument.
@@ -49,34 +62,49 @@ pub(super) fn snapshots(code: &str, images: &[(String, bool)]) -> Vec<String> {
             })
             .collect()
     };
+    let has_call = |name: &str, f: &dyn Fn(&str) -> bool| -> bool {
+        (0..tokens.len()).any(|i| {
+            f(tokens[i])
+                && next(i).is_some_and(|o| {
+                    tokens[o] == "(" && next(o).is_some_and(|n| tokens[n] == name)
+                })
+        })
+    };
     let repeats = Repeats::of(&tokens);
     images
         .iter()
         .filter(|(_, coherent)| !coherent)
         .filter(|(name, _)| {
             let loads = calls(name, &|t| t == "imageLoad");
+            let Some(&last_load) = loads.iter().max() else {
+                return false;
+            };
             let stores = calls(name, &|t| t == "imageStore");
-            let atomics = calls(name, &|t| t.starts_with("imageAtomic"));
-            // A load repeated after a store of the same invocation (a loop around both, or a
-            // function holding both run more than once) must see the store.
-            let shared = loads.iter().any(|&l| {
-                let around = repeats.around(l);
-                stores
-                    .iter()
-                    .any(|&s| repeats.around(s).iter().any(|r| around.contains(r)))
-            });
+            let Some(&first_store) = stores.iter().min() else {
+                return false;
+            };
+            if last_load >= first_store || has_call(name, &|t| t.starts_with("imageAtomic")) {
+                return false;
+            }
             // The text gives the order they run in only within one function.
-            let function = loads.first().map(|&l| repeats.function(l));
-            let together = loads
+            let function = repeats.function(loads[0]);
+            if !loads
                 .iter()
                 .chain(&stores)
-                .all(|&i| Some(repeats.function(i)) == function);
-            !loads.is_empty()
-                && !stores.is_empty()
-                && atomics.is_empty()
-                && !shared
-                && together
-                && loads.iter().max() < stores.iter().min()
+                .all(|&i| repeats.function(i) == function)
+            {
+                return false;
+            }
+            // A load repeated after a store of the same invocation (a loop around both, or a
+            // function holding both run more than once) must see the store.
+            let store_around: Vec<Vec<usize>> = stores.iter().map(|&s| repeats.around(s)).collect();
+            let shared = loads.iter().any(|&l| {
+                let around = repeats.around(l);
+                store_around
+                    .iter()
+                    .any(|sr| sr.iter().any(|r| around.contains(r)))
+            });
+            !shared
         })
         .map(|(name, _)| name.clone())
         .collect()
@@ -211,9 +239,13 @@ impl Repeats {
 
 /// `code` with the loads of `images` reading their copies.
 pub(super) fn read_before(code: &str, images: &[String]) -> String {
+    if images.is_empty() || !code.contains("imageLoad") {
+        return code.to_owned();
+    }
     let tokens = lex(code);
     let next = |i: usize| (i + 1..tokens.len()).find(|&j| significant(tokens[j]));
-    let mut out: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
+    let mut out: Vec<Cow<'_, str>> = tokens.iter().copied().map(Cow::Borrowed).collect();
+    let mut extra = 0usize;
     for i in 0..tokens.len() {
         if tokens[i] != "imageLoad" {
             continue;
@@ -222,16 +254,25 @@ pub(super) fn read_before(code: &str, images: &[String]) -> String {
             .filter(|&o| tokens[o] == "(")
             .and_then(next)
             .filter(|&n| images.iter().any(|m| m == tokens[n]))
+            && matches!(out[n], Cow::Borrowed(_))
         {
-            out[n] = before_name(tokens[n]);
+            out[n] = Cow::Owned(before_name(tokens[n]));
+            extra += "hz_before_".len();
         }
     }
-    out.concat()
+    let mut result = String::with_capacity(code.len() + extra);
+    for tok in out {
+        result.push_str(&tok);
+    }
+    result
 }
 
 /// `code` with a barrier after each statement of `hz_main` that applies an atomic function to
 /// shared memory and is not followed by one; `None` when nothing changes.
 pub(super) fn barriers_after_atomics(code: &str) -> Option<String> {
+    if !code.contains("shared") {
+        return None;
+    }
     let tokens = lex(code);
     let sig: Vec<usize> = (0..tokens.len())
         .filter(|&i| significant(tokens[i]))
@@ -277,32 +318,33 @@ pub(super) fn barriers_after_atomics(code: &str) -> Option<String> {
         k += 1;
     }
     let direct = |from: usize, to: usize| {
-        (from..to).any(|k| ATOMICS.contains(&t(k)) && t(k + 1) == "(" && shared.contains(&t(k + 2)))
+        (from..to).any(|k| is_atomic(t(k)) && t(k + 1) == "(" && shared.contains(t(k + 2)))
     };
-    let mut atomic: Vec<&str> = functions
+    let mut atomic: FxHashSet<&str> = functions
         .iter()
         .filter(|f| f.0 != "hz_main" && direct(f.1, f.2))
         .map(|f| f.0)
         .collect();
     // Functions calling those, until no more are found.
-    loop {
-        let more: Vec<&str> = functions
-            .iter()
-            .filter(|f| f.0 != "hz_main" && !atomic.contains(&f.0))
-            .filter(|f| (f.1..f.2).any(|k| atomic.contains(&t(k)) && t(k + 1) == "("))
-            .map(|f| f.0)
-            .collect();
-        if more.is_empty() {
-            break;
+    let mut added = true;
+    while added {
+        added = false;
+        for f in &functions {
+            if f.0 != "hz_main"
+                && !atomic.contains(f.0)
+                && (f.1..f.2).any(|k| atomic.contains(t(k)) && t(k + 1) == "(")
+            {
+                atomic.insert(f.0);
+                added = true;
+            }
         }
-        atomic.extend(more);
     }
     let &(_, open, close) = functions.iter().find(|f| f.0 == "hz_main")?;
     if (open..close).any(|k| t(k) == "return") {
         return None;
     }
     let touches = |from: usize, to: usize| {
-        direct(from, to) || (from..to).any(|k| atomic.contains(&t(k)) && t(k + 1) == "(")
+        direct(from, to) || (from..to).any(|k| atomic.contains(t(k)) && t(k + 1) == "(")
     };
     // Statements of the body: each ends at a `;` or a block's `}` at its top level (an `if`
     // continues into its `else`, a `do` into its `while`).
@@ -327,24 +369,34 @@ pub(super) fn barriers_after_atomics(code: &str) -> Option<String> {
             _ => {}
         }
     }
-    let mut out: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
-    let mut changed = false;
+    let mut insert_after = Vec::new();
     for (n, &(from, to)) in statements.iter().enumerate() {
         let followed = statements
             .get(n + 1)
             .is_some_and(|&(next, _)| t(next) == "barrier");
         if !followed && statements.get(n + 1).is_some() && touches(from, to) {
-            out[sig[to]].push_str(" barrier();");
-            changed = true;
+            insert_after.push(sig[to]);
         }
     }
-    changed.then(|| out.concat())
+    if insert_after.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(code.len() + insert_after.len() * " barrier();".len());
+    let mut next_ins = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        out.push_str(tok);
+        if next_ins < insert_after.len() && i == insert_after[next_ins] {
+            out.push_str(" barrier();");
+            next_ins += 1;
+        }
+    }
+    Some(out)
 }
 
 /// The variables declared `shared`.
-fn shared_names<'t>(tokens: &[&'t str], sig: &[usize]) -> Vec<&'t str> {
+fn shared_names<'t>(tokens: &[&'t str], sig: &[usize]) -> FxHashSet<&'t str> {
     let t = |k: usize| sig.get(k).map_or("", |&i| tokens[i]);
-    let mut names = Vec::new();
+    let mut names = FxHashSet::default();
     for k in 0..sig.len() {
         if t(k) != "shared" {
             continue;
@@ -357,7 +409,9 @@ fn shared_names<'t>(tokens: &[&'t str], sig: &[usize]) -> Vec<&'t str> {
             match t(j) {
                 "[" => brackets += 1,
                 "]" => brackets -= 1,
-                w if brackets == 0 && is_ident(w) => names.push(w),
+                w if brackets == 0 && is_ident(w) => {
+                    names.insert(w);
+                }
                 _ => {}
             }
             j += 1;

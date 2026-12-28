@@ -8,6 +8,7 @@
 //! (`flag |= x`), an assignment used as a value, a local or parameter of the same name, a `bool`
 //! vector, and an instance array of such a buffer.
 
+use horizon_core::fast_hash::FxHashSet;
 use std::collections::BTreeMap;
 
 use super::Error;
@@ -42,7 +43,7 @@ pub(super) fn rewrite(pp: &Preprocessed) -> (Option<Preprocessed>, Vec<Error>) {
     let line_of = |at: usize| -> Error {
         let line: usize = tokens[..at.min(tokens.len())]
             .iter()
-            .map(|t| t.matches('\n').count())
+            .map(|t| t.as_bytes().iter().filter(|&&b| b == b'\n').count())
             .sum();
         let o = pp.lines.get(line).copied().unwrap_or_default();
         Error {
@@ -96,10 +97,12 @@ pub(super) fn rewrite(pp: &Preprocessed) -> (Option<Preprocessed>, Vec<Error>) {
         let instance = next(close).filter(|&j| is_ident(tokens[j]));
         let mut members = Vec::new();
         // Statements of the block, split at their `;`.
+        let mut words: Vec<usize> = Vec::new();
         let mut start = open + 1;
         while start < close {
             let end = (start..close).find(|&j| tokens[j] == ";").unwrap_or(close);
-            let words: Vec<usize> = (start..end).filter(|&j| significant(tokens[j])).collect();
+            words.clear();
+            words.extend((start..end).filter(|&j| significant(tokens[j])));
             start = end + 1;
             let mut k = 0;
             // Qualifiers: `layout(...)`, `readonly`...
@@ -189,7 +192,7 @@ pub(super) fn rewrite(pp: &Preprocessed) -> (Option<Preprocessed>, Vec<Error>) {
     // Texts put before and after tokens.
     let mut before: BTreeMap<usize, String> = BTreeMap::new();
     let mut after: BTreeMap<usize, String> = BTreeMap::new();
-    let mut retyped: Vec<usize> = Vec::new();
+    let mut retyped: FxHashSet<usize> = FxHashSet::default();
     for block in &blocks {
         retyped.extend(block.members.iter().map(|m| m.type_at));
     }

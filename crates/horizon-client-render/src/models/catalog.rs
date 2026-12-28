@@ -508,10 +508,12 @@ impl StateModels {
             .map(|(variant, model)| (&*variant, model))
     }
     /// A model baked by [`Self::bake_standalone`], by id (`mymod:block/shaft_half`).
+    #[inline]
     pub fn standalone(&self, name: &str) -> Option<&BakedModel> {
         let &i = self.standalone.get(name)?;
         Some(&self.baked[i as usize].1)
     }
+    #[inline]
     pub fn collect(
         &self,
         state: BlockStateId,
@@ -522,6 +524,7 @@ impl StateModels {
     }
     /// `BlockStateModel.particleMaterial`: the particle sprite layer of the
     /// state's first variant (see `CompiledChoices::particle_variant`).
+    #[inline]
     pub fn particle(&self, state: BlockStateId) -> Option<u32> {
         let (choice, selected) = self.state(state)?;
         let model = self.choices[*choice].particle_variant(selected)?;
@@ -530,6 +533,7 @@ impl StateModels {
     /// Envelope of every weighted/multipart alternative in the state's definition.
     /// Includes transformed resource-pack faces outside the unit cube. Empty or
     /// non-finite geometry has no usable envelope and keeps the original draw path.
+    #[inline]
     pub fn render_bounds(&self, state: BlockStateId) -> Option<[[f32; 3]; 2]> {
         let (definition, _) = self.state(state)?;
         let bounds = self.bounds.get_or_init(|| {
@@ -558,6 +562,7 @@ impl StateModels {
         bounds.get(*definition).copied().flatten()
     }
 
+    #[inline]
     pub fn collect_seeded(
         &self,
         state: BlockStateId,
@@ -571,6 +576,7 @@ impl StateModels {
     }
     /// The models a block draws at `position`, into `out` (cleared first):
     /// `collect` for the mesher, which reuses one list for every block.
+    #[inline]
     pub fn models_at<'a>(
         &'a self,
         state: BlockStateId,
@@ -584,6 +590,7 @@ impl StateModels {
         }
         self.each_seeded(state, position_seed(position), |(_, model)| out.push(model))
     }
+    #[inline]
     fn each_seeded<'a>(
         &'a self,
         state: BlockStateId,
@@ -597,6 +604,7 @@ impl StateModels {
         })?;
         Ok(())
     }
+    #[inline]
     fn state(&self, state: BlockStateId) -> Option<&(usize, SelectedModels)> {
         self.states.get(state.0 as usize)?.as_ref()
     }

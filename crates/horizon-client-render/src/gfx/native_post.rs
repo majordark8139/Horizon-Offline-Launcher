@@ -18,6 +18,7 @@ pub(super) const INTERMEDIATE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16
 /// What the renderer's own entries call where a stage's colours cross into and out of it: as
 /// they are under 0.1; under 0.2 vanilla's 2.2 power, as the prelude's `horizon_decode` and
 /// `horizon_encode` (the shadow pass has no prelude, so these stand alone).
+#[inline]
 pub fn line_helpers(api: Api) -> &'static str {
     match api {
         Api::V0_1 => {
@@ -258,6 +259,7 @@ fn plan(outputs: &[Option<usize>]) -> Vec<PassPlan> {
 }
 
 /// A pack target's size: `scale` of the world's `size`, at least a texel.
+#[inline]
 fn scaled(size: [u32; 2], scale: f32) -> [u32; 2] {
     size.map(|s| ((s as f32 * scale).ceil() as u32).max(1))
 }
@@ -290,6 +292,10 @@ pub struct NativePost {
     history_valid: bool,
     /// What each pass writes and reads (`[[post]] output`).
     plan: Vec<PassPlan>,
+    /// Whether any pass writes to the chain's ping-pong targets.
+    has_chain: bool,
+    /// The chain target slot copied into `history` after the passes run.
+    history_slot: Option<usize>,
     /// The pack's targets' scales (`Manifest::post_targets`), and their views for the world's
     /// size.
     scales: Vec<f32>,
@@ -407,6 +413,7 @@ fn frame_entry(visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// The size of the water mirror for a world of `size`: half of it.
+#[inline]
 pub fn reflection_size(size: [u32; 2]) -> [u32; 2] {
     size.map(|s| s.div_ceil(2).max(1))
 }
@@ -416,6 +423,7 @@ const MAX_FRAME_GAP: f32 = 0.5;
 
 /// `value` moved toward `target` over `dt` seconds by a half-life in seconds; a NaN `value`
 /// (the first frame) starts at `target`.
+#[inline]
 fn eased(value: f32, target: f32, half_life: f32, dt: f32) -> f32 {
     if value.is_nan() {
         target
@@ -441,7 +449,8 @@ impl NativeFrame {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut entries = vec![
+        let mut entries = Vec::with_capacity(13 + textures.len() * 2);
+        entries.extend([
             frame_entry(wgpu::ShaderStages::VERTEX_FRAGMENT),
             texture_entry(1, wgpu::TextureSampleType::Float { filterable: true }),
             sampler_entry(2),
@@ -453,7 +462,7 @@ impl NativeFrame {
             texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
             pbr_entry(12),
             pbr_entry(13),
-        ];
+        ]);
         let block_light_entries = [
             wgpu::BindGroupLayoutEntry {
                 binding: 9,
@@ -477,7 +486,7 @@ impl NativeFrame {
             },
         ];
         entries.extend(block_light_entries);
-        entries.extend(pack_texture_entries(textures.len()));
+        extend_pack_texture_entries(&mut entries, textures.len());
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Native shader pack frame"),
             entries: &entries,
@@ -597,7 +606,8 @@ impl NativeFrame {
     ) -> wgpu::BindGroup {
         let opaque_depth = opaque_depth.create_view(&Default::default());
         let opaque_color = opaque_color.create_view(&Default::default());
-        let mut entries = vec![
+        let mut entries = Vec::with_capacity(13 + textures.len() * 2);
+        entries.extend([
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: buffer.as_entire_binding(),
@@ -642,7 +652,7 @@ impl NativeFrame {
                 binding: 13,
                 resource: wgpu::BindingResource::TextureView(&pbr[1]),
             },
-        ];
+        ]);
         entries.extend([
             wgpu::BindGroupEntry {
                 binding: 9,
@@ -653,7 +663,7 @@ impl NativeFrame {
                 resource: block_light.grid.as_entire_binding(),
             },
         ]);
-        entries.extend(pack_texture_group_entries(textures));
+        extend_pack_texture_group_entries(&mut entries, textures);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Native shader pack frame"),
             layout,
@@ -827,10 +837,10 @@ impl NativeFrame {
         // The eye's light and medium eased by half-lives in seconds, from where they are at
         // first.
         let targets = [
-            (inputs.eye_light[0], 2.0),
-            (inputs.eye_light[1], 2.0),
-            (f32::from(u8::from(inputs.eye_in == 1)), 0.25),
-            (f32::from(u8::from(inputs.eye_in == 2)), 0.25),
+            inputs.eye_light[0],
+            inputs.eye_light[1],
+            f32::from(u8::from(inputs.eye_in == 1)),
+            f32::from(u8::from(inputs.eye_in == 2)),
         ];
         let dt = step.unwrap_or(inputs.delta_time);
         inputs.delta_time = match (timing, step) {
@@ -838,8 +848,23 @@ impl NativeFrame {
             (None, Some(_)) => 0.05,
             (None, None) => inputs.delta_time,
         };
-        for (value, (target, half_life)) in self.eye.iter_mut().zip(targets) {
-            *value = eased(*value, target, half_life, dt);
+        let k_light = if self.eye[0].is_nan() && self.eye[1].is_nan() {
+            0.0
+        } else {
+            0.5f32.powf(dt / 2.0)
+        };
+        let k_medium = if self.eye[2].is_nan() && self.eye[3].is_nan() {
+            0.0
+        } else {
+            0.5f32.powf(dt / 0.25)
+        };
+        for (i, (value, target)) in self.eye.iter_mut().zip(targets).enumerate() {
+            let k = if i < 2 { k_light } else { k_medium };
+            *value = if value.is_nan() {
+                target
+            } else {
+                target + (*value - target) * k
+            };
         }
         let [block, sky, water, lava] = self.eye;
         inputs.eye_light_smooth = [block, sky];
@@ -971,8 +996,17 @@ impl NativePost {
             })
             .collect();
         let plan = plan(&outputs);
+        let has_chain = plan.iter().any(|p| matches!(p.writes, Writes::Chain(_)));
+        let history_slot = plan[..plan.len().saturating_sub(1)]
+            .iter()
+            .rfind(|p| matches!(p.writes, Writes::Chain(_)))
+            .and_then(|p| match p.writes {
+                Writes::Chain(slot) => Some(slot),
+                _ => None,
+            });
         let float = wgpu::TextureSampleType::Float { filterable: true };
-        let mut entries = vec![
+        let mut entries = Vec::with_capacity(12 + frame.textures.len() * 2 + targets.len());
+        entries.extend([
             frame_entry(wgpu::ShaderStages::FRAGMENT),
             texture_entry(1, float),
             texture_entry(2, wgpu::TextureSampleType::Depth),
@@ -985,8 +1019,8 @@ impl NativePost {
             texture_entry(9, wgpu::TextureSampleType::Depth),
             texture_entry(10, float),
             texture_entry(11, wgpu::TextureSampleType::Uint),
-        ];
-        entries.extend(pack_texture_entries(frame.textures.len()));
+        ]);
+        extend_pack_texture_entries(&mut entries, frame.textures.len());
         entries
             .extend((0..targets.len() as u32).map(|j| {
                 texture_entry(horizon_shader_api::stages::POST_TARGET_BINDING + j, float)
@@ -1113,6 +1147,8 @@ impl NativePost {
             scales: targets.iter().map(|t| t.1).collect(),
             named: None,
             plan,
+            has_chain,
+            history_slot,
             format,
             display,
         })
@@ -1188,11 +1224,7 @@ impl NativePost {
             self.named = Some((size, views));
             self.groups = None;
         }
-        let chain = self
-            .plan
-            .iter()
-            .any(|p| matches!(p.writes, Writes::Chain(_)));
-        if chain && self.targets.as_ref().is_none_or(|t| t.0 != size) {
+        if self.has_chain && self.targets.as_ref().is_none_or(|t| t.0 != size) {
             let target = |label| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
@@ -1254,7 +1286,8 @@ impl NativePost {
             .and_then(|d| d.scene.as_ref())
             .map_or(world.0, |s| &s.1);
         let group = |previous: &wgpu::TextureView, writes: Option<Writes>| {
-            let mut entries = vec![
+            let mut entries = Vec::with_capacity(12 + self.textures.len() * 2 + self.scales.len());
+            entries.extend([
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: self.frame.as_entire_binding(),
@@ -1303,8 +1336,8 @@ impl NativePost {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(&self.shadow.3),
                 },
-            ];
-            entries.extend(pack_texture_group_entries(&self.textures));
+            ]);
+            extend_pack_texture_group_entries(&mut entries, &self.textures);
             // The pack's targets, a blank one in place of the one this pass writes.
             if let Some((_, views)) = &self.named {
                 entries.extend(views.iter().enumerate().map(|(j, view)| {
@@ -1412,12 +1445,8 @@ impl NativePost {
         }
         // The chain's last picture becomes next frame's `history`, once every pass has read
         // this frame's.
-        let before_last = &self.plan[..self.plan.len().saturating_sub(1)];
-        if let Some(Writes::Chain(slot)) = before_last
-            .iter()
-            .rfind(|p| matches!(p.writes, Writes::Chain(_)))
-            .map(|p| p.writes)
-            && let (Some(history), Some((_, targets))) = (&self.history, &self.targets)
+        if let (Some(slot), Some(history), Some((_, targets))) =
+            (self.history_slot, &self.history, &self.targets)
         {
             encoder.copy_texture_to_texture(
                 targets[slot].texture().as_image_copy(),
@@ -1448,12 +1477,14 @@ fn history_target(device: &wgpu::Device, label: &str, size: [u32; 2]) -> wgpu::T
 }
 
 /// Vanilla's gamma colour `c` in linear light (0.2's decode; negatives and NaN made 0).
+#[inline]
 fn decoded(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| if v > 0.0 { v.powf(2.2) } else { 0.0 })
 }
 
 /// `wetness` after `dt` seconds of `rain`: halfway there in 30 seconds while it rains
 /// harder, in 10 while it dries (the half-lives of the `shaders/` format's `wetness`).
+#[inline]
 fn wetness(wetness: f32, rain: f32, dt: f32) -> f32 {
     let half_life = if rain > wetness { 30.0 } else { 10.0 };
     rain + (wetness - rain) * 0.5f32.powf(dt / half_life)
@@ -1475,8 +1506,8 @@ pub fn frame_inputs(
     // A celestial body's direction at `angle` degrees (SkyRenderer: Y -90°, then X by the
     // angle, of straight up): overhead at 0, rising in the east (+x).
     let body = |angle: f32| {
-        let a = angle.to_radians();
-        Vec3::new(-a.sin(), a.cos(), 0.0)
+        let (s, c) = angle.to_radians().sin_cos();
+        Vec3::new(-s, c, 0.0)
     };
     let (fog_color, fog_start, fog_end) = match &frame.fog {
         Some(f) => (
@@ -1486,6 +1517,8 @@ pub fn frame_inputs(
         ),
         None => (frame.sky.fog_color, frame.distance * 0.9, frame.distance),
     };
+    let shadow_light = shadow.map(|s| super::pack_uniforms::shadow_light(frame, s));
+    let shadow_distortion = shadow.map(|s| super::native_shadow::distortion(s.distance, s.resolution));
     let pack = &frame.pack;
     let level = |l: i32| l as f32 / 15.0;
     let m = |m: Mat4| m.to_cols_array_2d();
@@ -1539,24 +1572,21 @@ pub fn frame_inputs(
         has_reflection: u32::from(frame.water_plane.is_some()),
         reflection_resolution: reflection_size(size).map(|s| s as f32),
         mods: pack.mod_params,
-        light_direction: match shadow {
-            Some(s) => super::pack_uniforms::shadow_light(frame, s),
-            None => Vec3::Y,
-        }
-        .to_array(),
+        light_direction: shadow_light.unwrap_or(Vec3::Y).to_array(),
         has_shadow: u32::from(shadow.is_some()),
-        shadow_view_proj: m(shadow.map_or(Mat4::IDENTITY, |s| {
-            super::pack_uniforms::shadow_culling(frame, s)
-        })),
+        shadow_view_proj: m(match (shadow, shadow_light) {
+            (Some(s), Some(light)) => {
+                super::pack_uniforms::shadow_culling_at(light, frame.camera, s)
+            }
+            _ => Mat4::IDENTITY,
+        }),
         shadow_distance: shadow.map_or(0.0, |s| s.distance),
-        shadow_distortion: shadow.map_or(0.0, |s| {
-            super::native_shadow::distortion(s.distance, s.resolution)
-        }),
+        shadow_distortion: shadow_distortion.unwrap_or(0.0),
         shadow_resolution: shadow.map_or(0.0, |s| s.resolution as f32),
-        shadow_center_texel: shadow.map_or(0.0, |s| {
-            let k = super::native_shadow::distortion(s.distance, s.resolution);
-            2.0 * s.distance / s.resolution.max(1) as f32 * (1.0 - k)
-        }),
+        shadow_center_texel: match (shadow, shadow_distortion) {
+            (Some(s), Some(k)) => 2.0 * s.distance / s.resolution.max(1) as f32 * (1.0 - k),
+            _ => 0.0,
+        },
         // Shader API 0.2's display fields, which 0.1 packs don't declare: SDR's values, also
         // with HDR on, until HDR output is served for 0.2 packs.
         hdr: 0,
@@ -1622,53 +1652,60 @@ pub fn pack_textures(
 }
 
 /// Layout entries of `count` pack textures and their samplers.
-pub(super) fn pack_texture_entries(count: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
+fn extend_pack_texture_entries(out: &mut Vec<wgpu::BindGroupLayoutEntry>, count: usize) {
     use horizon_shader_api::stages::{TEXTURE_BINDING, TEXTURE_SAMPLER_BINDING};
-    (0..count as u32)
-        .flat_map(|i| {
-            [
-                wgpu::BindGroupLayoutEntry {
-                    binding: TEXTURE_BINDING + i,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: TEXTURE_SAMPLER_BINDING + i,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ]
-        })
-        .collect()
+    out.reserve(count * 2);
+    for i in 0..count as u32 {
+        out.push(wgpu::BindGroupLayoutEntry {
+            binding: TEXTURE_BINDING + i,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
+        out.push(wgpu::BindGroupLayoutEntry {
+            binding: TEXTURE_SAMPLER_BINDING + i,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
+    }
+}
+
+pub(super) fn pack_texture_entries(count: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut out = Vec::with_capacity(count * 2);
+    extend_pack_texture_entries(&mut out, count);
+    out
+}
+
+fn extend_pack_texture_group_entries<'a>(
+    out: &mut Vec<wgpu::BindGroupEntry<'a>>,
+    textures: &'a [(wgpu::TextureView, wgpu::Sampler)],
+) {
+    use horizon_shader_api::stages::{TEXTURE_BINDING, TEXTURE_SAMPLER_BINDING};
+    out.reserve(textures.len() * 2);
+    for (i, (view, sampler)) in textures.iter().enumerate() {
+        out.push(wgpu::BindGroupEntry {
+            binding: TEXTURE_BINDING + i as u32,
+            resource: wgpu::BindingResource::TextureView(view),
+        });
+        out.push(wgpu::BindGroupEntry {
+            binding: TEXTURE_SAMPLER_BINDING + i as u32,
+            resource: wgpu::BindingResource::Sampler(sampler),
+        });
+    }
 }
 
 /// Group entries of the pack's textures, as `pack_texture_entries` lays them out.
 pub(super) fn pack_texture_group_entries(
     textures: &[(wgpu::TextureView, wgpu::Sampler)],
 ) -> Vec<wgpu::BindGroupEntry<'_>> {
-    use horizon_shader_api::stages::{TEXTURE_BINDING, TEXTURE_SAMPLER_BINDING};
-    textures
-        .iter()
-        .enumerate()
-        .flat_map(|(i, (view, sampler))| {
-            [
-                wgpu::BindGroupEntry {
-                    binding: TEXTURE_BINDING + i as u32,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: TEXTURE_SAMPLER_BINDING + i as u32,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ]
-        })
-        .collect()
+    let mut out = Vec::with_capacity(textures.len() * 2);
+    extend_pack_texture_group_entries(&mut out, textures);
+    out
 }
 
 #[cfg(test)]

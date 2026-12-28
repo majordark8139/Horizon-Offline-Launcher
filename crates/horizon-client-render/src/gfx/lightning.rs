@@ -72,25 +72,22 @@ fn geometry(seed: i64, uv: [f32; 2]) -> Vec<Vertex> {
                 ] {
                     let s = |p: bool, r: f32| if p { r } else { -r };
                     let y0 = segment as f32 * 16.0;
-                    let corners = [
-                        [sx + s(rx, bottom), y0, sz + s(rz, bottom)],
-                        [ex + s(rx, top), y0 + 16.0, ez + s(rz, top)],
-                        [ex + s(lx, top), y0 + 16.0, ez + s(lz, top)],
-                        [sx + s(lx, bottom), y0, sz + s(lz, bottom)],
-                    ];
-                    for c in corners {
-                        out.push(Vertex {
-                            normal: [0; 4],
-                            pos: c,
-                            uv,
-                            // HDR output: the bolt shines like the sun (entity.wgsl fs_hdr_mark).
-                            layer: 2 | u32::from(crate::mesher::VERY_BRIGHT) << 16,
-                            color,
-                            light: 240 | 240 << 8,
-
-                            glint_uv: [0.0, 0.0],
-                        });
-                    }
+                    let v = |pos: [f32; 3]| Vertex {
+                        normal: [0; 4],
+                        pos,
+                        uv,
+                        // HDR output: the bolt shines like the sun (entity.wgsl fs_hdr_mark).
+                        layer: 2 | u32::from(crate::mesher::VERY_BRIGHT) << 16,
+                        color,
+                        light: 240 | 240 << 8,
+                        glint_uv: [0.0, 0.0],
+                    };
+                    out.extend_from_slice(&[
+                        v([sx + s(rx, bottom), y0, sz + s(rz, bottom)]),
+                        v([ex + s(rx, top), y0 + 16.0, ez + s(rz, top)]),
+                        v([ex + s(lx, top), y0 + 16.0, ez + s(lz, top)]),
+                        v([sx + s(lx, bottom), y0, sz + s(lz, bottom)]),
+                    ]);
                 }
             }
         }
@@ -121,6 +118,12 @@ impl<T> Cache<T> {
         if self.uv != Some(input.uv) {
             self.meshes.clear();
             self.uv = Some(input.uv);
+        }
+        if input.bolts.is_empty() {
+            if !self.meshes.is_empty() {
+                self.meshes = HashMap::new();
+            }
+            return;
         }
         for cached in self.meshes.values_mut() {
             cached.used = false;
@@ -179,8 +182,10 @@ impl Renderer {
             })
         });
         if input.bolts.is_empty() {
-            self.instances = None;
-            self.capacity = 0;
+            if self.instances.is_some() {
+                self.instances = None;
+                self.capacity = 0;
+            }
             return;
         }
         if input.bolts.len() > self.capacity || input.bolts.len() < self.capacity / 4 {
@@ -192,11 +197,11 @@ impl Renderer {
                 mapped_at_creation: false,
             }));
         }
-        let offsets: Vec<_> = input
-            .bolts
-            .iter()
-            .map(|bolt| offset(bolt, camera))
-            .collect();
+        let mut offsets: smallvec::SmallVec<[[f32; 3]; 16]> =
+            smallvec::SmallVec::with_capacity(input.bolts.len());
+        for bolt in input.bolts {
+            offsets.push(offset(bolt, camera));
+        }
         uploads.buffer(
             encoder,
             self.instances.as_ref().unwrap(),
@@ -209,12 +214,22 @@ impl Renderer {
         let Some(instances) = &self.instances else {
             return;
         };
-        pass.set_vertex_buffer(1, instances.slice(..));
+        if input.bolts.is_empty() {
+            return;
+        }
+        let bytes = (input.bolts.len() * std::mem::size_of::<[f32; 3]>()) as u64;
+        pass.set_vertex_buffer(1, instances.slice(..bytes));
         // Follow simulation order, including repeated seeds; HashMap order must
         // never change additive accumulation or the order before dragon rays.
-        for (i, bolt) in input.bolts.iter().enumerate() {
-            pass.set_vertex_buffer(0, self.cache.meshes[&bolt.seed].mesh.slice(..));
-            pass.draw_indexed(0..QUADS * 6, 0, i as u32..i as u32 + 1);
+        let mut i = 0;
+        while i < input.bolts.len() {
+            let seed = input.bolts[i].seed;
+            let start = i;
+            while i < input.bolts.len() && input.bolts[i].seed == seed {
+                i += 1;
+            }
+            pass.set_vertex_buffer(0, self.cache.meshes[&seed].mesh.slice(..));
+            pass.draw_indexed(0..QUADS * 6, 0, start as u32..i as u32);
         }
     }
 }
