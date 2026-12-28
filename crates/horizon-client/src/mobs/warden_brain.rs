@@ -905,10 +905,13 @@ impl B {
                 true
             }),
             B::SetWalkTargetFromAttackTarget(r) => one(r, || {
-                let Some(target) = mem(m).attack_target.value() else {
-                    return false;
+                let (target, has_visible) = {
+                    let mm = mem(m);
+                    let Some(target) = mm.attack_target.value() else {
+                        return false;
+                    };
+                    (target, mm.visible_mobs.present())
                 };
-                let has_visible = m.visible_mobs.present();
                 let w = cx.w;
                 let in_reach = has_visible
                     && w.target_info(target)
