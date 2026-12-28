@@ -7044,7 +7044,7 @@ impl Game<'_> {
         // A frozen level ticks only the players, as below.
         // Entity.isInRain for the wolves, which dry off by their own `Wolf.tick`.
         let (mut mob_env, thundering): (Vec<_>, bool) = if self.mobs.is_empty() {
-            (Vec::new(), self.world.thundering)
+            (Vec::new(), false)
         } else {
             let w = self.mob_world_base(&[]);
             let players = self.remote.as_ref().map(|r| &r.level_players);

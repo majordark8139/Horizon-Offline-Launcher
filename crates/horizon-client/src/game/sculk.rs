@@ -542,7 +542,7 @@ impl Game<'_> {
             // leaving unloads thousands of chunks at once.
             if self.sculk.known.len() > loaded_count {
                 let chunks = &self.world.chunks;
-                if self.sculk.index.is_empty() {
+                if self.sculk.index.order.is_empty() {
                     self.sculk.known.retain(|k| chunks.get(k).is_some());
                 } else {
                     let mut gone = FxHashSet::default();
