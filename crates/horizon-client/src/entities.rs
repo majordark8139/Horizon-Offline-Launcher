@@ -1097,7 +1097,7 @@ impl ObstacleGrid {
     }
     #[inline]
     fn span(b: Aabb) -> ((i32, i32, i32), (i32, i32, i32)) {
-        const INV_CELL: f64 = 1.0 / Self::CELL;
+        const INV_CELL: f64 = 1.0 / ObstacleGrid::CELL;
         let cell = |v: Vec3| {
             (
                 (v.x * INV_CELL).floor() as i32,

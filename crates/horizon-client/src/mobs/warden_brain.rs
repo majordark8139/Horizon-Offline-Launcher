@@ -908,7 +908,7 @@ impl B {
                 let Some(target) = mem(m).attack_target.value() else {
                     return false;
                 };
-                let has_visible = mm.visible_mobs.present();
+                let has_visible = m.visible_mobs.present();
                 let w = cx.w;
                 let in_reach = has_visible
                     && w.target_info(target)

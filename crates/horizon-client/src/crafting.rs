@@ -1637,7 +1637,7 @@ impl Recipes {
                                 cells.push(None);
                             } else {
                                 let mut buf = [0u8; 4];
-                                match Ingredient::parse(&v["key"][c.encode_utf8(&mut buf)], items) {
+                                match Ingredient::parse(&v["key"][&*c.encode_utf8(&mut buf)], items) {
                                     Some(i) => cells.push(Some(i)),
                                     None => ok = false,
                                 }

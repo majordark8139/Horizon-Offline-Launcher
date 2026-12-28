@@ -1198,7 +1198,7 @@ pub fn stored_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
     } else {
         gear::gear(m)?.stacks[index]
             .as_ref()
-            .filter(|s| s.item.as_str() == id)?
+            .filter(|s| &*s.item == id)?
             .clone()
     };
     if let Some(g) = gear::gear(m) {
@@ -1246,7 +1246,7 @@ pub fn set_slot_damage(m: &mut Mob, slot: usize, damage: u32) {
         gear::gear(m).and_then(|g| g.stacks[gear_slot(slot)].as_ref())
     };
     let mut stack = kept
-        .filter(|s| s.item.as_str() == id)
+        .filter(|s| &*s.item == id)
         .cloned()
         .unwrap_or_else(|| crate::items::ItemStack::new(id, 1));
     stack.damage = damage;

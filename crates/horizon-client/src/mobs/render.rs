@@ -260,13 +260,13 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
             m.skin.as_deref().unwrap_or(&m.kind.texture).into(),
         );
     }
-    let kind_tex = |s: &str| -> Cow<'_, str> {
+    fn kind_tex(baby: bool, s: &str) -> Cow<'_, str> {
         if baby {
             interned(format_args!("{s}_baby"))
         } else {
             Cow::Borrowed(s)
         }
-    };
+    }
     match m.species() {
         S::Llama => (
             baby_or(m, "llama#main", "llama_baby#main"),
@@ -424,23 +424,23 @@ pub fn body(m: &Mob) -> (Cow<'static, str>, Cow<'_, str>) {
         // subclasses.
         S::Goat => (
             baby_or(m, "goat#main", "goat_baby#main"),
-            kind_tex(&m.kind.texture),
+            kind_tex(baby, &m.kind.texture),
         ),
         S::PolarBear => (
             baby_or(m, "polar_bear#main", "polar_bear_baby#main"),
-            kind_tex(&m.kind.texture),
+            kind_tex(baby, &m.kind.texture),
         ),
         S::Ocelot => (
             baby_or(m, "ocelot#main", "ocelot_baby#main"),
-            kind_tex(&m.kind.texture),
+            kind_tex(baby, &m.kind.texture),
         ),
         S::Turtle => (
             baby_or(m, "turtle#main", "turtle_baby#main"),
-            kind_tex(&m.kind.texture),
+            kind_tex(baby, &m.kind.texture),
         ),
         S::Armadillo => (
             baby_or(m, "armadillo#main", "armadillo_baby#main"),
-            kind_tex(&m.kind.texture),
+            kind_tex(baby, &m.kind.texture),
         ),
         // FoxRenderer.getTextureLocation: snow variant, sleeping, baby.
         S::Fox => {

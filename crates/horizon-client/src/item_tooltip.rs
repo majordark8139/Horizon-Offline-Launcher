@@ -927,7 +927,9 @@ pub fn detail_lines(
     lines.extend(jukebox_line(stack, info, &display, translate));
     // Trim.addToTooltip.
     if let Some((material, pattern)) = data.and_then(|d| d.trim.as_ref()) {
-        let short = |s: &str| s.trim_start_matches("minecraft:");
+        fn short(s: &str) -> &str {
+            s.trim_start_matches("minecraft:")
+        }
         lines.push(text("item.minecraft.smithing_template.upgrade"));
         lines.push(format!(
             " {}",

@@ -215,7 +215,8 @@ fn move_up_to_above_solid(w: &MobWorld, mut p: [i32; 3], above: i32) -> [i32; 3]
     let Some(chunk) = w.world.chunks.get(&(p[0] >> 4, p[2] >> 4)) else {
         return p;
     };
-    let is_solid = |y: i32| w.data.state(chunk.block(p[0], y, p[2])).flags & super::data::SOLID != 0;
+    let (px, pz) = (p[0], p[2]);
+    let is_solid = |y: i32| w.data.state(chunk.block(px, y, pz)).flags & super::data::SOLID != 0;
     if !is_solid(p[1]) {
         return p;
     }
@@ -482,8 +483,9 @@ impl Mob {
         }
         // RandomPos.moveUpOutOfSolid
         if let Some(chunk) = w.world.chunks.get(&(p[0] >> 4, p[2] >> 4)) {
+            let (px, pz) = (p[0], p[2]);
             let is_solid =
-                |y: i32| w.data.state(chunk.block(p[0], y, p[2])).flags & super::data::SOLID != 0;
+                |y: i32| w.data.state(chunk.block(px, y, pz)).flags & super::data::SOLID != 0;
             if is_solid(p[1]) {
                 p[1] += 1;
                 while p[1] < top && is_solid(p[1]) {
