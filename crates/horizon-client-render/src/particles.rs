@@ -4988,7 +4988,7 @@ impl ParticleEngine {
             let emit_quad = |out: &mut Vec<Vertex>, (right, up): (FVec3, FVec3)| {
                 let rx = right * size;
                 let uy = up * size;
-                let v0 = Vertex {
+                let vert0 = Vertex {
                     normal: [0; 4],
                     pos: (center + rx - uy).to_array(),
                     uv: [u1, v1],
@@ -4997,7 +4997,7 @@ impl ParticleEngine {
                     light,
                     glint_uv: [0.0, 0.0],
                 };
-                let v1 = Vertex {
+                let vert1 = Vertex {
                     normal: [0; 4],
                     pos: (center + rx + uy).to_array(),
                     uv: [u1, v0],
@@ -5006,7 +5006,7 @@ impl ParticleEngine {
                     light,
                     glint_uv: [0.0, 0.0],
                 };
-                let v2 = Vertex {
+                let vert2 = Vertex {
                     normal: [0; 4],
                     pos: (center - rx + uy).to_array(),
                     uv: [u0, v0],
@@ -5015,7 +5015,7 @@ impl ParticleEngine {
                     light,
                     glint_uv: [0.0, 0.0],
                 };
-                let v3 = Vertex {
+                let vert3 = Vertex {
                     normal: [0; 4],
                     pos: (center - rx - uy).to_array(),
                     uv: [u0, v1],
@@ -5024,7 +5024,7 @@ impl ParticleEngine {
                     light,
                     glint_uv: [0.0, 0.0],
                 };
-                out.extend_from_slice(&[v0, v1, v2, v3]);
+                out.extend_from_slice(&[vert0, vert1, vert2, vert3]);
             };
             emit_quad(out, first_basis);
             if let Some(second) = second_basis {

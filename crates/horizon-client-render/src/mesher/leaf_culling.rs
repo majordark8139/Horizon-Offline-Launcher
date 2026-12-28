@@ -379,7 +379,6 @@ pub(super) fn backed(
 /// would make a canopy look enclosed. A Y outside the column counts as unknown
 /// for the same reason. The mask's outer shell is unknown too, so nothing is
 /// inferred past the data the worker snapshotted.
-#[cfg(test)]
 #[inline]
 fn known(region: &[[Option<&Chunk>; 3]; 3], base_y: i32, x: i32, y: i32, z: i32) -> bool {
     if x <= -B || x >= 16 + B - 1 || y <= -B || y >= 16 + B - 1 || z <= -B || z >= 16 + B - 1 {

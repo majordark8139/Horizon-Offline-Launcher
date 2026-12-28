@@ -8929,6 +8929,11 @@ impl Renderer {
             }
             OUTLINE_LINES_SCRATCH.with_borrow_mut(|lines| {
                 lines.clear();
+                lines.reserve(if frame.outline_high_contrast {
+                    edges.len() * 2
+                } else {
+                    edges.len()
+                });
                 let mut push_stroke = |color: u32, w: f32| {
                     let c = f32::from_bits(color);
                     for e in &edges {
@@ -8936,11 +8941,9 @@ impl Renderer {
                     }
                 };
                 if frame.outline_high_contrast {
-                    lines.reserve(edges.len() * 2);
                     push_stroke(0xff00_0000, 7.0 * scale);
                     push_stroke(custom.unwrap_or(0xff57_ffe1), width * scale);
                 } else {
-                    lines.reserve(edges.len());
                     push_stroke(custom.unwrap_or(0x6600_0000), width * scale);
                 }
                 self.uploads

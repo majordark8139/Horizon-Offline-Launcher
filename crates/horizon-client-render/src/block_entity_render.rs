@@ -976,19 +976,20 @@ fn sign_text_calls(
             continue;
         }
         let line = line.resolved();
+        let sliced;
         let shown = if line.spans.len() == 1 {
             let span_text = &line.spans[0].text;
             let fits = first_line(span_text, max_line_width, &advance);
             if fits.len() == span_text.len() {
                 visual(&line)
             } else {
-                let sliced = line.slice(0, fits.chars().count());
+                sliced = line.slice(0, fits.chars().count());
                 visual(&sliced)
             }
         } else {
             let flat: String = line.chars().map(|(c, _)| c).collect();
             let fits = first_line(&flat, max_line_width, &advance);
-            let sliced = line.slice(0, fits.chars().count());
+            sliced = line.slice(0, fits.chars().count());
             visual(&sliced)
         };
         let width = shown.chars().map(|(c, _)| advance(c)).sum::<f32>().ceil();

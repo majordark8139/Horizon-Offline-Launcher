@@ -342,28 +342,28 @@ pub(super) fn tesselate(
                 }
                 let mut sum0 = 0.0f32;
                 let mut sum1 = 0.0f32;
-                let mut add = |h: f32| {
+                fn add(sum0: &mut f32, sum1: &mut f32, h: f32) {
                     if h >= 0.8 {
-                        sum0 += h * 10.0;
-                        sum1 += 10.0;
+                        *sum0 += h * 10.0;
+                        *sum1 += 10.0;
                     } else if h >= 0.0 {
-                        sum0 += h;
-                        sum1 += 1.0;
+                        *sum0 += h;
+                        *sum1 += 1.0;
                     }
-                };
+                }
                 if h1 > 0.0 || h2 > 0.0 {
                     let hc = height_of(at(corner), corner + UP);
                     if hc >= 1.0 {
                         return 1.0;
                     }
-                    add(hc);
+                    add(&mut sum0, &mut sum1, hc);
                 }
                 if own_den != 0.0 {
                     sum0 += own_num;
                     sum1 += own_den;
                 }
-                add(h1);
-                add(h2);
+                add(&mut sum0, &mut sum1, h1);
+                add(&mut sum0, &mut sum1, h2);
                 sum0 / sum1
             };
             ne = average(n, e, X_STEP - P_STEP);

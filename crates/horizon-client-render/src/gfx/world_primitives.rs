@@ -312,7 +312,7 @@ impl WorldPrimitives {
             viewport: [viewport[0] as f32, viewport[1] as f32, 0.0, 0.0],
         };
         let globals_bytes = bytemuck::bytes_of(&globals);
-        if self.last_globals.as_deref() != Some(globals_bytes) {
+        if self.last_globals.as_ref().map(|b| &b[..]) != Some(globals_bytes) {
             upload(&self.globals, globals_bytes);
             let mut saved = [0u8; std::mem::size_of::<Globals>()];
             saved.copy_from_slice(globals_bytes);

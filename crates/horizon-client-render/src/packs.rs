@@ -777,7 +777,7 @@ fn build_overlay_uncached(
         // keeps a pack of tens of thousands of files in thousands of folders from being
         // scanned once per folder.
         for f in files
-            .range(prefix.as_str()..)
+            .range::<str, _>(prefix.as_str()..)
             .map_while(|(f, _)| f.strip_prefix(&prefix))
         {
             let entry = f.split('/').next().unwrap_or("");

@@ -21,7 +21,7 @@ const INV_BAND: f64 = 1.0 / BAND;
 /// Where a run's group sits in its sort key, above band and page.
 const GROUP_SHIFT: u32 = 62;
 /// Mask selecting group and page bits from a run's sort key.
-const PAGE_MASK: u64 = (3 << GROUP_SHIFT) | u64::from(u32::MAX);
+const PAGE_MASK: u64 = (3 << GROUP_SHIFT) | (u32::MAX as u64);
 
 /// Distance band `floor(sqrt(d) / 64.0)`, avoiding `sqrt` for the common
 /// near bands (0..256 blocks) while matching `(d.sqrt() / BAND) as u64`

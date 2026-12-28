@@ -178,9 +178,10 @@ impl On<'_> {
         &self,
         descriptor: wgpu::ShaderModuleDescriptor<'_>,
     ) -> wgpu::ShaderModule {
+        let key = format!("{descriptor:?}");
         self.reuse
             .shaders
-            .get_fmt(format_args!("{descriptor:?}"), self.generation, || {
+            .get_fmt(format_args!("{key}"), self.generation, || {
                 self.device.create_shader_module(descriptor)
             })
     }

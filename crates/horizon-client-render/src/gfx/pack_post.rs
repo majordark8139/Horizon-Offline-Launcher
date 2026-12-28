@@ -4988,22 +4988,23 @@ impl PackPost {
                 continue;
             }
             let group = self.bind(device, queue, encoder, pass, size);
-            let t = self.shadow_targets.as_ref().expect("shadow pass");
-            let mut attachments: smallvec::SmallVec<[Option<wgpu::RenderPassColorAttachment>; 8]> =
-                smallvec::SmallVec::new();
-            for &(location, buffer) in &pass.writes {
-                let l = location as usize;
-                if attachments.len() <= l {
-                    attachments.resize(l + 1, None);
-                }
-                // A shadowcomp shader can leave part of its destination untouched.
-                let ops = wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                };
-                attachments[l] = t.color(buffer, true).and_then(|v| attach(v, ops));
-            }
             {
+                let t = self.shadow_targets.as_ref().expect("shadow pass");
+                let mut attachments: smallvec::SmallVec<
+                    [Option<wgpu::RenderPassColorAttachment>; 8],
+                > = smallvec::SmallVec::new();
+                for &(location, buffer) in &pass.writes {
+                    let l = location as usize;
+                    if attachments.len() <= l {
+                        attachments.resize(l + 1, None);
+                    }
+                    // A shadowcomp shader can leave part of its destination untouched.
+                    let ops = wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    };
+                    attachments[l] = t.color(buffer, true).and_then(|v| attach(v, ops));
+                }
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(&pass.name),
                     color_attachments: &attachments,
