@@ -103,7 +103,9 @@ pub fn shared(entries: &[Entry]) -> Vec<Entry> {
 
 /// A list as a payload.
 pub fn encode(entries: &[Entry]) -> Vec<u8> {
-    let cut = |s: &str| -> &str { s.char_indices().nth(MAX_TEXT).map_or(s, |(i, _)| &s[..i]) };
+    fn cut(s: &str) -> &str {
+        s.char_indices().nth(MAX_TEXT).map_or(s, |(i, _)| &s[..i])
+    }
     let entries = &entries[..entries.len().min(MAX_ENTRIES)];
     let mut w = Writer::new();
     w.varint(entries.len() as i32);
