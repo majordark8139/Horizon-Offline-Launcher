@@ -147,7 +147,10 @@ pub(crate) fn restore(snapshot: Snapshot) -> io::Result<(BlockRegistry, Vec<(boo
         }
         _ => Err(invalid("cached registry state id out of range")),
     };
-    let mut id_map = HashMap::with_capacity(ids.len());
+    let mut id_map = horizon_core::fast_hash::FxHashMap::with_capacity_and_hasher(
+        ids.len(),
+        Default::default(),
+    );
     for (key, id) in ids {
         mark(id)?;
         if id_map.insert(key, id).is_some() {

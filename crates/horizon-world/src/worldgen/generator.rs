@@ -3199,7 +3199,7 @@ where
         let material_depth = if approximate && width >= 16 { 2 } else { 8 };
         // Approximate: cells many blocks wide keep their interpolated shape on
         // a coarser vertical lattice, for a fraction of the density work.
-        let step_y = match width {
+        let step_y: i32 = match width {
             _ if !approximate => 8,
             ..32 => 8,
             32..128 => 16,

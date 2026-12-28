@@ -19,7 +19,7 @@ use crate::block_placement::BlockPlacementBindings;
 use horizon_core::random::RandomSource;
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     sync::{Arc, Mutex},
 };
 

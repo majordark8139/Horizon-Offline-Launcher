@@ -17,7 +17,7 @@ use horizon_core::{density::Beardifier, position::ChunkPos};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, TryLockError,
         atomic::{AtomicUsize, Ordering},
