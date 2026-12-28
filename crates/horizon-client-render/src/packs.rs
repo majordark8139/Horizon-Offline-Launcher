@@ -776,8 +776,10 @@ fn build_overlay_uncached(
         // The files under this directory are one run of the sorted map: walking only that run
         // keeps a pack of tens of thousands of files in thousands of folders from being
         // scanned once per folder.
-        for f in files
-            .range::<str, _>(prefix.as_str()..)
+        for f in files.range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::<&str>::Unbounded,
+        ))
             .map_while(|(f, _)| f.strip_prefix(&prefix))
         {
             let entry = f.split('/').next().unwrap_or("");
