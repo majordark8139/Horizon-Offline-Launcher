@@ -1,0 +1,35 @@
+name: Attach Artifact to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2-alpha)'
+        required: true
+      run_id:
+        description: 'Workflow run ID holding the artifact'
+        required: true
+      artifact_name:
+        description: 'Artifact name'
+        required: true
+        default: 'Horizon-Windows7-Portable'
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact and upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+        run: |
+          mkdir -p out
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "$ARTIFACT_NAME" -D out
+          ls -lh out
+          gh release upload "$TAG" out/Horizon-Windows7-Portable.zip -R "$GITHUB_REPOSITORY" --clobber
